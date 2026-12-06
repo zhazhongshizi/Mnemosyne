@@ -1,10 +1,10 @@
 # Phase 1B.1 基础设施加固
 
-独立审查基线为 `e73099f8c0a76d87d223369def27cc3b7a7823bb`。[原始独立审查报告](phase-1b-review.md)保留原文。实现与验收进度以本文为准。
+独立审查基线为 `e73099f8c0a76d87d223369def27cc3b7a7823bb`。[原始独立审查报告](phase-1b-review.md)保留原文。四批实现提交为 `2dfd3ea`（实例与凭据）、`bac11ba`（传输）、`74c3e26`（存储）、`9e9f225`（路径与准入），之后补充稳定路径编码、stdout 满载和无效协商回归。
 
 ## 实例与凭据契约
 
-- 数据目录身份为规范绝对路径原生字节的 SHA-256。它是本机存储身份。改名或迁移目录会改变身份；单例最终仍由数据目录中的 OS 锁裁决。所有运行目录基址（含显式 `--runtime-dir`）都按数据身份划分子目录。发现格式升级至 v2 并校验数据身份，发布和退出清理还核对实例 UUID。启动只有在取得数据目录锁后才能清理同身份的旧记录。不认领旧的未分区发现记录或凭据。升级前需先用旧版正常停止旧实例。
+- 数据目录身份是规范绝对路径的 SHA-256，Unix 使用路径字节，Windows 使用 UTF-16LE。它是本机存储身份。改名或迁移目录会改变身份，单例最终由数据目录中的 OS 锁裁决。所有运行基址（含显式 `--runtime-dir`）都按数据身份划分子目录。发现格式 v2 校验数据身份，发布和退出清理还核对实例 UUID。启动取得数据目录锁后才清理同身份的旧记录。升级前先用旧版正常停止旧实例，旧发现记录和凭据保留在旧布局中。
 - 代次作用域为 Daemon UUID，从 1 开始。启动创建全新随机凭据后才发布端点；服务不会加载上次进程的随机凭据作为验证器。管理操作至多一个在途，开始前复核代次。越过该检查后，即使调用方超时或断开，已开始的状态转换仍由服务完成。已通过认证的普通请求可完成，凭据撤销不会回滚已经提交的事务。
 - 轮换固定使用启动选定的后端，先写入并确认持久后端，再切换内存代次，最后发布端点。持久写入失败时验证器保持原代次。存储 API 的模糊失败可能需要重启恢复；进程重启会用新随机凭据。端点发布失败时，回执明确标识新凭据已持久化并生效；使用同后端的客户端可加载新凭据，下次成功写端点或正常重启会修复发布状态。
 - 撤销先关闭内存验证器，再删除当前后端条目并发布撤销状态。删除或发布失败分别返回部分失败；删除失败可能留下旧秘钥副本，验证器与之后的随机启动均拒绝它。文件删除不承诺介质擦除。未选择的后端及旧版布局不会通过 v2 发现项读取。
@@ -14,13 +14,13 @@
 
 | 编号 | 源码核实与触发条件 | 修复与回归 | 状态 |
 |---|---|---|---|
-| H1 High | `platform::paths` 先前把显式运行基址直接作为实例目录，独立数据目录的 OS 锁无法协调同一发现文件。 | 作用域目录与归属守卫。运行 `shared_runtime_base_keeps_discovery_credentials_and_cleanup_separate` 和 CLI 强杀恢复用例。修复前未取得原生动态证据，首次测试受沙箱临时目录 ACL 拒绝。 | FIXED |
-| H2 High | `daemon::handle_rotate_token` 原先在不同状态锁范围内改存储、内存和发现，`CredentialManager::revoke` 忽略钥匙串错误。 | 代次复核、串行管理、固定后端、明确部分失败；测试以坏目标文件触发写入、发布、删除失败，检查撤销后重新启动。未在旧版本注入 OS 钥匙串异常。 | FIXED |
-| H3 High | `bridge::run_stdio_bridge_io` 原先读完整行再限长，无限制派生请求，stdout 写入会阻塞调度主循环，重复 ID 可覆盖所有权。 | 分块检查 32 KiB 默认帧预算，16 个作业和 16 个在用 ID，16 帧待输出加一个写入中，慢输出有 2 秒单帧预算。重复 ID 返回空 ID 错误，原 ID 保持归属至输出完成。用例覆盖无换行超长帧、过载与 EOF 回收、重复 ID、阻塞输出。修复前为源码确认。 | FIXED |
+| H1 High | `platform::paths` 先前把显式运行基址直接作为实例目录，独立数据目录的 OS 锁无法协调同一发现文件。基线夹具确认两实例解析出相同 `endpoint.json`。 | 作用域目录与归属守卫。运行 `shared_runtime_base_keeps_discovery_credentials_and_cleanup_separate` 和共用基址的 CLI 并发启动、强杀、邻居存活与恢复用例。 | FIXED |
+| H2 High | `daemon::handle_rotate_token` 原先在不同状态锁范围内改存储、内存和发现，`CredentialManager::revoke` 忽略钥匙串错误。基线注入文件删除失败后，旧凭据读取状态仍返回 200。 | 代次复核、串行管理、固定后端、明确部分失败。测试以坏目标文件触发写入、发布、删除失败，检查在途请求、环境模式和撤销后重启。旧版 OS 钥匙串删除失败未动态注入。 | FIXED |
+| H3 High | `bridge::run_stdio_bridge_io` 原先读完整行再限长，无限制派生请求，stdout 写入会阻塞调度主循环，重复 ID 可覆盖所有权。基线的无换行最大帧测试因等不到错误帧而超时。 | 分块检查 32 KiB 默认帧预算，16 个作业和 16 个在用 ID，16 帧待输出加一个写入中，慢输出有 2 秒单帧预算。重复 ID 返回空 ID 错误，原 ID 保持归属至输出完成。用例覆盖无换行超长帧、过载与 EOF 回收、重复 ID、阻塞输出和队列饱和。 | FIXED |
 | M2 Medium | `bridge::forward_jsonrpc_frame` 原先可缓存未协商的版本，`http_client` future 取消可遗留 HTTP 驱动任务。 | 有效初始化结果与实例绑定，重握手串行，先验证响应 ID/版本再转发。连接驱动以守卫持有，取消释放原 HTTP 连接。仅实例标记匹配的业务前 401 允许重读；变化代次的管理请求 403，已发送后的断连/取消不重放。合成对端观察到取消关闭套接字；官方客户端取消待验。修复前为源码确认。 | FIXED |
 | M3 Medium | `daemon::security_guard` 原先只限制消费请求体的路由，响应写入独立于处理器 timeout。 | 所有已认证路由都在分派前完整消费受限请求体，处理器、头、体、连接寿命和关停排水有不同预算。体未完成仍占 permit，并发超限返回 429。现有连接上限与新增控制请求体超时用例通过。连接寿命也限制慢输出，独立的 TCP 写阻塞故障注入待验。 | FIXED |
-| H4 High | `StorageWorker::shutdown` 和 `Drop` 先前把关闭命令塞入业务队列；队列满且有发送端副本时，析构可能阻塞。关闭回执和 join 错误被丢弃。 | 独立关闭入口撤销唯一发送端，排空已接受工作与受控备份，显式 TRUNCATE checkpoint 后关闭和 join。数据库活跃时持续持有 OS 锁。测试覆盖满队列、阻塞事务、析构、worker panic、busy checkpoint 和重启后持久性。修复前为源码确认。 | FIXED |
-| H5 High | `restore_connection_from_file` 先前只做结构健康和外键检查，`apply_migrations` 原来只检查账本最大版本。 | Daemon v2 和验证库 v3 以迁移写入不同应用身份。只读固定快照比对身份、版本、逐行账本、schema、完整性与外键，随后 Online Backup API 写入。测试覆盖外来身份、未来版本、账本缺行或改名、额外 schema、外键异常、实际写锁阻塞及恢复后重试。修复前为源码确认。 | FIXED |
+| H4 High | `StorageWorker::shutdown` 和 `Drop` 先前把关闭命令塞入业务队列，队列满且有发送端副本时析构可能阻塞。基线在活动读者阻碍 checkpoint、自动 checkpoint 关闭时仍报告关停成功。 | 独立关闭入口撤销唯一发送端，排空已接受工作与受控备份，显式 TRUNCATE checkpoint 后关闭和 join。数据库活跃时持续持有 OS 锁。测试覆盖满队列、阻塞事务、析构、worker panic、busy checkpoint、重启后持久性和 CLI 回执故障。 | FIXED |
+| H5 High | `restore_connection_from_file` 先前只做结构健康和外键检查，`apply_migrations` 原来只检查账本最大版本。基线接受了结构健康但 application ID 错误的合成备份。 | Daemon v2 和验证库 v3 以迁移写入不同应用身份。只读固定快照比对身份、版本、逐行账本、schema、完整性与外键，随后 Online Backup API 写入。测试覆盖外来身份、未来版本、账本缺行或改名、额外 schema、外键异常、实际写锁阻塞及恢复后重试。 | FIXED |
 | M1a Medium | `fs_sec::read_private_file_checked`、`lock::try_acquire` 先前对文件名校验后另行打开。Windows 检查忽略 owner、DACL 保护位和非基本 ACE。 | 对打开的对象核对类型、Unix UID/mode、Windows owner 与 DACL。读和锁定使用同一文件句柄，拒绝叶项链接和重解析，Unix 拒绝受保护文件硬链接。Windows 测试覆盖继承 DACL 和开放 ACL，Unix 用例覆盖祖先写权限与链接。修复前为源码确认。 | FIXED |
 | M1b Medium | 按名称检查祖先无法提供整条路径的句柄绑定。异构文件系统的 ACL、重解析与断电语义缺乏证据。 | Unix 核对祖先权限和受信链接目标，Windows 拒绝配置链中的重解析点。使用受信本机默认目录。其他挂载、可被他人改名的目录及任意 ACL 扩展仅用于合成数据。接入真实数据前须验证句柄相对的创建、发布与删除，以及实际文件系统权限。进程异常退出与断电分别验收。 | DEFERRED |
 | L1 Low | 令牌固定数组擦除不覆盖 HTTP 及后端副本，控制错误曾可回传非结构化对端正文。未发现主动记录 Bearer 的路径。 | 标记敏感 Header，临时授权字节和后端读取缓冲按作用域擦除，薄桥缓存使用单份令牌，服务分派前移除认证头。控制回退和健康路径返回受控诊断。凭据轮换、撤销、后端往返和脱敏回归见平台和 Daemon 用例。OS、HTTP 库、环境和内核副本仍受各自生命周期约束。 | FIXED |
@@ -42,10 +42,11 @@ Unix 受保护对象须由当前有效 UID 持有且没有组或其他权限，�
 
 | 验证 | 状态 |
 |---|---|
-| Windows x64 workspace | PASS · Rust 1.96.0，`cargo fmt --all -- --check`、`cargo check --workspace --offline --locked`、`cargo clippy --workspace --all-targets --offline --locked -- -D warnings`、`cargo test --workspace --offline --locked -- --nocapture` · 45 项通过（包含 WSL2） |
+| 审查基线 H1–H5 合成夹具 | FAIL（预期）· Windows x64 隔离构建，5 项各退出 101，触发证据见追踪矩阵 |
+| Windows x64 workspace | PASS · Rust 1.96.0，`cargo fmt --all -- --check`、`cargo check --workspace --offline --locked`、`cargo clippy --workspace --all-targets --offline --locked -- -D warnings`、`cargo test --workspace --offline --locked -- --nocapture` · 全量 45 项通过，收尾后受影响模块复测 24 项通过（均包含 WSL2） |
 | Phase 0 协议与 Phase 1A 基准 | PASS · `node tests/probe.mjs` 验证同一实例及认证和输入边界；`cargo run --release --offline --locked -p mnemosyne-storage --example phase1a_bench` 退出 0，SQLite 3.54.1，混合检索真值 33/33 |
 | Windows + Arch Linux WSL2 Interop | PASS · `WSL2 INTEROP REPORT (archlinux)`，内核 `6.18.33.2-microsoft-standard-WSL2`，NAT 隔离下 Windows 薄桥协商 MCP `2025-11-25`，返回宿主同一实例 UUID，stderr 为空，EOF 后退出 0 |
-| GitHub 三平台原生与依赖审计 | 待推送后的 Run、Job ID 与代码 SHA |
+| GitHub 三平台原生与依赖审计 | NOT RUN · 自动审批要求在聊天中直接确认快进推送私有仓库的默认分支。推送后以当前代码 SHA 的 Run 和 Job ID 为准 |
 | 本机 cargo-deny、cargo-audit | NOT RUN · 本机未安装，使用现有 CI 的 audit 作业 |
 | 自定义挂载全路径授权、断电、真实客户端取消与真实记忆数据 | NOT RUN / DEFERRED |
 

@@ -612,6 +612,15 @@ async fn forward_jsonrpc_frame(
                         "INTERNAL: unexpected upstream response ID; result unknown",
                     );
                 }
+                if is_initialize
+                    && parsed.get("error").is_none()
+                    && negotiated_version(&parsed, id).is_none()
+                {
+                    return error(
+                        -32603,
+                        "INTERNAL: upstream initialize did not negotiate a valid MCP version",
+                    );
+                }
                 return serde_json::to_string(&parsed).ok();
             }
             Ok(response) => {

@@ -540,11 +540,29 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
             let stalled = server_stalled.clone();
             let disconnected = server_disconnected.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0_u8; 8192];
-                let Ok(n) = sock.read(&mut buf).await else {
-                    return;
+                let mut request = Vec::with_capacity(8192);
+                let req_str = loop {
+                    if request.len() == request.capacity() {
+                        return;
+                    }
+                    match sock.read_buf(&mut request).await {
+                        Ok(n) if n > 0 => {}
+                        _ => return,
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((headers, body)) = text.split_once("\r\n\r\n")
+                        && let Some(length) = headers.lines().find_map(|line| {
+                            let (header, value) = line.split_once(':')?;
+                            header
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        && body.len() >= length
+                    {
+                        break text;
+                    }
                 };
-                let req_str = String::from_utf8_lossy(&buf[..n]);
                 if req_str.contains("\"tools/call\"") {
                     let prev = counter.fetch_add(1, Ordering::AcqRel);
                     if prev == 0 {
@@ -556,8 +574,12 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
                         let _ = sock.read_to_end(&mut drain).await;
                         disconnected.notify_one();
                     }
-                } else if req_str.contains("\"ping\"") {
-                    let body = r#"{"jsonrpc":"2.0","id":99,"result":{}}"#;
+                } else if req_str.contains("\"ping\"") || req_str.contains("\"initialize\"") {
+                    let body = if req_str.contains("\"ping\"") {
+                        r#"{"jsonrpc":"2.0","id":99,"result":{}}"#
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":49,"result":{"serverInfo":{"name":"mock","version":"1.0"}}}"#
+                    };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                         body.len(),
@@ -579,6 +601,19 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
     let bridge_task =
         tokio::spawn(async move { run_stdio_bridge_io(bridge_read, bridge_write, cfg).await });
     let mut out_lines = BufReader::new(client_read).lines();
+
+    client_write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":49,\"method\":\"initialize\"}\n")
+        .await
+        .unwrap();
+    let malformed_init = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let init_error: Value = serde_json::from_str(&malformed_init).unwrap();
+    assert_eq!(init_error["id"], 49);
+    assert_eq!(init_error["error"]["code"], -32603);
 
     // 1. Send `tools/call` (id=50) -> mock server drops connection AFTER receiving request bytes.
     // Bridge MUST return error immediately and MUST NOT replay `tools/call` (hits == 1, NOT 4!).
@@ -711,6 +746,23 @@ async fn stdio_reports_oversize_before_newline_and_eof_can_interrupt_output_back
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn stdio_closes_when_the_output_queue_saturates() {
+    let temp = TempDirGuard::new("stdout-cap");
+    let paths = resolve_and_prepare_paths(Some(&temp.0.join("data")), None).unwrap();
+    let cfg = StdioBridgeConfig::new(paths, CredentialPolicy::ProtectedFileOnly);
+    let (mut stdin, reader) = tokio::io::duplex(256);
+    let (writer, _unread_stdout) = tokio::io::duplex(1);
+    let task = tokio::spawn(run_stdio_bridge_io(reader, writer, cfg));
+    stdin.write_all(&b"{\n".repeat(24)).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("queue saturation must end the bridge before the write deadline")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("stdout response queue is full"));
 }
 
 #[tokio::test]

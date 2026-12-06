@@ -33,7 +33,14 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), PlatformError> {
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
-        fs::create_dir_all(parent).map_err(|e| PlatformError::Io {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(|e| PlatformError::Io {
             context: format!("create parent directory {}", parent.display()),
             detail: e.to_string(),
         })?;

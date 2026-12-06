@@ -27,7 +27,20 @@ pub struct ResolvedPaths {
 fn compute_data_dir_id(canonical_data_dir: &Path) -> String {
     use std::fmt::Write;
 
-    let digest = Sha256::digest(canonical_data_dir.as_os_str().as_encoded_bytes());
+    let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        hasher.update(canonical_data_dir.as_os_str().as_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        for unit in canonical_data_dir.as_os_str().encode_wide() {
+            hasher.update(unit.to_le_bytes());
+        }
+    }
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for byte in digest {
         let _ = write!(&mut hex, "{byte:02x}");
