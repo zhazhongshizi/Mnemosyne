@@ -1,0 +1,346 @@
+use std::{env, fmt, fs, path::PathBuf};
+
+use mnemosyne_protocol::CredentialBackendKind;
+use subtle::ConstantTimeEq;
+
+use crate::{
+    error::PlatformError,
+    fs_sec::{ensure_private_dir, read_private_file_checked, write_private_file_atomic},
+    paths::ResolvedPaths,
+};
+
+/// Controlled environment variable override for headless callers (ADR-006 §2).
+/// Never read from workspace files, CLI argv, or vendor configurations.
+pub const ENV_AUTH_TOKEN_VAR: &str = "MNEMOSYNE_AUTH_TOKEN";
+
+/// 256-bit random bearer credential encoded as 64 lowercase ASCII hexadecimal digits.
+///
+/// Redacts `Debug`, omits `Display`, compares in constant time, and scrubs memory on drop.
+#[derive(Clone)]
+pub struct SecretToken {
+    hex: [u8; 64],
+}
+
+impl SecretToken {
+    /// Generates a fresh 256-bit token from the OS CSPRNG.
+    pub fn generate() -> Result<Self, PlatformError> {
+        let mut raw = [0_u8; 32];
+        getrandom::fill(&mut raw).map_err(|e| PlatformError::Io {
+            context: "OS CSPRNG getrandom".to_owned(),
+            detail: e.to_string(),
+        })?;
+        let mut hex = [0_u8; 64];
+        const LUT: &[u8; 16] = b"0123456789abcdef";
+        for (i, byte) in raw.iter().copied().enumerate() {
+            hex[i * 2] = LUT[(byte >> 4) as usize];
+            hex[i * 2 + 1] = LUT[(byte & 0x0f) as usize];
+        }
+        // Scrub stack raw entropy buffer
+        for slot in &mut raw {
+            // SAFETY: `slot` is a valid stack `u8` reference.
+            unsafe { std::ptr::write_volatile(slot, 0) };
+        }
+        Ok(Self { hex })
+    }
+
+    /// Parses and validates a 64-hex-digit token, normalizing hex letters to lowercase.
+    pub fn parse_hex(input: &str) -> Result<Self, PlatformError> {
+        let trimmed = input.trim_matches(|c| c == '\r' || c == '\n');
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PlatformError::InvalidCredentialFormat(
+                "expected 32 random bytes encoded as 64 hexadecimal characters".to_owned(),
+            ));
+        }
+        let mut hex = [0_u8; 64];
+        for (dst, src) in hex.iter_mut().zip(trimmed.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        Ok(Self { hex })
+    }
+
+    /// Formats the HTTP `Authorization` header value (`"Bearer <token>"`).
+    pub fn to_bearer_header_value(&self) -> String {
+        let mut out = String::with_capacity(7 + 64);
+        out.push_str("Bearer ");
+        out.push_str(self.as_hex_str());
+        out
+    }
+
+    pub fn as_hex_str(&self) -> &str {
+        std::str::from_utf8(&self.hex).unwrap_or("")
+    }
+
+    /// Constant-time check against a raw HTTP `Authorization` header byte slice (`b"Bearer <64-hex>"`).
+    pub fn matches_authorization_header(&self, header_bytes: &[u8]) -> bool {
+        if header_bytes.len() != 71 {
+            return false;
+        }
+        let prefix_ok = header_bytes[..7].ct_eq(b"Bearer ");
+        let mut normalized = [0_u8; 64];
+        let mut valid_hex = 1_u8;
+        for (dst, &b) in normalized.iter_mut().zip(&header_bytes[7..]) {
+            if !b.is_ascii_hexdigit() {
+                valid_hex = 0;
+            }
+            *dst = b.to_ascii_lowercase();
+        }
+        let token_ok = self.hex.ct_eq(&normalized);
+        for slot in &mut normalized {
+            // SAFETY: `slot` is a valid stack `u8` reference.
+            unsafe { std::ptr::write_volatile(slot, 0) };
+        }
+        bool::from(prefix_ok & token_ok) && valid_hex == 1
+    }
+}
+
+impl PartialEq for SecretToken {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.hex.ct_eq(&other.hex))
+    }
+}
+
+impl Eq for SecretToken {}
+
+impl fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretToken([REDACTED])")
+    }
+}
+
+impl Drop for SecretToken {
+    fn drop(&mut self) {
+        for slot in &mut self.hex {
+            // SAFETY: `slot` is a valid mutable `u8` inside `self.hex`.
+            unsafe { std::ptr::write_volatile(slot, 0) };
+        }
+        std::hint::black_box(&self.hex);
+    }
+}
+
+/// Policy controlling how `CredentialManager` selects secure credential backends (ADR-006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialPolicy {
+    /// Prefers OS native secure store (Credential Manager / Keychain / Secret Service);
+    /// on headless systems without a desktop secret service, falls back ONLY to a verified
+    /// owner-only secret file (`0700`/`0600` on Unix, User-Only Protected DACL on Windows).
+    /// Never silently degrades to unverified plaintext files.
+    AutoSafe,
+    /// Strictly requires OS native credential store; fails closed if unavailable.
+    OsKeyringOnly,
+    /// Uses only the permission/ACL-enforced protected secret file (`auth.token`).
+    ProtectedFileOnly,
+}
+
+/// Unified cross-platform credential manager isolated inside PAL.
+#[derive(Debug, Clone)]
+pub struct CredentialManager {
+    policy: CredentialPolicy,
+    keyring_service: String,
+    keyring_account: String,
+    secret_file: PathBuf,
+}
+
+impl CredentialManager {
+    pub fn new(paths: &ResolvedPaths, policy: CredentialPolicy) -> Self {
+        Self {
+            policy,
+            keyring_service: paths.keyring_service.clone(),
+            keyring_account: paths.keyring_account.clone(),
+            secret_file: paths.secret_file.clone(),
+        }
+    }
+
+    pub fn policy(&self) -> CredentialPolicy {
+        self.policy
+    }
+
+    pub fn secret_file_path(&self) -> &std::path::Path {
+        &self.secret_file
+    }
+
+    /// Probes whether the OS native credential store can initialize on the current host.
+    pub fn is_os_keyring_available(&self) -> bool {
+        keyring::Entry::store_status().is_ok()
+    }
+
+    /// Initializes or rotates the Daemon's authentication credential according to `policy`.
+    /// If `ENV_AUTH_TOKEN_VAR` is set in the Daemon environment, validates and adopts it without writing to disk.
+    pub fn initialize_or_rotate(
+        &self,
+        force_new_random: bool,
+    ) -> Result<(SecretToken, CredentialBackendKind), PlatformError> {
+        if !force_new_random && let Some(raw_os) = env::var_os(ENV_AUTH_TOKEN_VAR) {
+            let raw = raw_os.to_str().ok_or_else(|| {
+                PlatformError::InvalidCredentialFormat(
+                    "MNEMOSYNE_AUTH_TOKEN contains non-UTF-8 bytes".to_owned(),
+                )
+            })?;
+            let token = SecretToken::parse_hex(raw)?;
+            return Ok((token, CredentialBackendKind::EnvOverride));
+        }
+
+        let token = SecretToken::generate()?;
+        let backend = self.store_secret(&token)?;
+        Ok((token, backend))
+    }
+
+    fn store_secret(&self, token: &SecretToken) -> Result<CredentialBackendKind, PlatformError> {
+        match self.policy {
+            CredentialPolicy::OsKeyringOnly => {
+                self.write_os_keyring(token)?;
+                Ok(CredentialBackendKind::OsKeyring)
+            }
+            CredentialPolicy::ProtectedFileOnly => {
+                self.write_protected_file(token)?;
+                Ok(CredentialBackendKind::ProtectedSecretFile)
+            }
+            CredentialPolicy::AutoSafe => {
+                if self.write_os_keyring(token).is_ok() {
+                    // Remove any stale fallback file if OS keyring succeeded
+                    let _ = self.scrub_and_remove_file();
+                    Ok(CredentialBackendKind::OsKeyring)
+                } else {
+                    self.write_protected_file(token).map_err(|err| {
+                        PlatformError::InsecureCredentialStorage(format!(
+                            "OS keyring unavailable and protected secret file validation failed: {err}"
+                        ))
+                    })?;
+                    Ok(CredentialBackendKind::ProtectedSecretFile)
+                }
+            }
+        }
+    }
+
+    /// Loads the active credential for a client/CLI/stdio thin bridge.
+    ///
+    /// - Fails closed if `MNEMOSYNE_AUTH_TOKEN` is set to an invalid value.
+    /// - Fails closed if the protected secret file's permissions/ACL were loosened (`PermissionTooBroad`).
+    pub fn load(
+        &self,
+        expected_backend: Option<CredentialBackendKind>,
+    ) -> Result<(SecretToken, CredentialBackendKind), PlatformError> {
+        if let Some(raw_os) = env::var_os(ENV_AUTH_TOKEN_VAR) {
+            let raw = raw_os.to_str().ok_or_else(|| {
+                PlatformError::InvalidCredentialFormat(
+                    "MNEMOSYNE_AUTH_TOKEN contains non-UTF-8 bytes".to_owned(),
+                )
+            })?;
+            let token = SecretToken::parse_hex(raw)?;
+            return Ok((token, CredentialBackendKind::EnvOverride));
+        }
+
+        match expected_backend {
+            Some(CredentialBackendKind::EnvOverride) => Err(PlatformError::CredentialNotFound(
+                "daemon uses MNEMOSYNE_AUTH_TOKEN override, which is not set in client environment"
+                    .to_owned(),
+            )),
+            Some(CredentialBackendKind::OsKeyring) => {
+                let tok = self.read_os_keyring()?;
+                Ok((tok, CredentialBackendKind::OsKeyring))
+            }
+            Some(CredentialBackendKind::ProtectedSecretFile) => {
+                let tok = self.read_protected_file()?;
+                Ok((tok, CredentialBackendKind::ProtectedSecretFile))
+            }
+            None => match self.policy {
+                CredentialPolicy::OsKeyringOnly => {
+                    Ok((self.read_os_keyring()?, CredentialBackendKind::OsKeyring))
+                }
+                CredentialPolicy::ProtectedFileOnly => Ok((
+                    self.read_protected_file()?,
+                    CredentialBackendKind::ProtectedSecretFile,
+                )),
+                CredentialPolicy::AutoSafe => {
+                    if self.secret_file.exists() {
+                        Ok((
+                            self.read_protected_file()?,
+                            CredentialBackendKind::ProtectedSecretFile,
+                        ))
+                    } else {
+                        Ok((self.read_os_keyring()?, CredentialBackendKind::OsKeyring))
+                    }
+                }
+            },
+        }
+    }
+
+    /// Revokes and deletes stored credentials across configured backends.
+    pub fn revoke(&self) -> Result<(), PlatformError> {
+        if matches!(
+            self.policy,
+            CredentialPolicy::AutoSafe | CredentialPolicy::OsKeyringOnly
+        ) && let Ok(entry) = keyring::Entry::new(&self.keyring_service, &self.keyring_account)
+        {
+            let _ = entry.delete_credential();
+        }
+        self.scrub_and_remove_file()
+    }
+
+    fn write_os_keyring(&self, token: &SecretToken) -> Result<(), PlatformError> {
+        let entry =
+            keyring::Entry::new(&self.keyring_service, &self.keyring_account).map_err(|e| {
+                PlatformError::InsecureCredentialStorage(format!("OS keyring unavailable: {e}"))
+            })?;
+        entry.set_password(token.as_hex_str()).map_err(|e| {
+            PlatformError::InsecureCredentialStorage(format!("OS keyring write failed: {e}"))
+        })?;
+        // Read-back verification ensures headless/locked keyrings do not silently drop secrets.
+        let read_back = entry.get_password().map_err(|e| {
+            PlatformError::InsecureCredentialStorage(format!("OS keyring read-back failed: {e}"))
+        })?;
+        let parsed = SecretToken::parse_hex(&read_back)?;
+        if &parsed != token {
+            return Err(PlatformError::InsecureCredentialStorage(
+                "OS keyring read-back mismatch".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_os_keyring(&self) -> Result<SecretToken, PlatformError> {
+        let entry =
+            keyring::Entry::new(&self.keyring_service, &self.keyring_account).map_err(|e| {
+                PlatformError::CredentialNotFound(format!("OS keyring unavailable: {e}"))
+            })?;
+        let raw = entry.get_password().map_err(|e| {
+            PlatformError::CredentialNotFound(format!("OS keyring lookup failed: {e}"))
+        })?;
+        SecretToken::parse_hex(&raw)
+    }
+
+    fn write_protected_file(&self, token: &SecretToken) -> Result<(), PlatformError> {
+        if let Some(parent) = self.secret_file.parent() {
+            ensure_private_dir(parent)?;
+        }
+        write_private_file_atomic(&self.secret_file, token.as_hex_str().as_bytes())
+    }
+
+    fn read_protected_file(&self) -> Result<SecretToken, PlatformError> {
+        if !self.secret_file.exists() {
+            return Err(PlatformError::CredentialNotFound(
+                "protected credential file does not exist (not started or revoked)".to_owned(),
+            ));
+        }
+        let bytes = read_private_file_checked(&self.secret_file, 256)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            PlatformError::InvalidCredentialFormat("credential file is not valid UTF-8".to_owned())
+        })?;
+        SecretToken::parse_hex(text)
+    }
+
+    fn scrub_and_remove_file(&self) -> Result<(), PlatformError> {
+        if self.secret_file.exists() {
+            if let Ok(sym) = fs::symlink_metadata(&self.secret_file)
+                && !sym.file_type().is_symlink()
+                && sym.is_file()
+            {
+                let _ = fs::write(&self.secret_file, [0_u8; 64]);
+            }
+            fs::remove_file(&self.secret_file).map_err(|e| PlatformError::Io {
+                context: format!("remove revoked secret file {}", self.secret_file.display()),
+                detail: e.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+}

@@ -21,6 +21,21 @@ pub struct MigrationReport {
     pub applied_versions: Vec<u32>,
 }
 
+/// Minimal Phase 1B daemon lifecycle bootstrap schema (no Phase 1C CRUD tables).
+pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "create_daemon_lifecycle_ledger",
+    sql: "
+        CREATE TABLE daemon_lifecycle_ledger (
+            boot_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            instance_id TEXT NOT NULL,
+            control_protocol_version TEXT NOT NULL,
+            recovered_stale_instance TEXT,
+            started_at_unix_ms INTEGER NOT NULL
+        ) STRICT;
+    ",
+}];
+
 /// Minimal Phase 1A validation schema exercising foreign keys, revisions, idempotency, and FTS5.
 ///
 /// Scoped strictly to storage feasibility verification; production memory tables are deferred to Phase 1B.

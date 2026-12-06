@@ -736,6 +736,33 @@ impl StorageHandle {
         self.read(wal_checkpoint_truncate).await
     }
 
+    /// Records a daemon boot/recovery lifecycle event inside an atomic write transaction.
+    pub async fn record_daemon_boot(
+        &self,
+        instance_id: String,
+        control_protocol_version: &'static str,
+        recovered_stale_instance: Option<String>,
+        started_at_unix_ms: u64,
+    ) -> Result<(), StorageError> {
+        let started_i64 = i64::try_from(started_at_unix_ms).unwrap_or(0);
+        self.write_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO daemon_lifecycle_ledger
+                    (instance_id, control_protocol_version, recovered_stale_instance, started_at_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4);",
+                rusqlite::params![
+                    instance_id,
+                    control_protocol_version,
+                    recovered_stale_instance,
+                    started_i64
+                ],
+            )
+            .map_err(StorageError::from_rusqlite)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Applies versioned migrations atomically on the dedicated worker connection.
     pub async fn migrate(
         &self,

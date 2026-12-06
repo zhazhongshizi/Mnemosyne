@@ -1,7 +1,7 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
 > 版本：v0.1 / 架构基线 · 2026-12-06  
-> 状态：Phase 0 七份架构决策已审定（其中 [ADR-003](docs/adr/003-storage.md) 驱动与分词选型为有条件批准，待 Phase 1 初始子阶段验证锁定；总表见 [docs/adr/README.md](docs/adr/README.md)）；Phase 1–5 仍为设计与验收计划，不代表后续阶段功能已经实现。  
+> 状态：全部七份架构决策（[ADR-001～ADR-007](docs/adr/README.md)）均已正式批准（`accepted`），其中 [ADR-003](docs/adr/003-storage.md) 已随 [Phase 1A 验收](docs/phase-1a.md) 正式锁定 `rusqlite 0.43` + `bundled` SQLite `3.54.1` 与 `FTS5 trigram` 混合回退选型；当前正在推进 Phase 1B（Daemon & Transport），后续阶段仍为计划，不代表尚未开发的功能已经实现。  
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
 ## 1. 项目定义
@@ -92,7 +92,7 @@ flowchart TB
 | 模块 | 设计选型（待 Phase 0 锁定版本） |
 |---|---|
 | 语言与运行时 | Rust stable、Tokio；Cargo.lock 随仓库提交 |
-| 数据存储 | SQLite（WAL、事务、FK、迁移）、FTS5；Rust 驱动在 sqlx 与 rusqlite 中验证后择一 |
+| 数据存储 | 已锁定 `rusqlite 0.43` + `bundled` SQLite `3.54.1`（WAL、外键、显式事务迁移、Online Backup、`ExecutionGate`/`progress_handler`）及 `FTS5 trigram` + 参数化转义短词子串回退（暂不切换 `sqlx`，见 [ADR-003](docs/adr/003-storage.md)） |
 | MCP | 官方 Rust SDK rmcp；优先已发布、可复现版本 |
 | 本地 HTTP / JSON | Axum（需要时）、Serde |
 | CLI / 目录 / 日志 | Clap、directories、tracing |
@@ -179,10 +179,10 @@ mnemosyne/
 
 ### 5.3 检索与上下文构建
 
-1. 按认证身份、项目范围、有效状态过滤；默认不跨项目。
-2. MVP 用 FTS5 + 标签/类型/更新时间查询；验证中英文、代码符号的分词与索引能力，必要时做明确的 substring/精确匹配回退，不假设 FTS5 默认对中文效果良好。
+1. **强制项目级隔离**：按认证身份、已授权 `project_id`、有效状态在 SQL 层前置过滤；默认严禁跨项目扫描或返回。
+2. **锁定混合关键词检索**：采用 `FTS5 trigram` 主索引（处理 `>= 3` 字符词项并按 `bm25()` 排序）+ 参数化转义精确子串回退（`LIKE ... ESCAPE '!'`，处理 `< 3` 字符短关键词如二字中文词），结合标签/类型/更新时间过滤（见 [ADR-003](docs/adr/003-storage.md)、[Phase 1A 报告](docs/phase-1a.md)）。
 3. Phase 3 增加语义检索，以 RRF 或经过测试的融合策略结合关键词检索；排序考虑来源、有效性与相关性，不能只凭最近时间。
-4. 限制 top-k、单条长度、总上下文预算和重复内容；返回记忆 ID、修订、证据与状态。默认传摘要，不自动把全部源文件或记忆发给模型。
+4. **强制查询时间限制与结果数量限制**：每次检索均受专用数据库线程 `ExecutionGate` + `progress_handler` 查询执行时间限制，并强制限制 `top-k`（`LIMIT` 上界）、单条长度、总上下文预算和重复内容；返回记忆 ID、修订、证据与状态。默认传摘要，不自动把全部源文件或记忆发给模型。
 5. 新会话先取 project_context 与最新 checkpoint，按任务需要检索。更新 Git SHA 后检查旧记忆是否可能失效。
 
 ### 5.4 Embedding 扩展（Phase 3）
@@ -277,7 +277,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 阶段 | 实现内容 | 退出条件（Gate） |
 |---|---|---|
 | 0：架构与兼容性验证 | ADR、Rust Workspace、三平台 CI、MCP 最小 server、两客户端探针、平台矩阵、最小安全模型 | 三个 Tier 1 原生 runner 编译并运行 smoke test；记录客户端版本、传输、认证、规则加载、安装及缺失能力；确认一个可用的 App/CLI 接入路径，不以猜测作为架构依据 |
-| 1：共享记忆 MVP | 初始子阶段先完成 [ADR-003](docs/adr/003-storage.md) 存储与多语种/代码检索验证门禁；随后实现单 Daemon、CLI、SQLite 迁移/热备、项目与工作区注册、FTS/精确检索、读写修订、checkpoint、两边插件/薄桥接入、基本审计 | 初始存储与 6 类语料检索评测通过；Codex 写→AGY 新会话读→AGY 写→Codex 新会话读；重启仍可恢复；并发冲突不丢写；项目隔离、认证、归档/清除与备份恢复测试通过；三平台 CI 绿；App/CLI 真实接入结果有证据 |
+| 1：共享记忆 MVP | **1A（已完成）**：[ADR-003](docs/adr/003-storage.md) 存储与 6 类语料检索验证；**1B**：单 Daemon（OS 单例锁、受保护端点发现、安全通信层、跨平台凭据管理）、CLI、`mnemosyne mcp` `stdio` 薄桥与 WSL2 Interop 验证；**1C**：项目与工作区注册、带隔离/超时/限额的检索、记忆读写修订、checkpoint、管理级 Purge、双端插件接入与审计 | 1A 存储与 6 类语料检索评测通过；1B 单例锁、权限/ACL、慢连接/并发防护、凭据轮换、薄桥恢复与三平台 CI 通过；1C Codex 写→AGY 新会话读→AGY 写→Codex 新会话读、重启恢复、并发 CAS 冲突、项目隔离与备份恢复测试通过 |
 | 2：自动工作记忆 | 可用 Hooks、显式交接 Skill、去重、过期、检查点策略、导出清理 | 有 Hook 时自动保存；无 Hook 时手动流程完整；不无限注入记忆；旧记录可归档/修订；重启与压缩场景按实测支持能力验收 |
 | 3：语义检索 | provider 接口、CPU/FTS fallback、可选 Intel NPU、索引迁移、融合检索 | 无加速设备正常工作；索引可重建；不同模型索引不混用；固定中英文/代码检索样本有可复现基线与质量报告；加速后端分别标记实测平台 |
 | 4：多 Agent 协作 | task/message API、租约、适配器、官方 Headless/ACP/App Server、隔离 worktree、取消 | 一条可复现跨厂商委派与审查；崩溃、重复投递、租约失效、超时、取消、不支持能力均有测试；无自动未授权合并；核心记忆独立于适配器 |

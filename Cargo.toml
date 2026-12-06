@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/probe", "crates/storage"]
+members = [
+    "apps/mnemosyne",
+    "crates/bridge",
+    "crates/daemon",
+    "crates/platform",
+    "crates/probe",
+    "crates/protocol",
+    "crates/storage",
+]
 resolver = "3"
 
 [workspace.package]

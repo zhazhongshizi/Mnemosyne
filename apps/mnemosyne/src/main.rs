@@ -1,0 +1,571 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+use std::{
+    env,
+    ffi::OsString,
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+use clap::{Parser, Subcommand, ValueEnum};
+use mnemosyne_bridge::{BridgeError, ControlClient, StdioBridgeConfig, run_stdio_bridge};
+use mnemosyne_daemon::{DaemonConfig, DaemonError, RunningDaemon};
+use mnemosyne_platform::{
+    CredentialManager, CredentialPolicy, PlatformError, detect_wsl_environment,
+    resolve_and_prepare_paths, spawn_detached_background, verify_private_dir, windows_path_to_wsl,
+    wsl_path_to_windows,
+};
+use mnemosyne_protocol::CONTROL_PROTOCOL_VERSION;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CredentialBackendArg {
+    Auto,
+    OsKeyring,
+    File,
+}
+
+impl From<CredentialBackendArg> for CredentialPolicy {
+    fn from(value: CredentialBackendArg) -> Self {
+        match value {
+            CredentialBackendArg::Auto => Self::AutoSafe,
+            CredentialBackendArg::OsKeyring => Self::OsKeyringOnly,
+            CredentialBackendArg::File => Self::ProtectedFileOnly,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mnemosyne",
+    about = "Mnemosyne local daemon, CLI, and MCP thin bridge"
+)]
+struct Cli {
+    /// Override data directory (defaults to OS user-local app data directory).
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Override protected runtime discovery directory.
+    #[arg(long, global = true)]
+    runtime_dir: Option<PathBuf>,
+
+    /// Credential storage policy (`auto`, `os-keyring`, or `file`).
+    #[arg(long, value_enum, default_value_t = CredentialBackendArg::Auto, global = true)]
+    credential_backend: CredentialBackendArg,
+
+    /// Emit machine-readable JSON output (ignored by `mcp`, which strictly speaks JSON-RPC on stdout).
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run the single-instance Mnemosyne daemon in the foreground.
+    Daemon {
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long, default_value_t = 2000)]
+        header_timeout_ms: u64,
+        #[arg(long, default_value_t = 5000)]
+        request_timeout_ms: u64,
+        #[arg(long, default_value_t = 64)]
+        max_connections: usize,
+        #[arg(long, default_value_t = 32)]
+        max_in_flight: usize,
+    },
+    /// Ensure the background daemon is running for this data directory and wait until healthy.
+    Start {
+        #[arg(long, default_value_t = 5000)]
+        wait_ms: u64,
+    },
+    /// Gracefully stop the running daemon for this data directory.
+    Stop {
+        #[arg(long, default_value_t = 3000)]
+        wait_ms: u64,
+    },
+    /// Query running daemon status and detect stale endpoints.
+    Status,
+    /// Inspect local directories, permissions/ACLs, credential backend, daemon, and WSL2 interop.
+    Doctor,
+    /// Rotate or revoke the active authentication token.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+    /// Run the stateless MCP stdio thin bridge connecting stdin/stdout to the local daemon.
+    Mcp {
+        #[arg(long, default_value_t = 500)]
+        connect_timeout_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        request_timeout_ms: u64,
+    },
+    /// Translate Windows and WSL2 workspace paths via PAL rules.
+    WslPath {
+        #[arg(long, conflicts_with = "to_windows")]
+        to_wsl: Option<String>,
+        #[arg(long, conflicts_with = "to_wsl")]
+        to_windows: Option<String>,
+        #[arg(long, default_value = "/mnt")]
+        mount_root: String,
+        #[arg(long)]
+        distro: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenAction {
+    /// Atomically generate, store, and activate a new 256-bit bearer credential.
+    Rotate,
+    /// Revoke and erase the active bearer credential immediately.
+    Revoke,
+}
+
+#[derive(Serialize)]
+struct DoctorReport {
+    control_protocol_version: &'static str,
+    data_dir: String,
+    runtime_dir: String,
+    data_dir_private: bool,
+    runtime_dir_private: bool,
+    os_keyring_available: bool,
+    daemon_state: &'static str,
+    daemon_instance_id: Option<String>,
+    wsl: mnemosyne_platform::WslEnvironmentInfo,
+}
+
+fn exit_code_for_platform(err: &PlatformError) -> ExitCode {
+    match err {
+        PlatformError::InvalidArgument(_)
+        | PlatformError::InvalidCredentialFormat(_)
+        | PlatformError::PathMapping(_) => ExitCode::from(2),
+        PlatformError::PermissionTooBroad { .. }
+        | PlatformError::SymlinkRejected(_)
+        | PlatformError::InsecureCredentialStorage(_) => ExitCode::from(3),
+        PlatformError::AlreadyLocked(_) => ExitCode::from(4),
+        PlatformError::CredentialNotFound(_) => ExitCode::from(5),
+        PlatformError::EndpointNotFound(_) => ExitCode::from(6),
+        PlatformError::Protocol(_) => ExitCode::from(7),
+        PlatformError::Io { .. } => ExitCode::from(1),
+    }
+}
+
+fn exit_code_for_daemon(err: &DaemonError) -> ExitCode {
+    match err {
+        DaemonError::Platform(p) => exit_code_for_platform(p),
+        DaemonError::InvalidConfig(_) => ExitCode::from(2),
+        DaemonError::Storage(_) | DaemonError::Io(_) => ExitCode::from(1),
+    }
+}
+
+fn print_output<T: Serialize>(as_json: bool, payload: &T, human_summary: &str) {
+    if as_json {
+        if let Ok(s) = serde_json::to_string_pretty(payload) {
+            println!("{s}");
+        }
+    } else {
+        println!("{human_summary}");
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let policy = CredentialPolicy::from(cli.credential_backend);
+
+    match cli.command {
+        Commands::Mcp {
+            connect_timeout_ms,
+            request_timeout_ms,
+        } => {
+            // CRITICAL (Phase 1B §5): `mnemosyne mcp` must NEVER emit non-protocol text on stdout.
+            let paths = match resolve_and_prepare_paths(
+                cli.data_dir.as_deref(),
+                cli.runtime_dir.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("mnemosyne mcp: failed to prepare runtime paths: {err}");
+                    return exit_code_for_platform(&err);
+                }
+            };
+            let mut cfg = StdioBridgeConfig::new(paths, policy);
+            cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(50));
+            cfg.request_timeout = Duration::from_millis(request_timeout_ms.max(100));
+            if let Err(err) = run_stdio_bridge(cfg).await {
+                eprintln!("mnemosyne mcp: bridge terminated with error: {err}");
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+
+        Commands::Daemon {
+            port,
+            header_timeout_ms,
+            request_timeout_ms,
+            max_connections,
+            max_in_flight,
+        } => {
+            let cfg = DaemonConfig {
+                data_dir: cli.data_dir,
+                runtime_dir: cli.runtime_dir,
+                port,
+                credential_policy: policy,
+                max_connections,
+                max_in_flight_requests: max_in_flight,
+                header_read_timeout: Duration::from_millis(header_timeout_ms.max(50)),
+                request_timeout: Duration::from_millis(request_timeout_ms.max(100)),
+                ..DaemonConfig::default()
+            };
+            let daemon = match RunningDaemon::start(cfg).await {
+                Ok(d) => d,
+                Err(err) => {
+                    eprintln!("mnemosyne daemon: startup failed: {err}");
+                    return exit_code_for_daemon(&err);
+                }
+            };
+            let ep = daemon.endpoint().clone();
+            print_output(
+                cli.json,
+                &ep,
+                &format!(
+                    "daemon started: instance={} http://{}{}",
+                    ep.instance_id, ep.http_addr, ep.mcp_path
+                ),
+            );
+            match daemon.run_until_shutdown().await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("mnemosyne daemon: shutdown error: {err}");
+                    exit_code_for_daemon(&err)
+                }
+            }
+        }
+
+        Commands::Start { wait_ms } => {
+            let paths = match resolve_and_prepare_paths(
+                cli.data_dir.as_deref(),
+                cli.runtime_dir.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("mnemosyne start: {err}");
+                    return exit_code_for_platform(&err);
+                }
+            };
+            let client = ControlClient::new(paths.clone(), policy);
+            if let Ok((_, status)) = client.status().await {
+                print_output(
+                    cli.json,
+                    &serde_json::json!({
+                        "state": "already_running",
+                        "status": status,
+                    }),
+                    &format!("daemon already running (instance={})", status.instance_id),
+                );
+                return ExitCode::SUCCESS;
+            }
+
+            let exe = match env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("mnemosyne start: failed to locate current executable: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+
+            let mut child_args: Vec<OsString> = Vec::new();
+            if let Some(ref d) = cli.data_dir {
+                child_args.push(OsString::from("--data-dir"));
+                child_args.push(d.as_os_str().to_owned());
+            }
+            if let Some(ref r) = cli.runtime_dir {
+                child_args.push(OsString::from("--runtime-dir"));
+                child_args.push(r.as_os_str().to_owned());
+            }
+            let backend_str = match cli.credential_backend {
+                CredentialBackendArg::Auto => "auto",
+                CredentialBackendArg::OsKeyring => "os-keyring",
+                CredentialBackendArg::File => "file",
+            };
+            child_args.push(OsString::from("--credential-backend"));
+            child_args.push(OsString::from(backend_str));
+            child_args.push(OsString::from("daemon"));
+
+            if let Err(err) = spawn_detached_background(&exe, &child_args) {
+                eprintln!("mnemosyne start: {err}");
+                return exit_code_for_platform(&err);
+            }
+
+            let deadline = Instant::now() + Duration::from_millis(wait_ms.max(200));
+            while Instant::now() < deadline {
+                if let Ok((_, status)) = client.status().await {
+                    print_output(
+                        cli.json,
+                        &serde_json::json!({
+                            "state": "started",
+                            "status": status,
+                        }),
+                        &format!(
+                            "daemon ready: instance={} addr={}",
+                            status.instance_id, status.http_addr
+                        ),
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+
+            eprintln!("mnemosyne start: timed out waiting for daemon readiness");
+            ExitCode::from(1)
+        }
+
+        Commands::Stop { wait_ms } => {
+            let paths = match resolve_and_prepare_paths(
+                cli.data_dir.as_deref(),
+                cli.runtime_dir.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("mnemosyne stop: {err}");
+                    return exit_code_for_platform(&err);
+                }
+            };
+            let client = ControlClient::new(paths.clone(), policy);
+            match client.shutdown().await {
+                Ok(ack) => {
+                    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(200));
+                    while Instant::now() < deadline && paths.endpoint_file.exists() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    print_output(
+                        cli.json,
+                        &ack,
+                        &format!("daemon stopped (instance={})", ack.instance_id),
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(
+                    BridgeError::Platform(PlatformError::EndpointNotFound(_))
+                    | BridgeError::Unreachable(_),
+                ) => {
+                    print_output(
+                        cli.json,
+                        &serde_json::json!({ "status": "not_running" }),
+                        "daemon is not running",
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("mnemosyne stop: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+
+        Commands::Status => {
+            let paths = match resolve_and_prepare_paths(
+                cli.data_dir.as_deref(),
+                cli.runtime_dir.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("mnemosyne status: {err}");
+                    return exit_code_for_platform(&err);
+                }
+            };
+            let client = ControlClient::new(paths, policy);
+            match client.status().await {
+                Ok((_, status)) => {
+                    print_output(
+                        cli.json,
+                        &serde_json::json!({
+                            "state": "running",
+                            "status": status,
+                        }),
+                        &format!(
+                            "running: instance={} addr={} sqlite={} wal={}",
+                            status.instance_id,
+                            status.http_addr,
+                            status.storage.sqlite_version,
+                            status.storage.journal_mode
+                        ),
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(BridgeError::Platform(PlatformError::EndpointNotFound(_))) => {
+                    print_output(
+                        cli.json,
+                        &serde_json::json!({ "state": "stopped" }),
+                        "stopped",
+                    );
+                    ExitCode::from(6)
+                }
+                Err(BridgeError::Unreachable(detail)) => {
+                    print_output(
+                        cli.json,
+                        &serde_json::json!({
+                            "state": "stale_endpoint",
+                            "detail": detail,
+                        }),
+                        &format!("stale_endpoint: {detail}"),
+                    );
+                    ExitCode::from(6)
+                }
+                Err(err) => {
+                    eprintln!("mnemosyne status: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+
+        Commands::Doctor => {
+            let paths = match resolve_and_prepare_paths(
+                cli.data_dir.as_deref(),
+                cli.runtime_dir.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("mnemosyne doctor: {err}");
+                    return exit_code_for_platform(&err);
+                }
+            };
+            let data_ok = verify_private_dir(&paths.data_dir).is_ok();
+            let rt_ok = verify_private_dir(&paths.runtime_dir).is_ok();
+            let creds = CredentialManager::new(&paths, policy);
+            let keyring_ok = creds.is_os_keyring_available();
+            let client = ControlClient::new(paths.clone(), policy);
+            let (daemon_state, inst_id) = match client.status().await {
+                Ok((_, st)) => ("running", Some(st.instance_id.to_string())),
+                Err(BridgeError::Platform(PlatformError::EndpointNotFound(_))) => ("stopped", None),
+                Err(BridgeError::Unreachable(_)) => ("stale_endpoint", None),
+                Err(_) => ("degraded", None),
+            };
+            let report = DoctorReport {
+                control_protocol_version: CONTROL_PROTOCOL_VERSION,
+                data_dir: paths.data_dir.display().to_string(),
+                runtime_dir: paths.runtime_dir.display().to_string(),
+                data_dir_private: data_ok,
+                runtime_dir_private: rt_ok,
+                os_keyring_available: keyring_ok,
+                daemon_state,
+                daemon_instance_id: inst_id,
+                wsl: detect_wsl_environment(),
+            };
+            print_output(
+                cli.json,
+                &report,
+                &format!(
+                    "doctor: protocol={} data_private={} runtime_private={} os_keyring={} daemon={}",
+                    report.control_protocol_version,
+                    report.data_dir_private,
+                    report.runtime_dir_private,
+                    report.os_keyring_available,
+                    report.daemon_state
+                ),
+            );
+            if data_ok && rt_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(3)
+            }
+        }
+
+        Commands::Token { action } => {
+            let paths = match resolve_and_prepare_paths(
+                cli.data_dir.as_deref(),
+                cli.runtime_dir.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("mnemosyne token: {err}");
+                    return exit_code_for_platform(&err);
+                }
+            };
+            let client = ControlClient::new(paths, policy);
+            match action {
+                TokenAction::Rotate => match client.rotate_token().await {
+                    Ok(res) => {
+                        print_output(
+                            cli.json,
+                            &res,
+                            &format!(
+                                "rotated credential: instance={} generation={} backend={}",
+                                res.instance_id,
+                                res.credential_generation,
+                                res.credential_backend.as_str()
+                            ),
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("mnemosyne token rotate: {err}");
+                        ExitCode::from(1)
+                    }
+                },
+                TokenAction::Revoke => match client.revoke_token().await {
+                    Ok(res) => {
+                        print_output(
+                            cli.json,
+                            &res,
+                            &format!("revoked credential: instance={}", res.instance_id),
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("mnemosyne token revoke: {err}");
+                        ExitCode::from(1)
+                    }
+                },
+            }
+        }
+
+        Commands::WslPath {
+            to_wsl,
+            to_windows,
+            mount_root,
+            distro,
+        } => {
+            if let Some(win) = to_wsl {
+                match windows_path_to_wsl(&win, &mount_root, distro.as_deref()) {
+                    Ok(mapped) => {
+                        print_output(
+                            cli.json,
+                            &serde_json::json!({ "input": win, "wsl_path": mapped }),
+                            &mapped,
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("mnemosyne wsl-path: {err}");
+                        exit_code_for_platform(&err)
+                    }
+                }
+            } else if let Some(wsl_p) = to_windows {
+                match wsl_path_to_windows(&wsl_p, &mount_root, distro.as_deref()) {
+                    Ok(mapped) => {
+                        print_output(
+                            cli.json,
+                            &serde_json::json!({ "input": wsl_p, "windows_path": mapped }),
+                            &mapped,
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("mnemosyne wsl-path: {err}");
+                        exit_code_for_platform(&err)
+                    }
+                }
+            } else {
+                eprintln!("mnemosyne wsl-path: specify either --to-wsl or --to-windows");
+                ExitCode::from(2)
+            }
+        }
+    }
+}

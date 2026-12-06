@@ -13,7 +13,10 @@ pub mod worker;
 
 pub use backup::BackupStats;
 pub use error::StorageError;
-pub use migration::{Migration, MigrationReport, VALIDATION_MIGRATIONS, apply_migrations};
+pub use migration::{
+    DAEMON_BOOTSTRAP_MIGRATIONS, Migration, MigrationReport, VALIDATION_MIGRATIONS,
+    apply_migrations,
+};
 pub use pragma::{
     HealthReport, SqliteCapabilities, WalCheckpointStats, configure_connection, inspect_health,
     wal_checkpoint_truncate,

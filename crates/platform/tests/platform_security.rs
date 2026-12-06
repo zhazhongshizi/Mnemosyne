@@ -1,0 +1,263 @@
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    thread,
+    time::Duration,
+};
+
+use mnemosyne_platform::{
+    CredentialManager, CredentialPolicy, DataDirLock, LockDiagnosticMetadata, PlatformError,
+    SecretToken, ensure_private_dir, loosen_permissions_for_testing, read_endpoint_checked,
+    resolve_and_prepare_paths, write_endpoint_atomic,
+};
+use mnemosyne_protocol::{
+    CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
+    ENDPOINT_SCHEMA_VERSION, EndpointMetadata,
+};
+use uuid::Uuid;
+
+const LOCK_HOLDER_ENV: &str = "MNEMOSYNE_TEST_LOCK_HOLDER_PATH";
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let p = env::temp_dir().join(format!("mnemosyne-pal-{label}-{}", Uuid::new_v4()));
+        ensure_private_dir(&p).expect("create private temp dir");
+        Self(p)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        for i in 0..5_u64 {
+            if !self.0.exists() || fs::remove_dir_all(&self.0).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10 * (i + 1)));
+        }
+    }
+}
+
+struct ChildKillGuard(Option<Child>);
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn lock_holder_subprocess_entrypoint() {
+    let Some(lock_os) = env::var_os(LOCK_HOLDER_ENV) else {
+        return;
+    };
+    let lock_path = PathBuf::from(lock_os);
+    let _lock = DataDirLock::try_acquire(&lock_path, Uuid::new_v4())
+        .expect("child process must acquire exclusive OS lock");
+    println!("LOCK_HELD_READY");
+    std::io::stdout().flush().expect("flush");
+    thread::sleep(Duration::from_secs(20));
+}
+
+#[test]
+fn multi_process_singleton_lock_contention_and_forcible_kill_recovery() {
+    let temp = TempDirGuard::new("lock-contention");
+    let lock_path = temp.0.join("daemon.lock");
+
+    // 1. Pre-populate a fake PID diagnostic file WITHOUT an OS lock -> must NOT block acquisition!
+    let fake_diag = LockDiagnosticMetadata {
+        pid: std::process::id(),
+        instance_id: Uuid::new_v4(),
+        locked_at_unix_ms: 12345,
+    };
+    fs::write(
+        &lock_path,
+        serde_json::to_vec(&fake_diag).expect("serialize fake pid"),
+    )
+    .expect("write fake pid file");
+
+    {
+        let transient = DataDirLock::try_acquire(&lock_path, Uuid::new_v4())
+            .expect("stale unlocked diagnostic file must never block OS lock");
+        drop(transient);
+    }
+
+    // 2. Spawn real OS child process holding the exclusive lock
+    let exe = env::current_exe().expect("current test exe");
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "lock_holder_subprocess_entrypoint",
+            "--nocapture",
+        ])
+        .env(LOCK_HOLDER_ENV, &lock_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn lock holder");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut guard = ChildKillGuard(Some(child));
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut ready = false;
+    while reader.read_line(&mut line).expect("read stdout") > 0 {
+        if line.contains("LOCK_HELD_READY") {
+            ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(ready, "lock holder child did not report ready");
+
+    // 3. Concurrent contenders across 4 threads must all fail immediately with AlreadyLocked
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let p = lock_path.clone();
+        handles.push(thread::spawn(move || {
+            DataDirLock::try_acquire(&p, Uuid::new_v4())
+        }));
+    }
+    for h in handles {
+        let err = h
+            .join()
+            .expect("join contender")
+            .expect_err("must be locked");
+        assert!(matches!(err, PlatformError::AlreadyLocked(_)));
+    }
+
+    // 4. Forcibly kill the lock holder (TerminateProcess on Windows, SIGKILL on Unix/macOS)
+    let mut killed = guard.0.take().expect("take child");
+    killed.kill().expect("kill child");
+    let status = killed.wait().expect("wait child");
+    assert!(!status.success());
+
+    // 5. OS kernel must have released the lock automatically -> immediate re-acquisition succeeds!
+    let recovered_lock = DataDirLock::try_acquire(&lock_path, Uuid::new_v4())
+        .expect("OS lock must release immediately after forcible process kill");
+    drop(recovered_lock);
+}
+
+#[test]
+fn credential_file_and_runtime_dir_permission_and_acl_negative_tests() {
+    let temp = TempDirGuard::new("acl-perms");
+    let data_dir = temp.0.join("data");
+    let paths = resolve_and_prepare_paths(Some(&data_dir), None).expect("resolve paths");
+
+    // Store credential using ProtectedFileOnly (models headless Linux fallback & Windows DACL file)
+    let creds = CredentialManager::new(&paths, CredentialPolicy::ProtectedFileOnly);
+    let (token, backend) = creds
+        .initialize_or_rotate(true)
+        .expect("write protected secret file");
+    assert_eq!(backend, CredentialBackendKind::ProtectedSecretFile);
+
+    // Publish endpoint.json and assert it contains ZERO secret token characters
+    let ep = EndpointMetadata {
+        schema_version: ENDPOINT_SCHEMA_VERSION,
+        control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
+        instance_id: Uuid::new_v4(),
+        pid: 1,
+        http_addr: "127.0.0.1:43210".parse().expect("socket addr"),
+        mcp_path: DEFAULT_MCP_PATH.to_owned(),
+        control_path: DEFAULT_CONTROL_PATH.to_owned(),
+        started_at_unix_ms: 100,
+        credential_backend: backend,
+        credential_generation: 1,
+    };
+    write_endpoint_atomic(&paths.endpoint_file, &ep).expect("write endpoint");
+    let ep_raw = fs::read_to_string(&paths.endpoint_file).expect("read raw endpoint");
+    assert!(
+        !ep_raw.contains(token.as_hex_str()),
+        "endpoint.json must never contain plaintext token"
+    );
+
+    // Valid private permissions succeed
+    let (loaded, _) = creds
+        .load(Some(CredentialBackendKind::ProtectedSecretFile))
+        .expect("load valid private credential");
+    assert_eq!(loaded, token);
+
+    // NEGATIVE TEST 1: Loosen permissions/ACL on `auth.token` (`0644` on Unix / `Everyone` read ACE on Windows)
+    loosen_permissions_for_testing(&paths.secret_file, false).expect("loosen secret file");
+    let bad_file_err = creds
+        .load(Some(CredentialBackendKind::ProtectedSecretFile))
+        .expect_err("overly broad credential file permissions/ACL must be rejected");
+    assert!(
+        matches!(bad_file_err, PlatformError::PermissionTooBroad { .. }),
+        "expected PermissionTooBroad, got {bad_file_err:?}"
+    );
+
+    // Revoke cleans up the file
+    creds.revoke().expect("revoke secret file");
+    assert!(!paths.secret_file.exists());
+
+    // NEGATIVE TEST 2: Loosen permissions/ACL on `runtime_dir` (`0755` on Unix / `Everyone` ACE on Windows)
+    loosen_permissions_for_testing(&paths.runtime_dir, true).expect("loosen runtime dir");
+    let bad_dir_read = read_endpoint_checked(&paths.endpoint_file)
+        .expect_err("endpoint inside insecure runtime_dir must be rejected");
+    assert!(matches!(
+        bad_dir_read,
+        PlatformError::PermissionTooBroad { .. }
+    ));
+
+    let bad_dir_ensure = ensure_private_dir(&paths.runtime_dir)
+        .expect_err("ensure_private_dir must refuse pre-existing insecure directory");
+    assert!(matches!(
+        bad_dir_ensure,
+        PlatformError::PermissionTooBroad { .. }
+    ));
+}
+
+#[test]
+fn credential_rotation_revocation_and_optional_os_keyring_roundtrip() {
+    let temp = TempDirGuard::new("cred-lifecycle");
+    let paths = resolve_and_prepare_paths(Some(&temp.0.join("d")), None).expect("paths");
+
+    // 1. SecretToken redacts Debug and matches constant-time header
+    let tok = SecretToken::generate().expect("generate");
+    assert_eq!(format!("{tok:?}"), "SecretToken([REDACTED])");
+    let hdr = tok.to_bearer_header_value();
+    assert!(tok.matches_authorization_header(hdr.as_bytes()));
+    assert!(!tok.matches_authorization_header(b"Bearer wrong"));
+
+    // 2. ProtectedFileOnly rotate & revoke
+    let file_mgr = CredentialManager::new(&paths, CredentialPolicy::ProtectedFileOnly);
+    let (t1, _) = file_mgr.initialize_or_rotate(true).expect("init t1");
+    let (t2, _) = file_mgr.initialize_or_rotate(true).expect("rotate t2");
+    assert_ne!(t1, t2);
+    let (loaded_t2, _) = file_mgr
+        .load(Some(CredentialBackendKind::ProtectedSecretFile))
+        .expect("load t2");
+    assert_eq!(loaded_t2, t2);
+    file_mgr.revoke().expect("revoke");
+    assert!(matches!(
+        file_mgr.load(Some(CredentialBackendKind::ProtectedSecretFile)),
+        Err(PlatformError::CredentialNotFound(_))
+    ));
+
+    // 3. AutoSafe policy succeeds on every platform (either OS keyring or verified 0600/DACL file)
+    // Always revoke at end so no test entry remains in host keyring!
+    let auto_mgr = CredentialManager::new(&paths, CredentialPolicy::AutoSafe);
+    struct RevokeGuard(CredentialManager);
+    impl Drop for RevokeGuard {
+        fn drop(&mut self) {
+            let _ = self.0.revoke();
+        }
+    }
+    let cleanup = RevokeGuard(auto_mgr.clone());
+    let (auto_tok, chosen_backend) = auto_mgr
+        .initialize_or_rotate(true)
+        .expect("AutoSafe credential init must succeed");
+    let (auto_loaded, _) = auto_mgr
+        .load(Some(chosen_backend))
+        .expect("AutoSafe credential load must succeed");
+    assert_eq!(auto_tok, auto_loaded);
+    drop(cleanup);
+}
