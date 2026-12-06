@@ -8,6 +8,7 @@ cargo check --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 node tests/probe.mjs
+cargo run --release --locked -p mnemosyne-storage --example phase1a_bench
 ```
 
 测试脚本从 Cargo 的 JSON 输出获得二进制路径，生成一次性的随机 bearer，启动一个子进程。两个独立协议客户端分别执行初始化、发现工具与调用，再比较两个实例 UUID。测试也覆盖未认证、错误凭据、Host、Origin 和请求大小。脚本结束时关闭测试进程。自动化需要本机 TCP 双向访问；受限沙箱可能拒绝连接。
@@ -51,6 +52,6 @@ cargo run --locked -p mnemosyne-probe
 
 [原生工作流](../.github/workflows/native.yml) 遵循 [ADR-001](adr/001-platform.md) 与 [ADR-007](adr/007-release.md)：
 
-- **三平台原生矩阵（`probe`）**：在 `windows-2022`、`ubuntu-24.04`、`macos-15` 原生 runner 上分别校验 `rustc` host、显式配置测试用 Node.js 24 LTS（与 GitHub Actions 自身的 `node24` 运行时解耦），并运行格式化、检查、Clippy、单测与 `node tests/probe.mjs`。
+- **三平台原生矩阵（`probe`）**：在 `windows-2022`、`ubuntu-24.04`、`macos-15` 原生 runner 上分别校验 `rustc` host、显式配置测试用 Node.js 24 LTS（与 GitHub Actions 自身的 `node24` 运行时解耦），并运行格式化、检查、Clippy、全量单测/集成测试（含 `mnemosyne-storage` 专用线程、超时回滚、强杀恢复、在线热备与六类语料 FTS5 对比）、`node tests/probe.mjs` 及 `--release` 存储检索基准（`phase1a_bench`）。
 - **供应链与许可审计（`audit`）**：在 `ubuntu-24.04` 上运行 `cargo deny check`（依据根目录 [deny.toml](../deny.toml)）与 `cargo audit`。本机如已安装对应工具可直接运行相同命令。
 - **安全约束**：只读仓库权限（`contents: read`）、无需厂商凭据、全部第三方 Actions 均以完整 Commit SHA 锁定。代码上传和远端执行需负责人授权；当前结果见[验收报告](phase-0.md)、[交叉审查报告](phase-0-review.md)与[Phase 0 收尾报告](phase-0-final.md)。

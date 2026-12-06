@@ -1,0 +1,22 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+pub mod backup;
+pub mod error;
+pub mod fts_eval;
+pub mod migration;
+pub mod pragma;
+pub mod temp_dir;
+pub mod worker;
+
+pub use backup::BackupStats;
+pub use error::StorageError;
+pub use migration::{Migration, MigrationReport, VALIDATION_MIGRATIONS, apply_migrations};
+pub use pragma::{
+    HealthReport, SqliteCapabilities, WalCheckpointStats, configure_connection, inspect_health,
+    wal_checkpoint_truncate,
+};
+pub use temp_dir::IsolatedTempDir;
+pub use worker::{RequestOptions, StorageConfig, StorageHandle, StorageWorker};

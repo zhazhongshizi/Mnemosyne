@@ -1,4 +1,4 @@
-name: Phase 0 native smoke and audit
+name: Native validation and audit
 on: [push, pull_request, workflow_dispatch]
 
 permissions:
@@ -51,6 +51,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: node tests/probe.mjs
+      - run: cargo run --release --locked -p mnemosyne-storage --example phase1a_bench
 
   audit:
     runs-on: ubuntu-24.04
