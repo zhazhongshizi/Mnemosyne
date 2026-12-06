@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use mnemosyne_bridge::{BridgeError, ControlClient, StdioBridgeConfig, run_stdio_bridge};
 use mnemosyne_daemon::{DaemonConfig, DaemonError, RunningDaemon};
 use mnemosyne_platform::{
-    CredentialManager, CredentialPolicy, PlatformError, detect_wsl_environment,
+    CredentialManager, CredentialPolicy, DataDirLock, PlatformError, detect_wsl_environment,
     resolve_and_prepare_paths, spawn_detached_background, verify_private_dir, windows_path_to_wsl,
     wsl_path_to_windows,
 };
@@ -341,7 +341,10 @@ async fn main() -> ExitCode {
             match client.shutdown().await {
                 Ok(ack) => {
                     let deadline = Instant::now() + Duration::from_millis(wait_ms.max(200));
-                    while Instant::now() < deadline && paths.endpoint_file.exists() {
+                    while Instant::now() < deadline
+                        && (paths.endpoint_file.exists()
+                            || !DataDirLock::is_unlocked(&paths.lock_file))
+                    {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                     print_output(

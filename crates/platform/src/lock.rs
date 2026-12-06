@@ -92,6 +92,25 @@ impl DataDirLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Non-destructively probes whether the OS exclusive lock on `lock_path` has been released,
+    /// without mutating diagnostic contents. Used by `mnemosyne stop` to wait until WAL checkpoint
+    /// and process exit have fully released the lock.
+    pub fn is_unlocked(lock_path: &Path) -> bool {
+        if !lock_path.exists() {
+            return true;
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+            return false;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 impl Drop for DataDirLock {

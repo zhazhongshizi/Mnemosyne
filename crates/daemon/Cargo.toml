@@ -10,9 +10,9 @@ publish = false
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
-mnemosyne-platform = { path = "../platform" }
-mnemosyne-protocol = { path = "../protocol" }
-mnemosyne-storage = { path = "../storage" }
+mnemosyne-platform = { version = "0.1.0", path = "../platform" }
+mnemosyne-protocol = { version = "0.1.0", path = "../protocol" }
+mnemosyne-storage = { version = "0.1.0", path = "../storage" }
 rmcp = { version = "=3.12.1", default-features = false, features = [
     "macros",
     "server",
@@ -34,4 +34,4 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [dev-dependencies]
 bytes = "1"
 http = "1"
-mnemosyne-bridge = { path = "../bridge" }
+mnemosyne-bridge = { version = "0.1.0", path = "../bridge" }

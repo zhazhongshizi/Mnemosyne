@@ -128,14 +128,26 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
         .arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn foreground daemon");
     let mut fg_guard = StdChildGuard(Some(child));
 
     // Wait until status is running
     let mut killed_instance_id = String::new();
-    for _ in 0..50 {
+    for _ in 0..100 {
+        if let Some(c) = fg_guard.0.as_mut()
+            && let Ok(Some(exit_status)) = c.try_wait()
+        {
+            let mut err_buf = String::new();
+            if let Some(mut stderr) = c.stderr.take() {
+                use std::io::Read;
+                let _ = stderr.read_to_string(&mut err_buf);
+            }
+            panic!(
+                "foreground daemon exited prematurely with status {exit_status}; stderr: {err_buf}"
+            );
+        }
         let (c, b) = run_cli_json(&data_dir, &["status"]);
         if c == 0 {
             killed_instance_id = b["status"]["instance_id"]
@@ -144,7 +156,7 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
                 .to_owned();
             break;
         }
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(50));
     }
     assert!(
         !killed_instance_id.is_empty(),
