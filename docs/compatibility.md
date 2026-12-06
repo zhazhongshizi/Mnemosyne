@@ -6,11 +6,11 @@
 
 | 平台 | 目标 | 原生构建与协议测试 | 官方客户端/桌面 |
 |---|---|---|---|
-| Windows x86_64 | Tier 1，MSVC | PASS，本机 25H2 build 26200、`rustc 1.96.0`；托管 `windows-2022`（Phase 0 Run `47618082934` 及 Phase 1A 存储/FTS5 验证 Run `47620847208` / Job `145991347373`，`x86_64-pc-windows-msvc`）PASS | Codex CLI `0.173.0` + AGY CLI `1.5.25` 本机实测 PASS；桌面 UI `unknown`（NOT RUN） |
-| Linux x86_64 | Tier 1，GNU | PASS，托管 `ubuntu-24.04`（Phase 0 Run `47618082934` 及 Phase 1A 存储/FTS5 验证 Run `47620847208` / Job `145991347383`，`x86_64-unknown-linux-gnu`；`audit` Job `145991347110` PASS；发行包 glibc 基线另行解耦） | `unknown`（NOT RUN，真机客户端待测） |
-| macOS ARM64 | Tier 1，Apple Silicon | PASS，托管 `macos-15`（Phase 0 Run `47618082934` 及 Phase 1A 存储/FTS5 验证 Run `47620847208` / Job `145991347262`，`macos-15-arm64` / `aarch64-apple-darwin`） | `unknown`（NOT RUN，真机客户端待测） |
+| Windows x86_64 | Tier 1，MSVC | PASS，本机 25H2 build 26200、`rustc 1.96.0`；托管 `windows-2022`（Phase 0 Run `47618082934`、Phase 1A 存储验证 Run `47620847208` 及 Phase 1B Daemon/PAL/薄桥验证 Run `47640416871` / Job `146053284917`，`x86_64-pc-windows-msvc`）PASS | Codex CLI `0.173.0` + AGY CLI `1.5.25` 本机探针实测 PASS；桌面 UI `unknown`（NOT RUN） |
+| Linux x86_64 | Tier 1，GNU | PASS，托管 `ubuntu-24.04`（Phase 0 Run `47618082934`、Phase 1A 存储验证 Run `47620847208` 及 Phase 1B Daemon/PAL/薄桥验证 Run `47640416871` / Job `146053284916`，`x86_64-unknown-linux-gnu`；`audit` Job `146053284674` PASS；发行包 glibc 基线另行解耦） | `unknown`（NOT RUN，真机客户端待测） |
+| macOS ARM64 | Tier 1，Apple Silicon | PASS，托管 `macos-15`（Phase 0 Run `47618082934`、Phase 1A 存储验证 Run `47620847208` 及 Phase 1B Daemon/PAL/薄桥验证 Run `47640416871` / Job `146053284834`，`macos-15-arm64` / `aarch64-apple-darwin`） | `unknown`（NOT RUN，真机客户端待测） |
 | Windows ARM64、Linux ARM64、macOS x86_64 | Tier 2 | NOT RUN（实验性） | `unknown`（NOT RUN） |
-| WSL2 | 同环境和 Windows 跨环境分别验证 | 专项不计入原生 Linux runner；NAT 隔离已复核，纯 WSL 构建与 WSL2 Interop 薄桥待 Phase 1 实测（详见[验收报告](phase-0.md)、[收尾报告](phase-0-final.md)） | `unknown`（NOT RUN） |
+| WSL2 | 同环境和 Windows 跨环境分别验证 | **跨环境 Interop 薄桥 PASS**：Windows 11 25H2 + Arch Linux WSL2（`6.18.33.2-microsoft-standard-WSL2`，NAT 隔离已复核）经 `WSLInterop` 调用宿主 `mnemosyne.exe mcp` 返回同一 Daemon UUID 且 PAL 路径映射与 `wslpath -u` 一致（详见 [Phase 1B 报告](phase-1b.md)）；WSL2 内部纯 Linux 原生构建保持 `NOT RUN` | `unknown`（WSL2 内官方客户端实测 NOT RUN） |
 
 ## 厂商接入实测证据
 
@@ -21,7 +21,7 @@
 | Antigravity CLI `1.5.25`（ACP 模式），Windows x64 | 安装器校验 SHA-512，Google LLC 可执行文件签名有效。临时隔离配置 `agy mcp list` 与 `agy acp --stdio --process-per-session` 传入 HTTP MCP 端点和短期 bearer；附加独立最小模型回合（`session/prompt` + 标准 ACP `session/request_permission` 审批） | PASS（`supported`），协商 ACP v1 与 `mcpCapabilities.http: true`，创建会话，经标准权限审批后由模型主动调用 `mcp_probe_probe_health` 并返回与 Codex App Server / Wire 客户端完全一致的运行实例 UUID（3 次 200 OK 认证请求：initialize / tools/list / tools/call）。取消（`session/cancel`）与配额边界 `unknown`（NOT RUN） |
 | Antigravity CLI `1.5.25`（Headless `-p` 模式 + 工作区定制），Windows x64 | 临时 Git 工作区加载 `.agents/plugins/mnem/`（`plugin.json` + `mcp_config.json` 使用 `url` 键 + `skills/`）、根目录 `AGENTS.md`、`.agents/hooks.json`（`SessionStart`），使用会话级 `--settings` 授权 `mcp(*)`，不修改全局配置、不使用 `--dangerously-skip-permissions` | PASS（`supported`），`agy plugin validate --strict --json` 通过；Headless `-p --output-format stream-json` 下模型主动调用 `probe_health` 并返回与 Wire 一致的实例 UUID；`AGENTS.md`、Skill 按需读取与 `SessionStart` Hook 注入均实测生效。注：独立 `.agents/mcp_config.json` 未被 `agy mcp list` 识别（`unsupported`） |
 | Antigravity Desktop `2.38.0.0`，Windows x64 | 已核对 Google LLC 有效签名。与 CLI 共用 `~/.gemini/config/mcp_config.json`、工作区 `.agents/plugins/`、`AGENTS.md` 规则发现与统一本机认证层；当前桌面会话已直接观察到仓库 `AGENTS.md` 自动加载与其他本地/插件 MCP 服务接入 | 根目录 `AGENTS.md` 加载 `supported`；桌面 App 直接接入 `mnemosyne` MCP（需用户授权配置或重载工作区插件）及 UI 审批/账户登录流保持 `unknown`（NOT RUN） |
-| 两个独立协议测试客户端，Windows / Linux / macOS | 各自协商 MCP 2025-11-25，发送 `initialized`、`tools/list`、`tools/call`，传同一短期 bearer | PASS，三平台原生 CI 与 Windows 真机均返回相同实例 UUID；仅覆盖该协议与安全边界路径 |
+| 独立协议测试客户端，Windows / Linux / macOS / Arch Linux WSL2 | 各自协商 MCP 2025-11-25，覆盖受认证 Streamable HTTP（`probe_health` / `daemon_health`）与无状态 `mnemosyne mcp` `stdio` 薄桥（含在线令牌轮换、Daemon 重启重握手、取消与 WSL2 Interop） | PASS，三平台原生 CI、Windows 真机与 Arch Linux WSL2 Interop 均返回一致实例 UUID；仅覆盖协议与安全边界路径 |
 
 本项目不读取厂商凭据来判定账户状态。上述两个官方 runtime 的测试按顺序访问同一个存活的 Rust 进程。[复测命令](development.md)
 
@@ -29,7 +29,7 @@
 
 | 客户端 / 环境 | MCP 工具调用 | Plugin / Rule / Skill | 自动 Hooks | ACP / App Server / Headless（Phase 4 范围） | 缺失或失败时的标准降级路径 |
 |---|---|---|---|---|---|
-| Codex CLI `0.173.0`（Windows x64） | `supported`（HTTP + 环境变量 bearer 已验证；`stdio` 薄桥待 Phase 1 验证） | `unknown`（打包与规则加载 NOT RUN） | `unknown`（`hooks/hooks.json` NOT RUN） | App Server 基础工具发现/调用 `supported`；完整任务生命周期与 SDK `unknown` | 无 Hook/插件时降级至手动 MCP 配置、Skill 指引或 `mnemosyne` CLI |
+| Codex CLI `0.173.0`（Windows x64） | `supported`（HTTP + 环境变量 bearer 探针已验证；真实 Codex CLI 挂载 `mnemosyne mcp` `stdio` 薄桥待 Phase 2 插件接入实测，当前 NOT RUN） | `unknown`（打包与规则加载 NOT RUN） | `unknown`（`hooks/hooks.json` NOT RUN） | App Server 基础工具发现/调用 `supported`；完整任务生命周期与 SDK `unknown` | 无 Hook/插件时降级至手动 MCP 配置、Skill 指引或 `mnemosyne` CLI |
 | Codex Desktop（全平台） | `unknown`（NOT RUN） | `unknown`（NOT RUN） | `unknown`（NOT RUN） | 桌面既有会话自动唤醒/接管不作假设（`unknown` / 非目标） | 人工在前台会话调用 MCP/Skill，或使用独立 CLI/`mnemosyne` CLI |
 | Antigravity CLI `1.5.25`（Windows x64） | `supported`（HTTP 已验证；Phase 1 优先走 `mnemosyne mcp` `stdio` 薄桥防令牌明文落盘） | `supported`（`.agents/plugins/`、`AGENTS.md`、Skill 已验证；工具全名受 64 字符上限约束；旧版 HTTP+SSE 与独立 `.agents/mcp_config.json` `unsupported`） | `SessionStart` `supported`；`PreToolUse` / `PostToolUse` / `Stop` `unknown`（NOT RUN） | ACP v1 会话与单轮审批调用、Headless `-p` `supported`；`session/cancel` 与配额边界 `unknown` | Hook 不可用或受限时降级至 Skill、手动 MCP 调用或 `mnemosyne` CLI |
 | Antigravity Desktop `2.38.0.0`（Windows x64） | `unknown`（针对本项目探针的 UI 挂载与审批 NOT RUN） | 根目录 `AGENTS.md` `supported`；插件挂载本项目服务 `unknown`（NOT RUN） | `unknown`（桌面生命周期事件 NOT RUN） | 桌面既有会话外部自动唤醒/接管不作假设（`unknown` / 非目标） | 用户前台会话手动触发 Skill/MCP，或由独立 CLI worker / `mnemosyne` CLI 执行 |
