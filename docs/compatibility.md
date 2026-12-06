@@ -6,9 +6,9 @@
 
 | 平台 | 目标 | 原生构建与协议测试 | 官方客户端/桌面 |
 |---|---|---|---|
-| Windows x86_64 | Tier 1，MSVC | PASS，本机 25H2 build 26200、`rustc 1.96.0`；托管 `windows-2022`（Run `47615585272` / Job `145974865145` 及最新 `main` Run `47615999890` / Job `145976134618`，`x86_64-pc-windows-msvc`）PASS | Codex CLI `0.173.0` + AGY CLI `1.5.25` 本机实测 PASS；桌面 UI `unknown`（NOT RUN） |
-| Linux x86_64 | Tier 1，GNU | PASS，托管 `ubuntu-24.04`（Run `47615585272` / Job `145974865120` 及最新 `main` Run `47615999890` / Job `145976134612`，`x86_64-unknown-linux-gnu`；`audit` Job `145974864963` / `145976134644` PASS；发行包 glibc 基线另行解耦） | `unknown`（NOT RUN，真机客户端待测） |
-| macOS ARM64 | Tier 1，Apple Silicon | PASS，托管 `macos-15`（Run `47615585272` / Job `145974865205` 及最新 `main` Run `47615999890` / Job `145976134422`，`macos-15-arm64` / `aarch64-apple-darwin`） | `unknown`（NOT RUN，真机客户端待测） |
+| Windows x86_64 | Tier 1，MSVC | PASS，本机 25H2 build 26200、`rustc 1.96.0`；托管 `windows-2022`（Phase 0 Run `47618082934` 及 Phase 1A 存储/FTS5 验证 Run `47620847208` / Job `145991347373`，`x86_64-pc-windows-msvc`）PASS | Codex CLI `0.173.0` + AGY CLI `1.5.25` 本机实测 PASS；桌面 UI `unknown`（NOT RUN） |
+| Linux x86_64 | Tier 1，GNU | PASS，托管 `ubuntu-24.04`（Phase 0 Run `47618082934` 及 Phase 1A 存储/FTS5 验证 Run `47620847208` / Job `145991347383`，`x86_64-unknown-linux-gnu`；`audit` Job `145991347110` PASS；发行包 glibc 基线另行解耦） | `unknown`（NOT RUN，真机客户端待测） |
+| macOS ARM64 | Tier 1，Apple Silicon | PASS，托管 `macos-15`（Phase 0 Run `47618082934` 及 Phase 1A 存储/FTS5 验证 Run `47620847208` / Job `145991347262`，`macos-15-arm64` / `aarch64-apple-darwin`） | `unknown`（NOT RUN，真机客户端待测） |
 | Windows ARM64、Linux ARM64、macOS x86_64 | Tier 2 | NOT RUN（实验性） | `unknown`（NOT RUN） |
 | WSL2 | 同环境和 Windows 跨环境分别验证 | 专项不计入原生 Linux runner；NAT 隔离已复核，纯 WSL 构建与 WSL2 Interop 薄桥待 Phase 1 实测（详见[验收报告](phase-0.md)、[收尾报告](phase-0-final.md)） | `unknown`（NOT RUN） |
 
