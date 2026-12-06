@@ -213,9 +213,9 @@ pub(crate) fn restore_connection_from_file(
     dst_canonical: &Path,
     backup_path: &Path,
 ) -> Result<HealthReport, StorageError> {
-    if !backup_path.is_file() {
+    if !fs::symlink_metadata(backup_path).is_ok_and(|metadata| metadata.is_file()) {
         return Err(StorageError::InvalidArgument(format!(
-            "backup file does not exist: {}",
+            "backup path must name an existing regular file: {}",
             backup_path.display()
         )));
     }
@@ -230,8 +230,10 @@ pub(crate) fn restore_connection_from_file(
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut src_conn =
-        Connection::open_with_flags(backup_path, flags).map_err(StorageError::from_rusqlite)?;
+    // Open the path checked above. NOFOLLOW then permits system directory
+    // aliases such as macOS /var, while the caller's backup leaf must be a file.
+    let mut src_conn = Connection::open_with_flags(&backup_canonical, flags)
+        .map_err(StorageError::from_rusqlite)?;
     src_conn
         .execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")
         .map_err(StorageError::from_rusqlite)?;

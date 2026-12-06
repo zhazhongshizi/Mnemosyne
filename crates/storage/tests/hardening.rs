@@ -86,6 +86,36 @@ async fn full_queue_shutdown_closes_admission_and_drains_accepted_transactions()
     worker.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_allows_a_canonicalized_parent_alias_and_rejects_a_symlink_leaf() {
+    use std::os::unix::fs::symlink;
+
+    let temp = IsolatedTempDir::new("restore-parent-alias").unwrap();
+    let (worker, _) = StorageWorker::open(StorageConfig::new(temp.path().join("live.db"))).unwrap();
+    let handle = worker.handle();
+    handle.migrate(VALIDATION_MIGRATIONS).await.unwrap();
+
+    let backups = temp.path().join("backups");
+    std::fs::create_dir(&backups).unwrap();
+    let backup = backups.join("snapshot.db");
+    handle.online_backup(&backup, 256).await.unwrap();
+    let alias = temp.path().join("backup-directory-alias");
+    symlink(&backups, &alias).unwrap();
+    handle
+        .restore_from_backup(alias.join("snapshot.db"))
+        .await
+        .unwrap();
+
+    let leaf = backups.join("backup-file-link.db");
+    symlink(&backup, &leaf).unwrap();
+    assert!(matches!(
+        handle.restore_from_backup(leaf).await,
+        Err(StorageError::InvalidArgument(_))
+    ));
+    worker.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_worker_retains_ownership_until_accepted_transaction_finishes() {
     let temp = IsolatedTempDir::new("worker-drop").unwrap();
