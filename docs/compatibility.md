@@ -4,9 +4,9 @@
 
 | 平台 | 目标 | 原生构建与协议测试 | 官方客户端/桌面 |
 |---|---|---|---|
-| Windows x86_64 | Tier 1，MSVC | PASS，本机 25H2 build 26200、rustc 1.96.0。托管 windows-2022 尚未运行 | Codex App Server 已调用；见下表 |
-| Linux x86_64 | Tier 1，GNU | `ubuntu-24.04` 托管作业 NOT RUN（ADR-001 已定案；发行包 glibc 基线另行解耦） | NOT RUN |
-| macOS ARM64 | Tier 1，Apple Silicon | macos-15 托管作业 NOT RUN | NOT RUN |
+| Windows x86_64 | Tier 1，MSVC | PASS，本机 25H2 build 26200、rustc 1.96.0；托管 `windows-2022`（Run `47615585272` / Job `145974865145`，`x86_64-pc-windows-msvc`）PASS | Codex CLI `0.173.0` + AGY CLI `1.5.25` 本机实测 PASS；桌面 UI NOT RUN |
+| Linux x86_64 | Tier 1，GNU | PASS，托管 `ubuntu-24.04`（Run `47615585272` / Job `145974865120`，`x86_64-unknown-linux-gnu`；`audit` Job `145974864963` PASS；发行包 glibc 基线另行解耦） | NOT RUN（真机客户端待测） |
+| macOS ARM64 | Tier 1，Apple Silicon | PASS，托管 `macos-15`（Run `47615585272` / Job `145974865205`，`macos-15-arm64` / `aarch64-apple-darwin`） | NOT RUN（真机客户端待测） |
 | Windows ARM64、Linux ARM64、macOS x86_64 | Tier 2 | NOT RUN | NOT RUN |
 | WSL2 | 同环境和 Windows 跨环境分别验证 | 专项不计入原生 Linux runner；详见[验收报告](phase-0.md) | NOT RUN |
 
