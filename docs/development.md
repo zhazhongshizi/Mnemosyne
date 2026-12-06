@@ -1,0 +1,44 @@
+# 本地开发与复测
+
+在仓库根目录运行。构建需要 Rust 1.96.0、平台原生链接器，以及首次下载锁定依赖的网络条件。安装 rustup 后会按根目录工具链文件选择 rustfmt 和 Clippy。协议及客户端测试另需 Node.js 22 或更新版本，只使用 Node 标准库。
+
+```sh
+cargo fmt --all -- --check
+cargo check --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+node tests/probe.mjs
+```
+
+测试脚本从 Cargo 的 JSON 输出获得二进制路径，生成一次性的随机 bearer，启动一个子进程。两个独立协议客户端分别执行初始化、发现工具与调用，再比较两个实例 UUID。测试也覆盖未认证、错误凭据、Host、Origin 和请求大小。脚本结束时关闭测试进程。自动化需要本机 TCP 双向访问；受限沙箱可能拒绝连接。
+
+## 从 Codex 官方 runtime 复测
+
+```sh
+node tests/probe.mjs --codex "<Codex 原生可执行文件路径>"
+```
+
+必须传入原生可执行文件或 PATH 上的原生命令。脚本使用临时工作目录和独立 CODEX_HOME、进程级 MCP 配置；依次执行 App Server initialize、mcpServerStatus/list、临时只读 thread/start、mcpServer/tool/call，核对 UUID。未创建模型 turn。Windows 上的 npm 包装脚本可以通过包内自带的原生程序替代。失败信息按操作返回，真实桌面 UI 需单独验收。[App Server 协议](https://learn.chatgpt.com/docs/app-server)
+
+## 与 Antigravity CLI 共用同一实例
+
+```sh
+node tests/probe.mjs --codex "<Codex 原生可执行文件路径>" --agy "<agy 原生可执行文件路径>"
+```
+
+也可以只传 `--agy`。脚本为 agy 创建临时用户目录和项目，使用独立 MCP 配置运行 `agy mcp list`。随后通过 `agy acp --stdio --process-per-session` 协商 ACP v1 和 HTTP 能力，在 `session/new` 中传入同一地址和认证头。仅 Google 客户端带测试回执标记；脚本检查 Rust 服务完成已认证请求后发出的固定回执。配置列表、ACP 会话创建和服务端回执分别断言。脚本不发送 session/prompt，不能证明模型实际使用了工具。若运行时拒绝或超时，以最后一个通过的断言判定证据边界。
+
+## 单独启动和停止
+
+用密码学随机数生成器创建 32 字节并编码为 64 个十六进制字符，将其作为进程环境变量 `MNEMOSYNE_PROBE_TOKEN`。PowerShell 7 示例：
+
+```powershell
+$env:MNEMOSYNE_PROBE_TOKEN = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+cargo run --locked -p mnemosyne-probe
+```
+
+在 POSIX shell 中可用 `export MNEMOSYNE_PROBE_TOKEN="$(openssl rand -hex 32)"` 后运行同一 Cargo 命令。程序 stdout 第一行为本机 `http://127.0.0.1:<port>/mcp`。将同一地址分别提供给客户端，认证头采用 `Bearer <该进程的令牌>`。Ctrl+C 停止服务，然后清除测试环境变量。新启动会产生新地址和新实例 UUID；请同时生成新令牌。
+
+## 三平台 CI
+
+[原生工作流](../.github/workflows/native.yml) 对三个 Tier 1 host 分别执行同一套五步检查。GitHub 托管 runner 自带 Node 和 PowerShell。工作流使用只读仓库权限，无需厂商凭据。代码上传和远端执行需负责人授权；当前结果见[验收报告](phase-0.md)。

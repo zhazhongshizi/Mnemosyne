@@ -1,0 +1,346 @@
+# Mnemosyne — 项目开发计划（PLAN）
+
+> 版本：v0.1 / 架构基线草案 · 2026-12-06  
+> 状态：待项目负责人确认；本文是设计与验收计划，不代表任何功能已经实现。  
+> 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
+
+## 1. 项目定义
+
+Mnemosyne 是一个本地优先、跨平台、与模型厂商解耦的 Agent 工作记忆与协作中间层。首批接入 OpenAI Codex 与 Google Antigravity（AGY），保留各自的官方 App、CLI、Runtime、认证、权限和额度体系，不替代原生客户端、不代理裸模型 API、不修改第三方 Harness。
+
+核心价值：让不同 Agent、不同会话、不同时间段能够恢复同一项目的真实工作状态，交换任务、保留决策和经验，并在用户授权范围内执行协作。即使某一厂商的接口变化，项目数据与核心服务仍然可用。
+
+### 1.1 典型使用场景
+
+- Codex 完成重构，将进度、未执行的测试、关键决策和 Git SHA 写入共享记忆；AGY 新会话读取并继续测试；Codex 再接手修复。
+- 用户关闭客户端或重启电脑后，新的 Agent 会话可以恢复最近的有效检查点。
+- Agent 在需要时向另一个 Agent 发出审查任务，独立工作区内执行，提交结果供原 Agent 或用户审核。
+- 项目遇到曾经解决过的 Bug 时，根据关键词或语义检索历史经验，而不是重新探索。
+- 将来可更换 Embedding 后端或接入其他 Agent，已有数据无需依赖原客户端才能访问。
+
+### 1.2 非目标
+
+- 不做通用聊天客户端、模型网关、订阅额度合并器或第三方客户端魔改工具。
+- 不读取官方客户端私有会话库、OAuth 凭据、内部 API，不模拟点击以绕过公开接口或权限。
+- MVP 不要求自动唤醒桌面 App、双向实时同步原生聊天记录、跨设备同步、远程任意命令执行、GPU/NPU、GUI、复杂任务编排。
+- 不承诺对所有 Agent 提供等价的能力；不把插件机制视为万能的后台执行接口。
+- 不把 Agent 对历史的描述当成已验证事实，不自动把全部聊天或源码存入记忆库。
+
+## 2. 架构原则与平台矩阵
+
+1. **Cross-platform first**：平台差异在边界解决，首个可运行版本即进入三平台 CI。
+2. **Local first**：默认离线可读写记忆，数据由用户控制；向模型发送的数据仍会按其运行环境与服务条款处理。
+3. **Agent agnostic**：核心数据模型不依赖 Codex/AGY 特定会话 ID、模型名或消息格式。
+4. **Headless first**：Daemon 与 CLI 独立工作；GUI 只是 API 客户端。
+5. **Capability-based**：按探测出的能力启用功能，缺失能力可降级，不虚构支持。
+6. **Small core, optional extensions**：先实现共享记忆，待有真实需求再加入独立模块；避免预先造出过度抽象的框架。
+
+| 平台/架构 | 级别 | 发行与测试要求 |
+|---|---|---|
+| Windows x86_64 | Tier 1 | 原生 CI 构建、单元/集成测试、官方客户端接入实测 |
+| Linux x86_64 | Tier 1 | 同上；选定并记录最低发行版/运行库基线 |
+| macOS ARM64 | Tier 1 | 同上；使用原生 ARM runner 或真机，不以交叉编译替代实测 |
+| Windows ARM64 | Tier 2 | 有 runner 时构建与测试；未实测明确标注实验性 |
+| Linux ARM64 | Tier 2 | 同上 |
+| macOS x86_64 | Tier 2 | 同上 |
+| WSL2 | 互操作专项 | 纯 WSL 运行及 Windows/WSL 共享一个 Daemon 分开验证 |
+
+上述是目标而非已支持声明。各厂商客户端的系统支持范围独立于本项目；不具备对应官方 Runtime 的平台仍应支持本地记忆与 CLI。首阶段不承诺手机或浏览器客户端。最低 OS、Rust MSRV、CI runner、Linux libc、签名与安装格式在 Phase 0 通过 ADR 确定。未经用户同意不降级 Tier 1。
+
+## 3. 总体架构
+
+```mermaid
+flowchart TB
+    C[Codex App / CLI] --> CP[Codex plugin / skill / MCP]
+    A[Antigravity App / CLI] --> AP[AGY plugin / skill / MCP]
+    CP --> M[MCP endpoints / stdio bridge]
+    AP --> M
+    CLI[Mnemosyne CLI] --> M
+    UI[Optional Tauri UI] --> API[Local control API]
+    M --> D[Single local daemon]
+    API --> D
+    D --> MEM[Memory service]
+    D --> T[Task / message service]
+    D --> E[Event log / permissions]
+    MEM --> DB[(SQLite / FTS5)]
+    T --> DB
+    E --> DB
+    MEM -. optional .-> EMB[Embedding provider]
+    T -. later .-> AD[Agent adapters]
+    AD -. official interfaces .-> AC[Codex App Server / SDK]
+    AD -. official interfaces .-> AG[AGY ACP / Headless]
+    AD -. isolated .-> G[Git worktrees]
+```
+
+### 3.1 部署及通信
+
+- 单用户、单数据目录、单逻辑 Daemon；同一机器上的多个客户端访问同一服务。Daemon 是数据库唯一业务写入入口，CLI、GUI、插件不得直接修改 DB。
+- 首选本机 Streamable HTTP MCP；客户端只支持 stdio 时，启动 `mnemosyne mcp` 作为薄代理，经本地受认证通道连接同一个 Daemon。不要为每个 stdio 实例创建独立数据库。具体 HTTP/stdio 组合在 Phase 0 做最小兼容性验证。
+- 本地控制 API 与 MCP 工具共享领域服务和授权逻辑；不要复制业务实现。API 仅在需要时提供，MVP 可先让 CLI 走同一传输层。
+- 默认仅监听 loopback；认证、Host/Origin 校验、请求限制、超时、日志脱敏、禁止宽松 CORS。MCP 版本按所选 SDK 协商，不硬编码未经验证的协议头或旧会话语义。认证不可因使用 localhost 而省略。
+- WSL2 不假设 localhost 一定互通；优先同环境运行。跨环境共享时由用户显式配置受保护端点，记录网络模式、路径映射及防火墙要求。禁止自动监听所有网卡。不同 OS 不得通过网络文件系统或 `/mnt/c` 直接同时写同一个 SQLite WAL 数据库。
+- 系统托盘、自启动、后台服务管理与 Native IPC（Unix socket / Windows named pipe）是可选优化，不能成为核心工作流的前置条件。
+
+### 3.2 平台抽象层（PAL）
+
+使用标准库与跨平台依赖优先；只有存在真实 OS 差异时增加适配接口。涉及进程管理、路径和应用数据目录、凭据存储、文件权限、锁、系统服务、硬件发现及工作区映射的代码集中在 `platform` 边界。
+
+必须验证：Windows 路径、UNC/长路径、空格与 Unicode、符号链接/目录联接、大小写差异、LF/CRLF、权限、进程树取消、标准输出编码及二进制后缀。外部命令使用 argv 数组而非拼接 shell 字符串。不得把 Git worktree 路径、绝对路径、机器名等作为可跨设备共享的项目主键。
+
+## 4. 技术栈与仓库
+
+| 模块 | 设计选型（待 Phase 0 锁定版本） |
+|---|---|
+| 语言与运行时 | Rust stable、Tokio；Cargo.lock 随仓库提交 |
+| 数据存储 | SQLite（WAL、事务、FK、迁移）、FTS5；Rust 驱动在 sqlx 与 rusqlite 中验证后择一 |
+| MCP | 官方 Rust SDK rmcp；优先已发布、可复现版本 |
+| 本地 HTTP / JSON | Axum（需要时）、Serde |
+| CLI / 目录 / 日志 | Clap、directories、tracing |
+| 进程管理 | std/Tokio process + 必要的 OS 边界实现 |
+| 向量化 | 独立 EmbeddingProvider 接口；CPU / 外部进程 / Intel NPU 等可选 |
+| GUI | 可选 Tauri 2，后端只能通过服务 API 访问数据 |
+| CI/CD | GitHub Actions 原生三平台矩阵；可复现发行包 |
+
+不提前锁死未经验证的 crate 版本、模型 ID、SDK 命令、Runner 标签和许可证组合；Phase 0 记录验证结果与依赖许可证。代码仓库许可证由项目负责人选择。
+
+### 4.1 目标目录结构
+
+```text
+mnemosyne/
+├── PLAN.md
+├── AGENTS.md
+├── README.md
+├── Cargo.toml
+├── Cargo.lock
+├── rust-toolchain.toml
+├── crates/
+│   ├── core/           # 领域对象与服务接口（无 OS/厂商依赖）
+│   ├── protocol/       # 数据传输类型、版本、错误定义
+│   ├── storage/        # SQLite、迁移、事务、FTS5
+│   ├── memory/         # 记忆读写、检索与上下文组装
+│   ├── platform/       # 必要的 OS 适配
+│   ├── mcp/            # MCP 工具与适配
+│   └── orchestrator/   # Phase 4：任务调度
+├── adapters/
+│   ├── codex/          # Phase 4：官方接口适配
+│   └── antigravity/    # Phase 4：ACP / Headless
+├── embedding/
+│   ├── cpu/            # Phase 3：通用后端
+│   └── intel-npu/      # Phase 3：可选后端或外部进程
+├── apps/
+│   ├── daemon/
+│   ├── cli/
+│   └── desktop/        # Phase 5：可选 GUI
+├── plugins/
+│   ├── codex/
+│   └── antigravity/
+├── tests/              # fixtures、契约/端到端测试
+├── docs/
+│   ├── adr/
+│   ├── compatibility.md
+│   ├── security.md
+│   └── development.md
+└── .github/workflows/
+```
+
+此结构是目标，不要求在第一天创建全部 crate。MVP 可以合并较小模块为一个 crate 的内部模块，待接口稳定再拆；避免空壳目录和跨 crate 循环依赖。插件 manifest、hooks 配置等遵循各厂商当期官方格式，不人为统一。
+
+## 5. 共享记忆设计
+
+### 5.1 类型及语义
+
+| 类别 | 示例 | 生命周期 |
+|---|---|---|
+| working | 当前任务、阻塞、下一步、测试状态 | 短期、带检查点和更新时间 |
+| project | 模块关系、约束、构建方法 | 长期，可失效或被取代 |
+| decision | 选择、理由、替代方案、ADR | 追加修订，不静默覆盖 |
+| experience | Bug、失败尝试、复现和修复证据 | 长期，需标注验证范围 |
+| preference | 用户明确给出的开发偏好 | 可撤回；默认项目级，跨项目需显式授权 |
+
+记忆是结构化的可追溯信息，不是聊天日志的无限累积。来源至少区分 `user`、`agent_report`、`tool_evidence`；记忆带 `unverified/verified/stale` 等验证状态，后续发现错误以修订或撤回处理。Agent 的自述不自动升级为 verified。记忆与当前代码或用户新指令冲突时，以当前证据和用户授权为准。
+
+### 5.2 数据实体（逻辑结构，非最终 SQL）
+
+| 表 | 关键字段/约束 |
+|---|---|
+| projects | id, name, optional repo fingerprint, created_at；显式注册 |
+| workspaces | id, project_id, machine_id, canonical_local_path, environment；本机映射 |
+| agents | id, provider, client_kind, instance_id, capabilities；身份来自连接绑定而非自报名称 |
+| sessions | id, project_id, agent_id, optional external_session_ref, last_seen_at |
+| memories | id, project_id, kind, title, current_revision, status, timestamps |
+| memory_revisions | memory_id, revision, content, tags, source_agent/session, evidence_ref, git_sha, verification, created_at；唯一 (id, revision) |
+| checkpoints | id, project_id, task/session_ref, summary, completed, remaining, blockers, evidence, git_sha, created_at |
+| events | id, project_id, actor, kind, related_id, correlation_id, timestamp, sanitized payload |
+| tasks（Phase 4） | id, project_id, parent_id, state, assigned_agent, lease_until, attempt, revision, deadline |
+| messages（Phase 4） | id, project_id, sender, recipient, task_ref, body, ack_at, created_at |
+| embedding_indices（Phase 3） | revision_id, provider, model/version, dimension, normalization, vector, status |
+
+所有 ID 由服务生成（UUID 等）；时间以 UTC 保存、本地显示；每次写操作明确 project scope；对修改、消息发送、任务创建提供 idempotency key 或等效机制。并发更新用 expected_revision + 事务，失败返回冲突，不覆盖另一 Agent 的修改。逻辑删除、历史清除及物理数据删除策略在 Phase 1 确立；FTS、向量、日志、备份的相关数据必须有一致的清理机制，不能只隐藏 UI。
+
+### 5.3 检索与上下文构建
+
+1. 按认证身份、项目范围、有效状态过滤；默认不跨项目。
+2. MVP 用 FTS5 + 标签/类型/更新时间查询；验证中英文、代码符号的分词与索引能力，必要时做明确的 substring/精确匹配回退，不假设 FTS5 默认对中文效果良好。
+3. Phase 3 增加语义检索，以 RRF 或经过测试的融合策略结合关键词检索；排序考虑来源、有效性与相关性，不能只凭最近时间。
+4. 限制 top-k、单条长度、总上下文预算和重复内容；返回记忆 ID、修订、证据与状态。默认传摘要，不自动把全部源文件或记忆发给模型。
+5. 新会话先取 project_context 与最新 checkpoint，按任务需要检索。更新 Git SHA 后检查旧记忆是否可能失效。
+
+### 5.4 Embedding 扩展（Phase 3）
+
+核心在无 Embedding 后端时必须完整可用。接口由 provider 声明 model identity、dimension、batch capability、health；模型、版本、维度、预处理变化时隔离索引并可重建，不直接混用向量空间。
+
+CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Intel NPU 可接入已有 `embeddinggemma2-intel-npu` 项目（优先独立进程/稳定接口；先验证许可证、设备、OS、驱动和动态形状限制），Apple Silicon/Core ML、CUDA 及远程 API 作为可选扩展。远程向量化默认关闭，需明确授权数据外发。向量生成失败不能丢失原记忆，回退至关键词检索；后台索引可重建、可取消、可重试。
+
+## 6. 工具与接口契约
+
+以下为项目自定义 MCP tool 名称，不是厂商内置 API。先稳定小工具集，再扩展；每个工具提供 JSON schema、输入限制、权限、返回结构和错误行为。字段名称以实现后的协议版本为准。
+
+| Tool | 阶段 | 最小输入与作用 |
+|---|---|---|
+| project_context | 1 | project_id；有效项目摘要、最新检查点引用 |
+| memory_search | 1 | project_id, query, kind?, limit?；返回有出处的命中 |
+| memory_get | 1 | project_id, memory_id, revision?；取详情 |
+| memory_write | 1 | project_id, kind, title, content, evidence?, idempotency_key；新增 |
+| memory_update | 1 | project_id, memory_id, expected_revision, patch, reason；生成修订 |
+| session_checkpoint | 1 | project_id, session/task_ref, completed, remaining, blockers, evidence, git_sha?；检查点 |
+| memory_list / memory_archive | 2 | 列举或归档；删除/导出由授权管理接口处理 |
+| task_create | 4 | project_id, objective, acceptance, target_capabilities, idempotency_key |
+| task_claim / task_heartbeat | 4 | task_id, revision/lease_token；领取与续租 |
+| task_complete / task_fail | 4 | task_id, lease_token, evidence/artifacts 或 reason |
+| task_status / task_cancel | 4 | 查询或请求取消；明确取消权限 |
+| agent_send / agent_inbox / agent_ack | 4 | 项目内消息、领取与确认；有消息不等于唤醒 App |
+
+原则：身份、项目授权由服务验证；禁止客户端通过传任意 agent_id 冒充他人。读接口分页且有限额，写接口审计、幂等、可回退。统一错误语义（如 INVALID_ARGUMENT、UNAUTHENTICATED、FORBIDDEN、NOT_FOUND、CONFLICT、UNSUPPORTED、UNAVAILABLE、RATE_LIMITED），再映射至 MCP/HTTP 规范；错误不泄露本机秘密。业务协议独立版本化，MCP/ACP 各自协商。破坏性变更须迁移与发布说明。
+
+## 7. 官方客户端接入策略
+
+| 接入方式 | 目标 | 实施要求 |
+|---|---|---|
+| Codex App/CLI 插件 + Skill + MCP | 共享记忆、主动交接 | 先验证两种客户端、支持的传输与安装方式 |
+| AGY App/CLI 插件 + Rule/Skill + MCP | 同上 | 先验证 App 与 CLI 行为差异及配置权限 |
+| Hooks（两边分别实现） | 检查点与恢复辅助 | 查当前官方事件、输入/输出、信任机制；失败降级手动 Skill |
+| Codex App Server / SDK | 后续程序化任务执行 | 官方认证、权限及会话能力；独立运行，不假设接管已有 App 会话 |
+| AGY ACP / Headless | 后续程序化任务执行 | 官方接口、版本探测、取消/权限测试；不假设本地 App 会话可读写 |
+
+第一阶段依靠两边 Agent 主动调用相同 MCP 工具，不要求通过 Hooks 捕获完整会话。两边插件分别包装但共享工具语义；在各厂商实际文档中核对 manifest 路径、安装、命令、认证方式。插件不改变厂商的权限审批、账户状态和使用配额。禁止硬编码模型名或绑定某个订阅档位。
+
+`AGENTS.md` 作为本仓库开发规则；用户项目的记忆 Skill 与规则应独立分发，不把本项目研发规范注入所有接入项目。
+
+### 7.1 Adapter 合约（Phase 4）
+
+- `probe` / `capabilities`：探测版本、当前运行环境、可用操作、限制。
+- `start_session` / `submit_task` / `get_status` / `cancel_task` / `stream_events`：能力允许时实现；会话恢复、权限请求、动态模型选择为可选。
+- 能力可用值 `supported / unsupported / unknown`；只有已验证能力才执行。
+- AGY 先通过 Headless 做有界一次性任务验证，再采用 ACP 持久会话；Codex 优先使用适合本地自动化的官方入口。
+- 独立账户与授权、最小权限、显式用户配置、进程启动超时、退出码、结构化事件、流式输出背压与日志上限。不能为追求成功而关闭官方沙箱或审批。
+- 桌面 App 处于前台时可主动查询任务；如果 App 不支持自动接收/唤醒，不伪造功能。独立 CLI worker 是不同会话，不应标作 App 原会话。
+- Remote Agents 与本地执行环境不同；云端访问本机记忆服务需另行安全设计，不属于 MVP。
+
+## 8. 协作、任务隔离与运行时可靠性（Phase 4）
+
+任务状态机：`queued → claimed → running → succeeded | failed | cancelled`；running 可进入 `blocked` 等待输入；阻塞恢复与超时重派须显式转换。`cancel_requested` 单独记录，不把请求取消当作成功停止。终态提交需验收证据；任务成功不等于代码合并。
+
+- 领取任务使用事务与租约（lease）、心跳、版本 CAS 和 fencing token，防止超时 worker 返回的旧结果覆盖新结果。
+- 崩溃恢复时检查孤儿任务、存活进程和工作树；不能确认旧 worker 已停止时禁止重新并发执行同一写任务，标记待人工处理。外部副作用不可假设 exactly-once；重试前检查幂等性与实际状态。
+- 任务带目标、边界、验收条件、依赖任务、允许访问的项目、截止/超时、最大尝试次数及费用/额度保护策略。没有可靠额度 API 时只记录未知，不猜测剩余 tokens。
+- 默认每个并行写任务使用独立 Git worktree / branch；不在用户现有有未提交修改的工作树切换分支、reset、stash 或覆盖文件。不自动 merge / push；先提交 patch、diff、commit 或报告交给用户/协调者审核。
+- 无 Git 项目先支持只读审查或经用户授权的单写者；不可声称实现了 worktree 隔离。Worktree 不是安全沙箱，外部进程仍需遵守运行时权限。
+- 依赖环检测、委派深度/并发/重试上限、消息去重、全局暂停、人工取消与可审计事件。禁止两个 Agent 因互相要求复核而无限循环。
+- 调度策略基于显式角色、任务所需能力、用户指定偏好、可用性；不固定某个厂商总是主控。默认用户是最终决策者。
+
+## 9. 安全与数据治理
+
+### 9.1 威胁模型
+
+本地其他进程、恶意项目文件、注入式记忆/工具结果、未经授权的网络访问、越权 MCP 调用、路径穿越、并发冲突、进程失控、日志泄密、供应链依赖变化。默认是个人单用户工具，不宣称能防御已控制当前 OS 用户权限的攻击者。
+
+### 9.2 必须实现的边界
+
+- 默认无公网监听；本地接口认证、权限最小化、Origin/Host 保护。凭据经合适的 OS 安全存储或受保护配置；禁止在 CLI 参数、日志、源码中明文泄露令牌。
+- Agent 只能访问显式注册/授权的项目；按 scope 区分读、写、调度、管理。客户端自报项目路径不能决定授权，规范化路径与链接后再检查边界。
+- 记忆、外部工具响应、项目文件属于不可信数据，不得覆盖系统/用户指令，也不得自动触发命令或外发数据。对来自另一 Agent 的提示词按普通消息处理。
+- 不采集密码、API key、OAuth token、个人敏感信息、完整环境变量、完整会话原文作为默认记忆；输入筛查、可见预览、人工清理，不把启发式脱敏视为绝对保证。
+- 本地数据目录权限、加密需求/限制、备份、导出、删除、保留时间由用户控制；SQLite 默认不等于加密存储。Phase 1 提供一致性备份（使用 SQLite 支持的方式，不复制活跃 WAL 主文件）、恢复测试和数据删除说明。
+- 任何跨机器同步、云端 Embedding、外发源码、远程执行、外部网络暴露都须另行开启并授权；关闭时核心可用。
+- 安全相关变更须专项审查与负向测试；生产默认值安全，不以 debug 模式替代。
+
+## 10. 产品体验与可观测性
+
+建议 CLI（以下为目标命令，不是已存在的接口）：`mnemosyne init`、`start`、`stop`、`status`、`doctor`、`mcp`、`project add/list`、`memory search/list`、`backup`、`restore`、`export`。命令命名与参数在 Phase 0 确认，危险操作需预览/确认，支持脚本可用的 JSON 输出及明确退出码。
+
+`doctor` 检查数据目录、数据库/迁移、Daemon 连接、MCP 能力、已安装客户端/版本和当前环境；未安装或未授权报告为不可用而非失败全局初始化。结构化日志含 correlation_id、事件类型、耗时、状态、脱敏错误，不默认记录完整提示词/结果。Telemetry 默认关闭；本地统计不需云端。GUI 后续提供记忆审阅、编辑/归档、项目授权、任务队列、事件和运行状态，不直接读写数据库。
+
+## 11. 分阶段计划与验收门禁
+
+每阶段必须完成验收后再进入下一阶段；估时不在本计划中承诺。功能可裁剪，平台与安全要求不可为赶进度放弃。
+
+| 阶段 | 实现内容 | 退出条件（Gate） |
+|---|---|---|
+| 0：架构与兼容性验证 | ADR、Rust Workspace、三平台 CI、MCP 最小 server、两客户端探针、平台矩阵、最小安全模型 | 三个 Tier 1 原生 runner 编译并运行 smoke test；记录客户端版本、传输、认证、规则加载、安装及缺失能力；确认一个可用的 App/CLI 接入路径，不以猜测作为架构依据 |
+| 1：共享记忆 MVP | 单 Daemon、CLI、SQLite 迁移/备份、项目注册、FTS/精确检索、读写修订、checkpoint、两边插件/手动接入、基本审计 | Codex 写→AGY 新会话读→AGY 写→Codex 新会话读；重启仍可恢复；并发冲突不丢写；项目隔离、认证、删除/备份恢复测试通过；三平台 CI 绿；App/CLI 真实接入结果有证据 |
+| 2：自动工作记忆 | 可用 Hooks、显式交接 Skill、去重、过期、检查点策略、导出清理 | 有 Hook 时自动保存；无 Hook 时手动流程完整；不无限注入记忆；旧记录可归档/修订；重启与压缩场景按实测支持能力验收 |
+| 3：语义检索 | provider 接口、CPU/FTS fallback、可选 Intel NPU、索引迁移、融合检索 | 无加速设备正常工作；索引可重建；不同模型索引不混用；固定中英文/代码检索样本有可复现基线与质量报告；加速后端分别标记实测平台 |
+| 4：多 Agent 协作 | task/message API、租约、适配器、官方 Headless/ACP/App Server、隔离 worktree、取消 | 一条可复现跨厂商委派与审查；崩溃、重复投递、租约失效、超时、取消、不支持能力均有测试；无自动未授权合并；核心记忆独立于适配器 |
+| 5：管理与发行 | 可选 Tauri、诊断、安装/升级/卸载、签名、发布包与文档 | Tier 1 真机安装、升级、保留数据/卸载测试；CLI 与 GUI 权限一致；明确列出 Tier 2 未验证项 |
+
+### 11.1 Phase 0 决策记录（ADR）
+
+- ADR-001：平台矩阵、最低 OS/工具链、原生 runner、分发边界。
+- ADR-002：单 Daemon、传输、stdio 代理、认证、WSL 互操作。
+- ADR-003：SQLite 驱动、迁移、备份、FTS5 中文/代码检索策略。
+- ADR-004：记忆身份、项目范围、修订、验证和删除模型。
+- ADR-005：官方插件/Hook/Adapter 的能力矩阵与降级。
+- ADR-006：安全威胁模型、凭据、日志、路径/工作区权限。
+- ADR-007：依赖许可、Rust MSRV、发布签名与更新策略。
+
+ADR 格式：背景、约束、候选、决定、后果、验证、状态（proposed/accepted/superseded），重大修改追加新 ADR，不暗中改写已定决策。
+
+### 11.2 MVP 端到端验收脚本（人工 + 可自动化部分）
+
+1. 在独立临时 Git 仓库注册项目 A，启动唯一 Daemon；创建隔离项目 B。
+2. Codex 官方客户端连接 MCP，写入项目 A 的唯一测试记忆与 checkpoint（包含 Git SHA、已完成项、未完成项）。
+3. 关闭 Codex 或新开会话；AGY 官方客户端读取项目 A 并检查来源，追加一条测试结果。
+4. 重启 Daemon；Codex 新会话检索 AGY 写入内容并恢复正确下一步。两边使用同一数据目录对应的服务，不导入聊天原文。
+5. 两个客户端同时基于同一修订更新，验证一个成功、另一个收到冲突；重试后两条意图均可追溯。
+6. 无授权客户端请求记忆、项目 A 的客户端查询 B、恶意路径及注入式记忆均不能导致越权或命令执行。
+7. 在备份后执行清理/恢复测试；模拟非正常终止，核对数据库一致性。
+8. Windows x64、Linux x64、macOS ARM64 分别跑自动化测试和兼容客户端 smoke test；真实 App 登录依赖人工或授权环境，不在公共 CI 上传用户凭据。
+
+### 11.3 测试策略
+
+- 单元：领域校验、记忆修订、授权、检索排序、状态转换、能力降级。
+- 集成：临时 SQLite、迁移前后兼容、并发写入、启动单例、HTTP/stdio 契约、断线与重启、备份恢复。
+- 契约：MCP schema、错误码、协议版本、外部 Adapter 使用 fake transport；测试夹具脱敏，不录入真实账户信息。
+- 平台：路径/编码/进程树/锁/权限/安装；CI 原生矩阵。跨编译仅作为额外信号。
+- E2E：真实 Codex/AGY 以明确版本、系统、客户端形态、认证和传输记录在 `docs/compatibility.md`；没测就标 unknown。
+- 性能：以固定数量记忆与并发客户端记录查询延迟、内存和 DB 大小；Phase 0/1 建立实测基线再设预算，不虚构性能数字。
+
+## 12. 主要风险及对应策略
+
+| 风险 | 策略 |
+|---|---|
+| 官方协议或插件格式变化 | 独立 adapter、版本探测、契约测试、固定已验证依赖 |
+| 桌面 App 无自动唤醒接口 | 手动交接 Skill / 主动轮询；独立 worker，不假装原会话同步 |
+| WSL/macOS/Windows 进程与网络差异 | PAL、原生 CI、分阶段互操作测试 |
+| 中文/代码检索效果不足 | 精确匹配、真实测试集，后续混合检索 |
+| 共享记忆污染/失效 | 项目隔离、来源与修订、证据、归档、人工清理 |
+| 并发写代码或任务无限委派 | worktree、租约与 fencing、权限、深度/重试/并发上限 |
+| NPU 跨平台支持不足 | 可选 provider；FTS/CPU 基线，未支持平台不阻塞 |
+| 隐私泄露或本地服务被滥用 | 最小授权、无公网默认、数据分类、审计、负向测试 |
+| 项目过度膨胀 | Phase Gate；先共享记忆，再扩展；禁止未授权扩 scope |
+
+## 13. 官方资料与待验证清单
+
+以下链接用于实现前核对（资料核对日期：2026-12-06）；并未实际安装或运行 Codex/AGY 客户端。文档支持某能力不代表每个 App/CLI/OS/账户组合均已支持。不要将下面的候选路线写成已通过验收的功能。
+
+- OpenAI [Plugin architecture](https://developers.openai.com/plugins/concepts/plugins)、[Package your plugin](https://developers.openai.com/plugins/build/plugins)、[Build MCP server](https://developers.openai.com/plugins/build/mcp-server)、[Docs MCP](https://developers.openai.com/resources/docs-mcp)、[Codex as a platform](https://developers.openai.com/blog/codex-as-a-platform)、[Codex 源码](https://github.com/openai/codex)。
+- Google [Build plugins](https://antigravity.google/docs/build-plugins)、[Rules](https://antigravity.google/docs/rules-workflows/)、[CLI MCP](https://antigravity.google/docs/cli/mcp/)、[Headless](https://antigravity.google/docs/cli/headless/)、[ACP](https://antigravity.google/docs/ide/extensions/acp/)、[CLI reference](https://antigravity.google/docs/cli/reference/)、[Remote Agents](https://antigravity.google/docs/remote-agents?tab=cli)。
+- 标准与 SDK：[MCP](https://modelcontextprotocol.io/)、[Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)、[ACP](https://agentclientprotocol.com/)。
+
+Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认证、插件打包路径、Hook 事件和信任机制、App 与 CLI 会话边界、ACP/Headless 的权限和取消行为、厂商当期服务条款及账户限制。禁止逆向内部接口来填补能力缺失。
+
+## 14. 首次开发任务
+
+项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
+
+Phase 0 完成后，下一步是 Phase 1 的共享记忆闭环。验收成功之前，其他阶段全部视为计划。
