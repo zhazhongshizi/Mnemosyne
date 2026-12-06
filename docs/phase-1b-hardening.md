@@ -46,8 +46,29 @@ Unix 受保护对象须由当前有效 UID 持有且没有组或其他权限，�
 | Windows x64 workspace | PASS · Rust 1.96.0，`cargo fmt --all -- --check`、`cargo check --workspace --offline --locked`、`cargo clippy --workspace --all-targets --offline --locked -- -D warnings`、`cargo test --workspace --offline --locked -- --nocapture` · 全量 45 项通过，收尾后受影响模块复测 24 项通过（均包含 WSL2） |
 | Phase 0 协议与 Phase 1A 基准 | PASS · `node tests/probe.mjs` 验证同一实例及认证和输入边界；`cargo run --release --offline --locked -p mnemosyne-storage --example phase1a_bench` 退出 0，SQLite 3.54.1，混合检索真值 33/33 |
 | Windows + Arch Linux WSL2 Interop | PASS · `WSL2 INTEROP REPORT (archlinux)`，内核 `6.18.33.2-microsoft-standard-WSL2`，NAT 隔离下 Windows 薄桥协商 MCP `2025-11-25`，返回宿主同一实例 UUID，stderr 为空，EOF 后退出 0 |
-| GitHub 三平台原生与依赖审计 | NOT RUN · 自动审批要求在聊天中直接确认快进推送私有仓库的默认分支。推送后以当前代码 SHA 的 Run 和 Job ID 为准 |
+| GitHub 三平台原生与依赖审计 | PASS · 修复后的代码提交 `49883c1`，原工作流首次运行 4/4 通过，详细 Run 与 Job ID 见下节 |
 | 本机 cargo-deny、cargo-audit | NOT RUN · 本机未安装，使用现有 CI 的 audit 作业 |
 | 自定义挂载全路径授权、断电、真实客户端取消与真实记忆数据 | NOT RUN / DEFERRED |
+
+### 首轮 CI 发现的 macOS 回归
+
+初次推送 `fd14b7a0bd4d503020e394818d1141927ef8dab6` 后，Run `47648056609` 的 macOS ARM64 作业 `146077489962` 在 `incompatible_restore_inputs_and_copy_failure_leave_live_data_untouched` 中失败。预检已规范化输入路径，SQLite 打开时仍使用原路径，经过 macOS `/var` 目录别名时返回 `SQLITE_CANTOPEN_SYMLINK`（1550）。[首轮 macOS 作业](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47648056609/job/146077489962) · [SQLite 错误码](https://sqlite.org/rescode.html#cantopen_symlink)
+
+修复提交为 `49883c1f8473bf479fa487caa9a9fcd0528f6c56`。SQLite 使用已规范化的源路径并保留 `SQLITE_OPEN_NOFOLLOW`，备份文件本身仍须为普通文件。新增 Unix 回归同时断言父目录别名可用和备份文件符号链接被拒绝。原兼容性与写锁用例完整保留。修复后 Windows 本机 workspace 检查、存储 Clippy 和 19 项存储测试通过。
+
+本机补充执行的默认特性单包检查 `cargo check -p mnemosyne-storage` 遇到未启用 Tokio `rt` 的编译错误。审查基线已包含相同的依赖特性声明和 `spawn_blocking` 调用。正式 workspace 检查通过。
+
+### 最终代码 GitHub Actions
+
+被测代码提交 `49883c1f8473bf479fa487caa9a9fcd0528f6c56` 由私有仓库 `main` 快进推送触发。Run `47648432357` 第 1 次运行完成，4 个作业全部通过。[原生验证与审计](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47648432357)
+
+| 平台或审计 | Runner 与原生目标 | Job ID | 结果 |
+|---|---|---|---|
+| Windows x86_64 | `windows-2022` · `x86_64-pc-windows-msvc` | [146078695119](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47648432357/job/146078695119) | PASS · 原生 host、fmt、check、Clippy、workspace tests、协议探针、Phase 1A 基准 |
+| Linux x86_64 | `ubuntu-24.04` · `x86_64-unknown-linux-gnu` | [146078695150](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47648432357/job/146078695150) | PASS · 与 Windows 同一套原生检查，Unix 恢复路径用例实跑通过 |
+| macOS ARM64 | `macos-15` · `aarch64-apple-darwin` | [146078694885](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47648432357/job/146078694885) | PASS · 与 Windows 同一套原生检查。首轮失败用例及新增 Unix 恢复路径用例均通过 |
+| 依赖审计 | `ubuntu-24.04` | [146078695148](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47648432357/job/146078695148) | PASS · `cargo deny check` 的通告、禁用项、许可和来源检查通过。`cargo audit` 扫描锁定的 227 个依赖并通过 |
+
+`cargo-deny` 0.22.1 报告 `syn`、`windows-link` 和 `windows-sys` 的重复版本警告。锁文件与审查基线相同。WSL2 Interop 使用前表中的本机 Arch Linux 实测记录。
 
 没有新依赖或工具链变更。应在原生回归证据和独立复核齐备后，再由负责人评估是否进入 1C 合成数据验证。项目注册、普通 Agent 凭据、记忆 CRUD、真实数据恢复和 Purge 等能力仍须满足 [Phase 1C 准入契约](security.md#phase-1c-准入契约)。
