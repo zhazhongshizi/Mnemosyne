@@ -85,3 +85,12 @@ Unix 受保护对象须由当前有效 UID 持有且没有组或其他权限，�
 | Storage 单包构建 | `cargo check --offline --locked -p mnemosyne-storage` 因 `spawn_blocking` 缺少 `rt` 报 E0425 | Storage 在既有 Tokio 依赖上直接声明 `rt`。CI 新增独立单包检查。依赖版本与 `Cargo.lock` 保持原样。 |
 
 Windows 本机 fmt、workspace check、Storage 单包 check 和四个受影响包 Clippy 全部通过。受影响包共 46 项测试通过，其中真实 CLI 测试 11 项，Arch Linux WSL2 Interop 实跑 1 项。真实记忆数据和 Phase 1C 仍在既定验收范围之外。
+
+被测提交 `8f9397b7e9845be4f65a0bafca60464609fed506` 的 [原生 CI Run 47651323560](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47651323560) 首次运行 4/4 通过。
+
+| 平台或审计 | Job ID | 结果 |
+|---|---|---|
+| Windows x86_64 · `windows-2022` | [146087810053](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47651323560/job/146087810053) | PASS · Storage 单包检查、workspace 检查与测试、协议探针和 Phase 1A 基准 |
+| Linux x86_64 · `ubuntu-24.04` | [146087810049](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47651323560/job/146087810049) | PASS · 同一验证矩阵及 Storage 单包检查 |
+| macOS ARM64 · `macos-15` | [146087809743](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47651323560/job/146087809743) | PASS · 同一验证矩阵。撤销与损坏端点 CLI 用例、前次 SQLite 路径回归用例实跑通过 |
+| 依赖审计 · `ubuntu-24.04` | [146087810154](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47651323560/job/146087810154) | PASS · `cargo deny check` 与 `cargo audit` 通过，扫描 227 个锁定依赖 |
