@@ -63,6 +63,15 @@ impl Drop for StdChildGuard {
 }
 
 fn run_cli_json(data_dir: &Path, args: &[&str]) -> (i32, Value) {
+    run_cli_args(data_dir, None, None, args)
+}
+
+fn run_cli_args(
+    data_dir: &Path,
+    runtime_base: Option<&Path>,
+    token: Option<&str>,
+    args: &[&str],
+) -> (i32, Value) {
     let mut cmd = Command::new(bin_path());
     cmd.arg("--data-dir")
         .arg(data_dir)
@@ -70,6 +79,14 @@ fn run_cli_json(data_dir: &Path, args: &[&str]) -> (i32, Value) {
         .arg("file")
         .arg("--json")
         .args(args);
+    if let Some(runtime_base) = runtime_base {
+        cmd.arg("--runtime-dir").arg(runtime_base);
+    }
+    if let Some(token) = token {
+        cmd.env(mnemosyne_platform::ENV_AUTH_TOKEN_VAR, token);
+    } else {
+        cmd.env_remove(mnemosyne_platform::ENV_AUTH_TOKEN_VAR);
+    }
     let out = cmd.output().expect("run mnemosyne cli");
     let code = out.status.code().unwrap_or(-1);
     let parsed = serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null);
@@ -80,12 +97,20 @@ fn run_cli_json(data_dir: &Path, args: &[&str]) -> (i32, Value) {
 fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
     let temp = TempDirGuard::new("start-race");
     let data_dir = temp.0.join("shared_data");
+    let neighbor_dir = temp.0.join("neighbor_data");
+    let runtime_base = temp.0.join("shared_runtime");
+    ensure_private_dir(&runtime_base).unwrap();
+    let run = |args: &[&str]| run_cli_args(&data_dir, Some(&runtime_base), None, args);
+    let neighbor = |args: &[&str]| run_cli_args(&neighbor_dir, Some(&runtime_base), None, args);
 
     // 1. Fire 4 concurrent `mnemosyne start` processes racing on the same data_dir
     let mut racers = Vec::new();
     for _ in 0..4 {
         let d = data_dir.clone();
-        racers.push(thread::spawn(move || run_cli_json(&d, &["start"])));
+        let base = runtime_base.clone();
+        racers.push(thread::spawn(move || {
+            run_cli_args(&d, Some(&base), None, &["start"])
+        }));
     }
     let mut observed_instances = Vec::new();
     for r in racers {
@@ -106,7 +131,7 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
     }
 
     // 2. Doctor reports healthy private directories & running daemon
-    let (doc_code, doc_body) = run_cli_json(&data_dir, &["doctor"]);
+    let (doc_code, doc_body) = run(&["doctor"]);
     assert_eq!(doc_code, 0);
     assert_eq!(doc_body["data_dir_private"], Value::Bool(true));
     assert_eq!(doc_body["runtime_dir_private"], Value::Bool(true));
@@ -116,12 +141,18 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
     );
 
     // 3. Stop cleanly, then spawn foreground `daemon` directly so we can forcibly kill it (`SIGKILL`/`TerminateProcess`)
-    let (stop_code, _) = run_cli_json(&data_dir, &["stop"]);
+    let (stop_code, _) = run(&["stop"]);
     assert_eq!(stop_code, 0);
+    let (neighbor_code, neighbor_before) = neighbor(&["start"]);
+    assert_eq!(neighbor_code, 0);
+    let neighbor_instance = neighbor_before["status"]["instance_id"].clone();
 
     let child = Command::new(bin_path())
         .arg("--data-dir")
         .arg(&data_dir)
+        .arg("--runtime-dir")
+        .arg(&runtime_base)
+        .env_remove(mnemosyne_platform::ENV_AUTH_TOKEN_VAR)
         .arg("--credential-backend")
         .arg("file")
         .arg("--json")
@@ -148,7 +179,7 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
                 "foreground daemon exited prematurely with status {exit_status}; stderr: {err_buf}"
             );
         }
-        let (c, b) = run_cli_json(&data_dir, &["status"]);
+        let (c, b) = run(&["status"]);
         if c == 0 {
             killed_instance_id = b["status"]["instance_id"]
                 .as_str()
@@ -169,7 +200,7 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
     let _ = victim.wait();
 
     // `status` must detect `stale_endpoint`
-    let (stale_code, stale_body) = run_cli_json(&data_dir, &["status"]);
+    let (stale_code, stale_body) = run(&["status"]);
     assert_ne!(stale_code, 0);
     assert_eq!(
         stale_body["state"],
@@ -177,7 +208,7 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
     );
 
     // `start` must acquire released OS lock, safely overwrite stale endpoint, and report recovered_stale_instance
-    let (rec_code, rec_body) = run_cli_json(&data_dir, &["start"]);
+    let (rec_code, rec_body) = run(&["start"]);
     assert_eq!(rec_code, 0);
     assert_eq!(
         rec_body["status"]["recovered_stale_instance"].as_str(),
@@ -188,8 +219,12 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
         Some(killed_instance_id.as_str())
     );
 
-    let (final_stop, _) = run_cli_json(&data_dir, &["stop"]);
+    let (final_stop, _) = run(&["stop"]);
     assert_eq!(final_stop, 0);
+    let (neighbor_code, neighbor_after) = neighbor(&["status"]);
+    assert_eq!(neighbor_code, 0);
+    assert_eq!(neighbor_after["status"]["instance_id"], neighbor_instance);
+    assert_eq!(neighbor(&["stop"]).0, 0);
 }
 
 #[test]
@@ -205,6 +240,31 @@ fn cli_stop_requires_the_shutdown_receipt_even_after_lock_release() {
         &paths.lock_file
     ));
     assert!(!paths.endpoint_file.exists());
+}
+
+#[test]
+fn environment_credentials_are_caller_managed_and_not_written_to_the_backend() {
+    let temp = TempDirGuard::new("env-credential");
+    let dir = temp.0.join("data");
+    let first = mnemosyne_platform::SecretToken::generate().unwrap();
+    let next = mnemosyne_platform::SecretToken::generate().unwrap();
+    let cli = |token: &str, args: &[&str]| run_cli_args(&dir, None, Some(token), args);
+    let (code, before) = cli(first.as_hex_str(), &["start"]);
+    assert_eq!(code, 0);
+    assert_eq!(before["status"]["credential_backend"], "env_override");
+    assert_eq!(
+        before["status"]["capabilities"]["credential_rotation"],
+        false
+    );
+    assert_ne!(cli(first.as_hex_str(), &["token", "rotate"]).0, 0);
+    assert_ne!(cli(first.as_hex_str(), &["token", "revoke"]).0, 0);
+    assert_eq!(cli(first.as_hex_str(), &["status"]).0, 0);
+    let paths = resolve_and_prepare_paths(Some(&dir), None).unwrap();
+    assert!(!paths.secret_file.exists());
+    assert_eq!(cli(first.as_hex_str(), &["stop"]).0, 0);
+    assert_eq!(cli(next.as_hex_str(), &["start"]).0, 0);
+    assert_ne!(cli(first.as_hex_str(), &["status"]).0, 0);
+    assert_eq!(cli(next.as_hex_str(), &["stop"]).0, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

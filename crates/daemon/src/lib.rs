@@ -300,9 +300,8 @@ async fn security_guard(
 
     // Consume every authenticated body before dispatch, including control
     // routes whose handlers do not deserialize one.
-    DefaultBodyLimit::max(state.max_request_body_bytes).apply(&mut request);
-    let (parts, body) = request.into_parts();
-    let read = Request::from_parts(parts.clone(), body);
+    let mut read = Request::new(std::mem::replace(request.body_mut(), Body::empty()));
+    DefaultBodyLimit::max(state.max_request_body_bytes).apply(&mut read);
     let body =
         match tokio::time::timeout(state.body_read_timeout, Bytes::from_request(read, &())).await {
             Ok(Ok(body)) => body,
@@ -321,12 +320,8 @@ async fn security_guard(
                 );
             }
         };
-    match tokio::time::timeout(
-        state.request_timeout,
-        next.run(Request::from_parts(parts, Body::from(body))),
-    )
-    .await
-    {
+    *request.body_mut() = Body::from(body);
+    match tokio::time::timeout(state.request_timeout, next.run(request)).await {
         Ok(resp) => resp,
         Err(_) => json_error_response(
             StatusCode::REQUEST_TIMEOUT,

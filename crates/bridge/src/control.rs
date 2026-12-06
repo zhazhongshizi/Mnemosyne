@@ -159,7 +159,7 @@ impl ControlClient {
             return Err(BridgeError::HttpStatus {
                 status: resp.status,
                 code: fallback_code,
-                message: String::from_utf8_lossy(&resp.body).into_owned(),
+                message: "unexpected control response".to_owned(),
             });
         }
     }

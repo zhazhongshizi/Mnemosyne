@@ -283,6 +283,8 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 4：多 Agent 协作 | task/message API、租约、适配器、官方 Headless/ACP/App Server、隔离 worktree、取消 | 一条可复现跨厂商委派与审查；崩溃、重复投递、租约失效、超时、取消、不支持能力均有测试；无自动未授权合并；核心记忆独立于适配器 |
 | 5：管理与发行 | 可选 Tauri、诊断、安装/升级/卸载、签名、发布包与文档 | Tier 1 真机安装、升级、保留数据/卸载测试；CLI 与 GUI 权限一致；明确列出 Tier 2 未验证项 |
 
+**Phase 1B.1** 位于 Phase 1B 与 1C 之间，针对本地实例、凭据、传输和 SQLite 生命周期加固。以 [实施与验收记录](docs/phase-1b-hardening.md)及[独立审查](docs/phase-1b-review.md)为依据。进入 1C 须另经独立复核和项目负责人批准，并满足[安全准入契约](docs/security.md#phase-1c-准入契约)。
+
 ### 11.1 Phase 0 决策记录（ADR）
 
 完整决策与状态总表见 [docs/adr/README.md](docs/adr/README.md)：

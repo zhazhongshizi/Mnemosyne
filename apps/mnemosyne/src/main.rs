@@ -49,7 +49,7 @@ struct Cli {
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
-    /// Override protected runtime discovery directory.
+    /// Override the protected base directory for per-data-directory discovery.
     #[arg(long, global = true)]
     runtime_dir: Option<PathBuf>,
 

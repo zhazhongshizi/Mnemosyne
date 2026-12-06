@@ -23,35 +23,86 @@ pub fn spawn_detached_background(exe: &Path, args: &[OsString]) -> Result<(), Pl
 
     #[cfg(windows)]
     {
-        use std::os::windows::{io::AsRawHandle, process::CommandExt};
-        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        // Clear HANDLE_FLAG_INHERIT on the caller's own std handles before `CreateProcessW`
-        // (which uses `bInheritHandles = TRUE` when `Stdio::null()` handles are attached),
-        // preventing the background daemon from keeping parent `Command::output()` pipes open.
-        for raw in [
-            std::io::stdin().as_raw_handle(),
-            std::io::stdout().as_raw_handle(),
-            std::io::stderr().as_raw_handle(),
-        ] {
-            if !raw.is_null() {
-                // SAFETY: `raw` is the live OS handle of std io stream; clearing `HANDLE_FLAG_INHERIT`
-                // only affects child handle inheritance and keeps parent reads/writes intact.
-                unsafe {
-                    let _ = SetHandleInformation(raw, HANDLE_FLAG_INHERIT, 0);
-                }
-            }
-        }
-
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        windows_spawn(&mut cmd)
     }
 
+    #[cfg(not(windows))]
     let _child = cmd.spawn().map_err(|e| PlatformError::Io {
         context: format!("spawn detached background process {}", exe.display()),
         detail: e.to_string(),
     })?;
+    #[cfg(not(windows))]
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_spawn(cmd: &mut Command) -> Result<(), PlatformError> {
+    use std::{
+        io,
+        os::windows::{io::AsRawHandle, process::CommandExt},
+    };
+    use windows_sys::Win32::{
+        Foundation::{
+            FALSE, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+            SetHandleInformation,
+        },
+        System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
+    };
+
+    fn set_inheritable(handle: HANDLE, inherit: bool) -> io::Result<()> {
+        let flags = if inherit { HANDLE_FLAG_INHERIT } else { 0 };
+        // SAFETY: The caller supplies a live process standard handle. Only the inherit bit is modified.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags) } == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    // Stdio::null() supplies the child's three standard streams. Temporarily
+    // clear inheritance on the parent's own handles during the foreground CLI's spawn.
+    let mut changed = Vec::new();
+    let launch = (|| -> io::Result<()> {
+        for handle in [
+            io::stdin().as_raw_handle(),
+            io::stdout().as_raw_handle(),
+            io::stderr().as_raw_handle(),
+        ] {
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut flags = 0;
+            // SAFETY: handle came from the current process standard streams; flags is writable.
+            if unsafe { GetHandleInformation(handle, &mut flags) } == FALSE {
+                return Err(io::Error::last_os_error());
+            }
+            if flags & HANDLE_FLAG_INHERIT != 0 {
+                set_inheritable(handle, false)?;
+                changed.push(handle);
+            }
+        }
+        cmd.spawn()?;
+        Ok(())
+    })();
+    let mut restore_errors = Vec::new();
+    for handle in changed {
+        if let Err(err) = set_inheritable(handle, true) {
+            restore_errors.push(err.to_string());
+        }
+    }
+    if !restore_errors.is_empty() {
+        return Err(PlatformError::Io {
+            context: if launch.is_ok() {
+                "daemon started, but restoring parent handle flags failed"
+            } else {
+                "daemon launch and restoring parent handle flags failed"
+            }
+            .to_owned(),
+            detail: restore_errors.join(", "),
+        });
+    }
+    launch.map_err(|err| PlatformError::Io {
+        context: "prepare Windows handle inheritance or spawn detached daemon".to_owned(),
+        detail: err.to_string(),
+    })
 }

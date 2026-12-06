@@ -5,13 +5,29 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     error::PlatformError,
-    fs_sec::{ensure_private_dir, read_private_file_checked, write_private_file_atomic},
+    fs_sec::{
+        ensure_private_dir, read_private_file_checked, verify_private_dir,
+        write_private_file_atomic,
+    },
     paths::ResolvedPaths,
 };
 
 /// Controlled environment variable override for headless callers (ADR-006 §2).
 /// Never read from workspace files, CLI argv, or vendor configurations.
 pub const ENV_AUTH_TOKEN_VAR: &str = "MNEMOSYNE_AUTH_TOKEN";
+
+struct SecretBuffer<T: AsMut<[u8]>>(T);
+
+impl<T: AsMut<[u8]>> Drop for SecretBuffer<T> {
+    fn drop(&mut self) {
+        let bytes = self.0.as_mut();
+        for byte in &mut *bytes {
+            // SAFETY: `byte` is a valid exclusive reference into the owned buffer.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::hint::black_box(bytes);
+    }
+}
 
 /// 256-bit random bearer credential encoded as 64 lowercase ASCII hexadecimal digits.
 ///
@@ -64,6 +80,14 @@ impl SecretToken {
         out.push_str("Bearer ");
         out.push_str(self.as_hex_str());
         out
+    }
+
+    /// Provides a temporary bearer header buffer that is scrubbed after use.
+    pub fn with_bearer_header<T>(&self, use_header: impl FnOnce(&[u8]) -> T) -> T {
+        let mut header = SecretBuffer([0_u8; 71]);
+        header.0[..7].copy_from_slice(b"Bearer ");
+        header.0[7..].copy_from_slice(&self.hex);
+        use_header(&header.0)
     }
 
     pub fn as_hex_str(&self) -> &str {
@@ -294,6 +318,9 @@ impl CredentialManager {
                 }
             }
             CredentialBackendKind::ProtectedSecretFile => {
+                if let Some(parent) = self.secret_file.parent() {
+                    verify_private_dir(parent)?;
+                }
                 match fs::remove_file(&self.secret_file) {
                     Ok(()) => Ok(()),
                     Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -315,18 +342,17 @@ impl CredentialManager {
 
     fn write_os_keyring(&self, token: &SecretToken) -> Result<(), PlatformError> {
         let entry =
-            keyring::Entry::new(&self.keyring_service, &self.keyring_account).map_err(|e| {
-                PlatformError::InsecureCredentialStorage(format!("OS keyring unavailable: {e}"))
+            keyring::Entry::new(&self.keyring_service, &self.keyring_account).map_err(|_| {
+                PlatformError::InsecureCredentialStorage("OS keyring unavailable".to_owned())
             })?;
-        entry.set_password(token.as_hex_str()).map_err(|e| {
-            PlatformError::InsecureCredentialStorage(format!("OS keyring write failed: {e}"))
+        entry.set_secret(&token.hex).map_err(|_| {
+            PlatformError::InsecureCredentialStorage("OS keyring write failed".to_owned())
         })?;
         // Read-back verification ensures headless/locked keyrings do not silently drop secrets.
-        let read_back = entry.get_password().map_err(|e| {
-            PlatformError::InsecureCredentialStorage(format!("OS keyring read-back failed: {e}"))
-        })?;
-        let parsed = SecretToken::parse_hex(&read_back)?;
-        if &parsed != token {
+        let read_back = SecretBuffer(entry.get_secret().map_err(|_| {
+            PlatformError::InsecureCredentialStorage("OS keyring read-back failed".to_owned())
+        })?);
+        if !bool::from(token.hex.ct_eq(read_back.0.as_slice())) {
             return Err(PlatformError::InsecureCredentialStorage(
                 "OS keyring read-back mismatch".to_owned(),
             ));
@@ -335,14 +361,12 @@ impl CredentialManager {
     }
 
     fn read_os_keyring(&self) -> Result<SecretToken, PlatformError> {
-        let entry =
-            keyring::Entry::new(&self.keyring_service, &self.keyring_account).map_err(|e| {
-                PlatformError::CredentialNotFound(format!("OS keyring unavailable: {e}"))
-            })?;
-        let raw = entry.get_password().map_err(|e| {
-            PlatformError::CredentialNotFound(format!("OS keyring lookup failed: {e}"))
-        })?;
-        SecretToken::parse_hex(&raw)
+        let entry = keyring::Entry::new(&self.keyring_service, &self.keyring_account)
+            .map_err(|_| PlatformError::CredentialNotFound("OS keyring unavailable".to_owned()))?;
+        let raw = SecretBuffer(entry.get_secret().map_err(|_| {
+            PlatformError::CredentialNotFound("OS keyring lookup failed".to_owned())
+        })?);
+        parse_secret_bytes(&raw.0)
     }
 
     fn write_protected_file(&self, token: &SecretToken) -> Result<(), PlatformError> {
@@ -358,10 +382,14 @@ impl CredentialManager {
                 "protected credential file does not exist (not started or revoked)".to_owned(),
             ));
         }
-        let bytes = read_private_file_checked(&self.secret_file, 256)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            PlatformError::InvalidCredentialFormat("credential file is not valid UTF-8".to_owned())
-        })?;
-        SecretToken::parse_hex(text)
+        let bytes = SecretBuffer(read_private_file_checked(&self.secret_file, 256)?);
+        parse_secret_bytes(&bytes.0)
     }
+}
+
+fn parse_secret_bytes(bytes: &[u8]) -> Result<SecretToken, PlatformError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        PlatformError::InvalidCredentialFormat("stored credential is not valid UTF-8".to_owned())
+    })?;
+    SecretToken::parse_hex(text)
 }

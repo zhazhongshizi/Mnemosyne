@@ -35,6 +35,8 @@
 
 ## 待验证条件与后果
 
+Phase 1B.1 在原架构内实现数据目录归属、发现格式 v2、管理代次、传输资源预算和跨进程停机回执。安全重读限于有实例标记的分派前 401。发送后结果未知时由调用者查询或确认。[Phase 1B.1 契约](../phase-1b-hardening.md)
+
 - **Phase 0 已验证范围**：无状态探针已验证同一 `127.0.0.1` Streamable HTTP 实例可被多个官方/测试客户端共享访问并返回一致实例 UUID，且 `401`/`403`/`405`/`413` 边界有效（[MCP 传输规范](https://modelcontextprotocol.io/specification/latest/basic/transports) · [Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)）。
 - **Phase 1 必须实测验证的条件**：
   1. Windows、Linux、macOS 三平台下排他文件锁在并发启动竞争与进程强杀（非正常退出）后的自动释放与陈旧端点安全接管。

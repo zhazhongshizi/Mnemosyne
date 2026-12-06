@@ -15,6 +15,7 @@ use crate::error::PlatformError;
 /// ACL entries, we do NOT silently chmod/re-ACL a potentially tampered directory — `verify_private_dir`
 /// immediately rejects it with `PlatformError::PermissionTooBroad`.
 pub fn ensure_private_dir(path: &Path) -> Result<(), PlatformError> {
+    validate_ancestors(path)?;
     if let Ok(sym_meta) = fs::symlink_metadata(path) {
         if sym_meta.file_type().is_symlink() || is_reparse_point(&sym_meta) {
             return Err(PlatformError::SymlinkRejected(path.to_path_buf()));
@@ -40,7 +41,7 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), PlatformError> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new()
             .mode(0o700)
             .create(path)
@@ -55,26 +56,11 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), PlatformError> {
                 context: format!("create private directory {}", path.display()),
                 detail: e.to_string(),
             })?;
-        // Ensure umask did not leave strange bits; if filesystem ignores chmod (e.g. 0777 mount),
-        // verify_private_dir below will catch and reject it!
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
     }
 
     #[cfg(windows)]
     {
-        let created_fresh = match fs::create_dir(path) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(e) => {
-                return Err(PlatformError::Io {
-                    context: format!("create private directory {}", path.display()),
-                    detail: e.to_string(),
-                });
-            }
-        };
-        if created_fresh {
-            win_acl::apply_user_only_dacl(path, true)?;
-        }
+        win_acl::create_private_dir(path)?;
     }
 
     verify_private_dir(path)
@@ -83,52 +69,131 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), PlatformError> {
 /// Strictly verifies that `path` is a non-symlink directory owned by the current user with no
 /// group/world permissions (Unix `0700`) or untrusted allowed SIDs (Windows Protected DACL).
 pub fn verify_private_dir(path: &Path) -> Result<(), PlatformError> {
-    let sym_meta = fs::symlink_metadata(path).map_err(|e| PlatformError::Io {
-        context: format!("stat private directory {}", path.display()),
-        detail: e.to_string(),
-    })?;
-    if sym_meta.file_type().is_symlink() || is_reparse_point(&sym_meta) {
-        return Err(PlatformError::SymlinkRejected(path.to_path_buf()));
-    }
-    if !sym_meta.is_dir() {
-        return Err(PlatformError::InvalidArgument(format!(
-            "expected directory at {}",
-            path.display()
-        )));
-    }
-
-    #[cfg(unix)]
-    unix_sec::verify_unix_owner_and_mode(path, &sym_meta, "directory")?;
-
-    #[cfg(windows)]
-    win_acl::verify_user_only_dacl(path)?;
-
+    validate_ancestors(path)?;
+    let dir = open_no_follow(path, true, false, false)?;
+    verify_open_object(path, &dir, true, true)?;
     Ok(())
 }
 
 /// Strictly verifies that `path` is a regular non-symlink file with owner-only permissions (`0600`)
 /// or current-user-only Windows DACL.
 pub fn verify_private_file(path: &Path) -> Result<(), PlatformError> {
-    let sym_meta = fs::symlink_metadata(path).map_err(|e| PlatformError::Io {
-        context: format!("stat private file {}", path.display()),
-        detail: e.to_string(),
-    })?;
-    if sym_meta.file_type().is_symlink() || is_reparse_point(&sym_meta) {
+    validate_ancestors(path)?;
+    let file = open_no_follow(path, false, false, false)?;
+    verify_open_object(path, &file, false, true)
+}
+
+pub(crate) fn open_private_lock(path: &Path, create: bool) -> Result<fs::File, PlatformError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        verify_private_dir(parent)?;
+    }
+    let file = open_no_follow(path, false, true, create)?;
+    // Lock files may inherit the private directory's ACL.
+    verify_open_object(path, &file, false, false)?;
+    Ok(file)
+}
+
+fn open_no_follow(
+    path: &Path,
+    directory: bool,
+    write: bool,
+    create: bool,
+) -> Result<fs::File, PlatformError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || is_reparse_point(&meta))
+    {
         return Err(PlatformError::SymlinkRejected(path.to_path_buf()));
     }
-    if !sym_meta.is_file() {
+    let mut options = OpenOptions::new();
+    options.read(true).write(write).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags =
+            libc::O_NOFOLLOW | libc::O_NONBLOCK | if directory { libc::O_DIRECTORY } else { 0 };
+        options.custom_flags(flags).mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(
+            FILE_FLAG_OPEN_REPARSE_POINT
+                | if directory {
+                    FILE_FLAG_BACKUP_SEMANTICS
+                } else {
+                    0
+                },
+        );
+    }
+    options.open(path).map_err(|err| PlatformError::Io {
+        context: format!("open protected path {}", path.display()),
+        detail: err.to_string(),
+    })
+}
+
+fn verify_open_object(
+    path: &Path,
+    file: &fs::File,
+    directory: bool,
+    protected_dacl: bool,
+) -> Result<(), PlatformError> {
+    let meta = file.metadata().map_err(|err| PlatformError::Io {
+        context: "inspect opened protected object".to_owned(),
+        detail: err.to_string(),
+    })?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        return Err(PlatformError::SymlinkRejected(path.to_path_buf()));
+    }
+    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
         return Err(PlatformError::InvalidArgument(format!(
-            "expected regular file at {}",
+            "invalid protected object type at {}",
             path.display()
         )));
     }
 
     #[cfg(unix)]
-    unix_sec::verify_unix_owner_and_mode(path, &sym_meta, "file")?;
+    {
+        let _ = protected_dacl;
+        unix_sec::verify_unix_owner_and_mode(
+            path,
+            &meta,
+            if directory { "directory" } else { "file" },
+        )?;
+    }
 
     #[cfg(windows)]
-    win_acl::verify_user_only_dacl(path)?;
+    win_acl::verify_user_only_dacl(file, path, protected_dacl)?;
 
+    Ok(())
+}
+
+fn validate_ancestors(path: &Path) -> Result<(), PlatformError> {
+    let absolute = std::path::absolute(path).map_err(|err| PlatformError::Io {
+        context: "resolve protected path ancestors".to_owned(),
+        detail: err.to_string(),
+    })?;
+    let ancestors: Vec<_> = absolute.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        let meta = match fs::symlink_metadata(ancestor) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(PlatformError::Io {
+                    context: format!("inspect protected ancestor {}", ancestor.display()),
+                    detail: err.to_string(),
+                });
+            }
+        };
+        #[cfg(unix)]
+        unix_sec::verify_ancestor(ancestor, &meta)?;
+        #[cfg(windows)]
+        if is_reparse_point(&meta) {
+            return Err(PlatformError::SymlinkRejected(ancestor.to_path_buf()));
+        }
+    }
     Ok(())
 }
 
@@ -205,12 +270,8 @@ pub fn read_private_file_checked(path: &Path, max_bytes: usize) -> Result<Vec<u8
     {
         verify_private_dir(parent)?;
     }
-    verify_private_file(path)?;
-
-    let file = fs::File::open(path).map_err(|e| PlatformError::Io {
-        context: format!("open private file {}", path.display()),
-        detail: e.to_string(),
-    })?;
+    let file = open_no_follow(path, false, false, false)?;
+    verify_open_object(path, &file, false, true)?;
     let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
     let mut buf = Vec::new();
     file.take(limit)
@@ -269,6 +330,37 @@ mod unix_sec {
 
     use crate::error::PlatformError;
 
+    pub(super) fn verify_ancestor(path: &Path, meta: &fs::Metadata) -> Result<(), PlatformError> {
+        // SAFETY: geteuid has no pointer arguments or preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let privileged = meta.uid() == 0;
+        let writable_by_others = meta.mode() & 0o022 != 0;
+        let shared_sticky = privileged && meta.is_dir() && meta.mode() & 0o1000 != 0;
+        if (meta.uid() != uid && !privileged)
+            || (writable_by_others && !shared_sticky && !meta.file_type().is_symlink())
+        {
+            return Err(PlatformError::PermissionTooBroad {
+                path: path.to_path_buf(),
+                detail: "protected ancestor is owned by or writable by an untrusted user"
+                    .to_owned(),
+            });
+        }
+        if meta.file_type().is_symlink() {
+            let target = fs::canonicalize(path).map_err(|err| PlatformError::Io {
+                context: "resolve Unix ancestor link".to_owned(),
+                detail: err.to_string(),
+            })?;
+            // Check the resolved chain as well as the chain containing the link.
+            let target_meta = fs::metadata(&target).map_err(|err| PlatformError::Io {
+                context: "inspect resolved Unix ancestor".to_owned(),
+                detail: err.to_string(),
+            })?;
+            super::validate_ancestors(&target)?;
+            verify_ancestor(&target, &target_meta)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn verify_unix_owner_and_mode(
         path: &Path,
         meta: &fs::Metadata,
@@ -292,6 +384,12 @@ mod unix_sec {
                 detail: format!("{kind} has group/other permission bits set (mode {mode:04o})"),
             });
         }
+        if meta.is_file() && meta.nlink() != 1 {
+            return Err(PlatformError::PermissionTooBroad {
+                path: path.to_path_buf(),
+                detail: "protected file has multiple hard links".to_owned(),
+            });
+        }
         Ok(())
     }
 }
@@ -303,24 +401,34 @@ mod win_acl {
     //! Safety invariants for Win32 FFI calls in this module:
     //! - All wide paths are NUL-terminated UTF-16 vectors kept alive across FFI invocations.
     //! - Security descriptors and string buffers allocated by Win32 (`ConvertSidToStringSidW`,
-    //!   `ConvertStringSecurityDescriptorToSecurityDescriptorW`, `GetNamedSecurityInfoW`) are
+    //!   `ConvertStringSecurityDescriptorToSecurityDescriptorW`, `GetSecurityInfo`) are
     //!   deterministically released via RAII `LocalFreeGuard` on all control paths.
     //! - Process token handles opened via `OpenProcessToken` are closed via RAII `HandleGuard`.
 
-    use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::Path, ptr};
+    use std::{
+        ffi::OsStr,
+        fs,
+        os::windows::{ffi::OsStrExt, io::AsRawHandle},
+        path::Path,
+        ptr,
+    };
 
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_SUCCESS, FALSE, HANDLE, HLOCAL, LocalFree},
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FALSE, HANDLE, HLOCAL, LocalFree,
+        },
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+                GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
             },
-            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
-            GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-            TOKEN_QUERY, TOKEN_USER, TokenUser,
+            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+            GetSecurityDescriptorDacl, GetTokenInformation, INHERIT_ONLY_ACE,
+            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
+        Storage::FileSystem::CreateDirectoryW,
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
 
@@ -432,7 +540,7 @@ mod win_acl {
         psid_to_string(token_user.User.Sid)
     }
 
-    fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), PlatformError> {
+    fn sddl_descriptor(sddl: &str) -> Result<LocalFreeGuard, PlatformError> {
         let sddl_wide = to_wide_nul(OsStr::new(sddl));
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: `sddl_wide` is NUL-terminated UTF-16; `sd` is freed by `LocalFreeGuard`.
@@ -446,11 +554,16 @@ mod win_acl {
         };
         if converted == FALSE || sd.is_null() {
             return Err(PlatformError::Io {
-                context: format!("parse SDDL for {}", path.display()),
+                context: "parse SDDL".to_owned(),
                 detail: "ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_owned(),
             });
         }
-        let _sd_guard = LocalFreeGuard(sd);
+        Ok(LocalFreeGuard(sd))
+    }
+
+    fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), PlatformError> {
+        let sd_guard = sddl_descriptor(sddl)?;
+        let sd = sd_guard.0;
 
         let mut dacl_present = FALSE;
         let mut dacl: *mut ACL = ptr::null_mut();
@@ -467,7 +580,7 @@ mod win_acl {
         }
 
         let path_wide = to_wide_nul(path.as_os_str());
-        // SAFETY: `path_wide` is NUL-terminated and `dacl` remains valid until `_sd_guard` drops.
+        // SAFETY: `path_wide` is NUL-terminated and `dacl` remains valid while `sd_guard` lives.
         let status = unsafe {
             SetNamedSecurityInfoW(
                 path_wide.as_ptr(),
@@ -496,6 +609,45 @@ mod win_acl {
         apply_sddl_dacl(path, &sddl)
     }
 
+    pub(super) fn create_private_dir(path: &Path) -> Result<(), PlatformError> {
+        let user = current_user_sid_string()?;
+        let sd = sddl_descriptor(&format!(
+            "D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        ))?;
+        let absolute = std::path::absolute(path).map_err(|err| PlatformError::Io {
+            context: "resolve private directory".to_owned(),
+            detail: err.to_string(),
+        })?;
+        let absolute = match (absolute.parent(), absolute.file_name()) {
+            (Some(parent), Some(name)) => parent
+                .canonicalize()
+                .map_err(|err| PlatformError::Io {
+                    context: "canonicalize private directory parent".to_owned(),
+                    detail: err.to_string(),
+                })?
+                .join(name),
+            _ => absolute,
+        };
+        let wide = to_wide_nul(absolute.as_os_str());
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: core::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: FALSE,
+        };
+        // SAFETY: The NUL-terminated path and the allocated security descriptor
+        // outlive the synchronous call.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == FALSE {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                return Err(PlatformError::Io {
+                    context: format!("create private directory {}", path.display()),
+                    detail: err.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn grant_everyone_read_for_testing(
         path: &Path,
         is_dir: bool,
@@ -509,19 +661,23 @@ mod win_acl {
         apply_sddl_dacl(path, &sddl)
     }
 
-    pub(super) fn verify_user_only_dacl(path: &Path) -> Result<(), PlatformError> {
+    pub(super) fn verify_user_only_dacl(
+        file: &fs::File,
+        path: &Path,
+        protected: bool,
+    ) -> Result<(), PlatformError> {
         let user_sid = current_user_sid_string()?;
-        let path_wide = to_wide_nul(path.as_os_str());
+        let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
 
-        // SAFETY: `path_wide` is NUL-terminated; `sd` owns `dacl` and is freed by `LocalFreeGuard`.
+        // SAFETY: `file` keeps the handle alive; `sd` owns `dacl` and `owner`.
         let status = unsafe {
-            GetNamedSecurityInfoW(
-                path_wide.as_ptr(),
+            GetSecurityInfo(
+                file.as_raw_handle(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                &mut owner,
                 ptr::null_mut(),
                 &mut dacl,
                 ptr::null_mut(),
@@ -530,11 +686,29 @@ mod win_acl {
         };
         if status != ERROR_SUCCESS {
             return Err(PlatformError::Io {
-                context: format!("GetNamedSecurityInfoW on {}", path.display()),
+                context: format!("GetSecurityInfo on {}", path.display()),
                 detail: format!("Win32 error code {status}"),
             });
         }
         let _sd_guard = LocalFreeGuard(sd);
+        let trusted =
+            |sid: &str| sid == user_sid || sid == SID_LOCAL_SYSTEM || sid == SID_BUILTIN_ADMINS;
+        if owner.is_null() || !trusted(&psid_to_string(owner)?) {
+            return Err(PlatformError::PermissionTooBroad {
+                path: path.to_path_buf(),
+                detail: "opened object has an untrusted owner".to_owned(),
+            });
+        }
+        let mut control = 0;
+        let mut revision = 0;
+        // SAFETY: `sd` is live and the two mutable pointers are valid outputs.
+        let has_control = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) };
+        if has_control == FALSE || (protected && control & SE_DACL_PROTECTED == 0) {
+            return Err(PlatformError::PermissionTooBroad {
+                path: path.to_path_buf(),
+                detail: "protected DACL is missing or could not be verified".to_owned(),
+            });
+        }
 
         if dacl.is_null() {
             return Err(PlatformError::PermissionTooBroad {
@@ -574,23 +748,27 @@ mod win_acl {
 
             // SAFETY: Every ACE begins with `ACE_HEADER`.
             let header = unsafe { &*(ace_ptr.cast::<ACE_HEADER>()) };
-            if header.AceType == ACCESS_ALLOWED_ACE_TYPE_U8 {
-                // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE` guarantees `ACCESS_ALLOWED_ACE` layout,
-                // where `SidStart` is the inline start of the variable-length SID structure.
-                let allowed = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
-                let sid_ptr: PSID = unsafe { (&raw const (*allowed).SidStart) as PSID };
-                let sid_str = psid_to_string(sid_ptr)?;
-
-                if sid_str.eq_ignore_ascii_case(&user_sid) {
-                    saw_current_user = true;
-                } else if sid_str != SID_LOCAL_SYSTEM && sid_str != SID_BUILTIN_ADMINS {
-                    return Err(PlatformError::PermissionTooBroad {
-                        path: path.to_path_buf(),
-                        detail: format!(
-                            "DACL grants access to untrusted principal SID {sid_str} (only current user, SYSTEM, and Administrators are permitted)"
-                        ),
-                    });
-                }
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE_U8 {
+                return Err(PlatformError::PermissionTooBroad {
+                    path: path.to_path_buf(),
+                    detail: "DACL contains an unsupported ACE type".to_owned(),
+                });
+            }
+            // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE` guarantees `ACCESS_ALLOWED_ACE` layout.
+            let allowed = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
+            let sid_ptr: PSID = unsafe { (&raw const (*allowed).SidStart) as PSID };
+            let sid_str = psid_to_string(sid_ptr)?;
+            if !trusted(&sid_str) {
+                return Err(PlatformError::PermissionTooBroad {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "DACL grants access to untrusted principal SID {sid_str} (only current user, SYSTEM, and Administrators are permitted)"
+                    ),
+                });
+            }
+            if sid_str == user_sid && u32::from(header.AceFlags) & INHERIT_ONLY_ACE == 0 {
+                // SAFETY: `allowed` points to an ACCESS_ALLOWED_ACE.
+                saw_current_user |= unsafe { (*allowed).Mask } != 0;
             }
         }
 

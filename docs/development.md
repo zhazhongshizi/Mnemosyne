@@ -51,6 +51,8 @@ cargo run --locked -p mnemosyne-cli -- --data-dir ./tmp-dev-data --json stop
 
 MCP 客户端（或 WSL2 下经 Interop 调用宿主 `mnemosyne.exe`）通过无状态薄桥接入同一守护进程：`mnemosyne --data-dir <数据目录> mcp`（`stdout` 仅输出纯净 JSON-RPC 2.0 协议帧）。完成后删除测试目录 `./tmp-dev-data`。
 
+Phase 1B.1 起，`--runtime-dir` 指定基址，CLI、Daemon 和薄桥根据相同数据目录在基址下选择同一子目录。升级前用旧版停止旧实例，随后使用新版启动。如果 `stop` 超时或没有匹配的停机回执，CLI 报告结果未知。检查点失败时保留 WAL 文件。用 `cargo test --locked -p mnemosyne-storage --test hardening` 复测关闭、异常和恢复预检边界。
+
 ## Phase 0 探针单独启动和停止
 
 用密码学随机数生成器创建 32 字节并编码为 64 个十六进制字符，将其作为进程环境变量 `MNEMOSYNE_PROBE_TOKEN`。PowerShell 7 示例：

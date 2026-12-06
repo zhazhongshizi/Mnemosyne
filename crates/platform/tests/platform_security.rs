@@ -76,9 +76,9 @@ fn multi_process_singleton_lock_contention_and_forcible_kill_recovery() {
         instance_id: Uuid::new_v4(),
         locked_at_unix_ms: 12345,
     };
-    fs::write(
+    mnemosyne_platform::write_private_file_atomic(
         &lock_path,
-        serde_json::to_vec(&fake_diag).expect("serialize fake pid"),
+        &serde_json::to_vec(&fake_diag).expect("serialize fake pid"),
     )
     .expect("write fake pid file");
 
@@ -264,4 +264,56 @@ fn credential_rotation_revocation_and_optional_os_keyring_roundtrip() {
         .expect("AutoSafe credential load must succeed");
     assert_eq!(auto_tok, auto_loaded);
     drop(cleanup);
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_paths_reject_untrusted_ancestors_and_linked_file_objects() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = TempDirGuard::new("linked-paths");
+    let path = temp.0.join("token");
+    mnemosyne_platform::write_private_file_atomic(&path, b"synthetic secret").unwrap();
+    let link = temp.0.join("daemon.lock");
+    symlink(&path, &link).unwrap();
+    assert!(matches!(
+        DataDirLock::try_acquire(&link, Uuid::new_v4()),
+        Err(PlatformError::SymlinkRejected(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"synthetic secret");
+    fs::remove_file(&link).unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    assert!(matches!(
+        mnemosyne_platform::read_private_file_checked(&path, 64),
+        Err(PlatformError::PermissionTooBroad { .. })
+    ));
+    fs::remove_file(&link).unwrap();
+    assert_eq!(
+        mnemosyne_platform::read_private_file_checked(&path, 64).unwrap(),
+        b"synthetic secret"
+    );
+    let inner = temp.0.join("inner");
+    ensure_private_dir(&inner).unwrap();
+    fs::set_permissions(&temp.0, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        ensure_private_dir(&inner),
+        Err(PlatformError::PermissionTooBroad { .. })
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn opened_credential_rejects_inherited_dacl_even_inside_a_private_directory() {
+    let temp = TempDirGuard::new("inherited-dacl");
+    let path = temp.0.join("token");
+    fs::write(&path, b"synthetic secret").unwrap();
+    assert!(matches!(
+        mnemosyne_platform::read_private_file_checked(&path, 64),
+        Err(PlatformError::PermissionTooBroad { .. })
+    ));
+    mnemosyne_platform::write_private_file_atomic(&path, b"protected fixture").unwrap();
+    assert_eq!(
+        mnemosyne_platform::read_private_file_checked(&path, 64).unwrap(),
+        b"protected fixture"
+    );
 }

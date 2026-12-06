@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -8,7 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::error::PlatformError;
+use crate::{error::PlatformError, fs_sec::open_private_lock};
 
 /// Diagnostic metadata written inside `daemon.lock` AFTER the OS kernel exclusive lock is held.
 ///
@@ -32,25 +32,7 @@ impl DataDirLock {
     /// Attempts a non-blocking exclusive OS lock on `lock_path`.
     /// Returns `Err(PlatformError::AlreadyLocked)` immediately if another live process holds it.
     pub fn try_acquire(lock_path: &Path, instance_id: Uuid) -> Result<Self, PlatformError> {
-        if let Ok(sym) = fs::symlink_metadata(lock_path)
-            && sym.file_type().is_symlink()
-        {
-            return Err(PlatformError::SymlinkRejected(lock_path.to_path_buf()));
-        }
-
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-
-        let mut file = opts.open(lock_path).map_err(|e| PlatformError::Io {
-            context: format!("open daemon lock file {}", lock_path.display()),
-            detail: e.to_string(),
-        })?;
+        let mut file = open_private_lock(lock_path, true)?;
 
         match file.try_lock() {
             Ok(()) => {}
@@ -97,10 +79,12 @@ impl DataDirLock {
     /// without mutating diagnostic contents. Used by `mnemosyne stop` to wait until WAL checkpoint
     /// and process exit have fully released the lock.
     pub fn is_unlocked(lock_path: &Path) -> bool {
-        if !lock_path.exists() {
+        if fs::symlink_metadata(lock_path)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
             return true;
         }
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+        let Ok(file) = open_private_lock(lock_path, false) else {
             return false;
         };
         match file.try_lock() {

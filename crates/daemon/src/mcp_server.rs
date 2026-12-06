@@ -24,11 +24,10 @@ impl DaemonMcpHandler {
         description = "Return the running Mnemosyne daemon instance UUID, protocol version, and SQLite storage health (Phase 1B)."
     )]
     async fn daemon_health(&self) -> Result<String, ErrorData> {
-        let status = self
-            .state
-            .collect_status()
-            .await
-            .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+        let status =
+            self.state.collect_status().await.map_err(|_| {
+                ErrorData::internal_error("failed to read daemon storage health", None)
+            })?;
         serde_json::to_string(&status)
             .map_err(|err| ErrorData::internal_error(err.to_string(), None))
     }

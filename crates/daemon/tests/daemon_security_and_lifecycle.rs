@@ -212,6 +212,20 @@ async fn http_guards_token_rotation_and_revocation_enforced() {
     let addr = daemon.endpoint().http_addr;
     let creds = CredentialManager::new(daemon.paths(), CredentialPolicy::ProtectedFileOnly);
     let (tok_v1, _) = creds.load(None).expect("load v1 token");
+    let mut wrong_instance = TcpStream::connect(addr).await.unwrap();
+    wrong_instance.write_all(format!(
+        "POST /control/v1/token/revoke HTTP/1.1\r\nHost: {addr}\r\n{}: {}\r\nAuthorization: {}\r\nContent-Length: 0\r\n\r\n",
+        mnemosyne_protocol::DAEMON_INSTANCE_HEADER, Uuid::new_v4(), tok_v1.to_bearer_header_value()
+    ).as_bytes()).await.unwrap();
+    let mut wrong_response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        wrong_instance.read_to_string(&mut wrong_response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(wrong_response.starts_with("HTTP/1.1 409"));
 
     // Verify endpoint.json does not contain the secret token
     let raw_ep = fs::read_to_string(&daemon.paths().endpoint_file).expect("read endpoint");

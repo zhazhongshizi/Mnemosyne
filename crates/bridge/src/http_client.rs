@@ -102,7 +102,8 @@ pub(crate) async fn send_bound_loopback_http_once(
 
     let payload = body.unwrap_or_default();
     let has_body = !payload.is_empty();
-    let mut authorization = HeaderValue::from_str(&token.to_bearer_header_value())
+    let mut authorization = token
+        .with_bearer_header(HeaderValue::from_bytes)
         .map_err(|_| UpstreamCallError::PreConnect("invalid bearer header".to_owned()))?;
     authorization.set_sensitive(true);
     let mut builder = Request::builder()
