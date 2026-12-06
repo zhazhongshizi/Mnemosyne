@@ -72,6 +72,20 @@ fn run_cli_args(
     token: Option<&str>,
     args: &[&str],
 ) -> (i32, Value) {
+    let out = cli_command(data_dir, runtime_base, token, args)
+        .output()
+        .expect("run mnemosyne cli");
+    let code = out.status.code().unwrap_or(-1);
+    let parsed = serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null);
+    (code, parsed)
+}
+
+fn cli_command(
+    data_dir: &Path,
+    runtime_base: Option<&Path>,
+    token: Option<&str>,
+    args: &[&str],
+) -> Command {
     let mut cmd = Command::new(bin_path());
     cmd.arg("--data-dir")
         .arg(data_dir)
@@ -87,10 +101,217 @@ fn run_cli_args(
     } else {
         cmd.env_remove(mnemosyne_platform::ENV_AUTH_TOKEN_VAR);
     }
-    let out = cmd.output().expect("run mnemosyne cli");
-    let code = out.status.code().unwrap_or(-1);
-    let parsed = serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null);
-    (code, parsed)
+    cmd
+}
+
+fn foreground_daemon(data_dir: &Path, runtime_base: Option<&Path>) -> StdChildGuard {
+    StdChildGuard(Some(
+        cli_command(data_dir, runtime_base, None, &["daemon"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn foreground Daemon"),
+    ))
+}
+
+fn await_ready(child: &mut StdChildGuard, dir: &Path, runtime_base: Option<&Path>) -> Uuid {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let daemon = child.0.as_mut().unwrap();
+        if let Some(status) = daemon.try_wait().unwrap() {
+            use std::io::Read;
+            let mut stderr = String::new();
+            daemon
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("foreground Daemon exited before readiness: {status}; {stderr}");
+        }
+        let (code, response) = run_cli_args(dir, runtime_base, None, &["status"]);
+        if code == 0 {
+            return serde_json::from_value(response["status"]["instance_id"].clone()).unwrap();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Daemon did not become ready"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn await_daemon_exit(child: &mut StdChildGuard) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
+            return Some(status);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    None
+}
+
+#[test]
+fn cli_revoke_shuts_down_checkpoints_and_allows_restart() {
+    let temp = TempDirGuard::new("revoke-and-stop");
+    let dir = temp.0.join("data");
+    let mut daemon = foreground_daemon(&dir, None);
+    let instance = await_ready(&mut daemon, &dir, None);
+    let paths = resolve_and_prepare_paths(Some(&dir), None).unwrap();
+    let mut wal = paths.db_file.clone().into_os_string();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    assert!(
+        fs::metadata(&wal).unwrap().len() > 0,
+        "boot committed to WAL"
+    );
+
+    assert_eq!(run_cli_json(&dir, &["token", "revoke"]).0, 0);
+    let exited = await_daemon_exit(&mut daemon);
+    assert!(
+        exited.is_some_and(|status| status.success()),
+        "revoked Daemon did not stop cleanly; CLI stop exit code: {}",
+        run_cli_json(&dir, &["stop"]).0
+    );
+    assert!(
+        mnemosyne_platform::read_shutdown_outcome(&paths, instance)
+            .unwrap()
+            .failures
+            .is_empty()
+    );
+    assert!(mnemosyne_platform::DataDirLock::is_unlocked(
+        &paths.lock_file
+    ));
+    assert!(!paths.endpoint_file.exists());
+    assert!(!paths.secret_file.exists());
+    match fs::metadata(&wal) {
+        Ok(meta) => assert_eq!(meta.len(), 0, "WAL was checkpointed"),
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+    }
+    let (code, status) = run_cli_json(&dir, &["stop"]);
+    assert_eq!((code, status["status"].as_str()), (0, Some("not_running")));
+
+    let (start_code, started) = run_cli_json(&dir, &["start"]);
+    let (stop_code, _) = run_cli_json(&dir, &["stop"]);
+    assert_eq!(start_code, 0);
+    assert_ne!(started["status"]["instance_id"], json!(instance));
+    assert_eq!(stop_code, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_partial_revoke_still_stops_and_replaces_the_old_credential_on_restart() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp = TempDirGuard::new("revoke-partial");
+    let dir = temp.0.join("data");
+    let mut daemon = foreground_daemon(&dir, None);
+    let instance = await_ready(&mut daemon, &dir, None);
+    let paths = resolve_and_prepare_paths(Some(&dir), None).unwrap();
+    let old_token = fs::read(&paths.secret_file).unwrap();
+    // The CLI can read the credential while Windows refuses to delete the file.
+    const FILE_SHARE_READ: u32 = 1;
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&paths.secret_file)
+        .unwrap();
+    let result = cli_command(&dir, None, None, &["token", "revoke"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("backend deletion failed"));
+    assert!(await_daemon_exit(&mut daemon).unwrap().success());
+    assert!(
+        mnemosyne_platform::read_shutdown_outcome(&paths, instance)
+            .unwrap()
+            .failures
+            .is_empty()
+    );
+    assert!(mnemosyne_platform::DataDirLock::is_unlocked(
+        &paths.lock_file
+    ));
+    assert!(paths.secret_file.is_file());
+    drop(held);
+
+    let (start_code, _) = run_cli_json(&dir, &["start"]);
+    let new_token = fs::read(&paths.secret_file);
+    let (stop_code, _) = run_cli_json(&dir, &["stop"]);
+    assert_eq!(start_code, 0);
+    assert!(
+        old_token != new_token.unwrap(),
+        "restart reused the revoked credential"
+    );
+    assert_eq!(stop_code, 0);
+}
+
+#[test]
+fn cli_start_recovers_unparseable_discovery_without_touching_neighbor() {
+    let temp = TempDirGuard::new("damaged-discovery");
+    let dir = temp.0.join("data");
+    let neighbor_dir = temp.0.join("neighbor");
+    let runtime = temp.0.join("runtime");
+    let paths = resolve_and_prepare_paths(Some(&dir), Some(&runtime)).unwrap();
+    let neighbor_paths = resolve_and_prepare_paths(Some(&neighbor_dir), Some(&runtime)).unwrap();
+    let mut neighbor = foreground_daemon(&neighbor_dir, Some(&runtime));
+    let neighbor_id = await_ready(&mut neighbor, &neighbor_dir, Some(&runtime));
+    let neighbor_record = fs::read(&neighbor_paths.endpoint_file).unwrap();
+
+    let oversized = vec![b'!'; 8 * 1024 + 1];
+    for corrupt in [
+        b"{\"schema_version\":2,\"instance_id\":".as_slice(),
+        b"not JSON at all".as_slice(),
+        &[0xff, 0x00],
+        oversized.as_slice(),
+    ] {
+        mnemosyne_platform::write_private_file_atomic(&paths.endpoint_file, corrupt).unwrap();
+        let mut daemon = foreground_daemon(&dir, Some(&runtime));
+        let instance = await_ready(&mut daemon, &dir, Some(&runtime));
+        assert_eq!(
+            mnemosyne_platform::read_endpoint_checked(&paths)
+                .unwrap()
+                .instance_id,
+            instance
+        );
+        assert!(fs::read_dir(&paths.runtime_dir).unwrap().any(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("endpoint.corrupt-")
+                && fs::read(entry.path()).unwrap() == corrupt
+        }));
+        let repaired = fs::read(&paths.endpoint_file).unwrap();
+        mnemosyne_platform::write_private_file_atomic(&paths.endpoint_file, corrupt).unwrap();
+        let mut competitor = foreground_daemon(&dir, Some(&runtime));
+        assert_eq!(await_daemon_exit(&mut competitor).unwrap().code(), Some(4));
+        assert_eq!(fs::read(&paths.endpoint_file).unwrap(), corrupt);
+        mnemosyne_platform::write_private_file_atomic(&paths.endpoint_file, &repaired).unwrap();
+        assert_eq!(
+            fs::read(&neighbor_paths.endpoint_file).unwrap(),
+            neighbor_record
+        );
+        assert_eq!(run_cli_args(&dir, Some(&runtime), None, &["stop"]).0, 0);
+        assert!(await_daemon_exit(&mut daemon).unwrap().success());
+    }
+
+    for refused in [neighbor_record.as_slice(), b"{\"schema_version\":99}"] {
+        mnemosyne_platform::write_private_file_atomic(&paths.endpoint_file, refused).unwrap();
+        let mut foreign = foreground_daemon(&dir, Some(&runtime));
+        assert_eq!(await_daemon_exit(&mut foreign).unwrap().code(), Some(7));
+        assert_eq!(fs::read(&paths.endpoint_file).unwrap(), refused);
+    }
+    assert_eq!(
+        run_cli_args(&neighbor_dir, Some(&runtime), None, &["status"]).1["status"]["instance_id"],
+        json!(neighbor_id)
+    );
+    assert_eq!(
+        run_cli_args(&neighbor_dir, Some(&runtime), None, &["stop"]).0,
+        0
+    );
+    assert!(await_daemon_exit(&mut neighbor).unwrap().success());
 }
 
 #[test]
@@ -228,18 +449,20 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
 }
 
 #[test]
-fn cli_stop_requires_the_shutdown_receipt_even_after_lock_release() {
-    let temp = TempDirGuard::new("shutdown-receipt");
-    let dir = temp.0.join("data");
-    assert_eq!(run_cli_json(&dir, &["start"]).0, 0);
-    let paths = resolve_and_prepare_paths(Some(&dir), None).unwrap();
-    fs::create_dir(paths.runtime_dir.join("shutdown.json")).unwrap();
-    let (code, _) = run_cli_json(&dir, &["stop"]);
-    assert_ne!(code, 0);
-    assert!(mnemosyne_platform::DataDirLock::is_unlocked(
-        &paths.lock_file
-    ));
-    assert!(!paths.endpoint_file.exists());
+fn cli_stop_and_revoke_require_the_shutdown_receipt_even_after_lock_release() {
+    for command in [&["stop"][..], &["token", "revoke"][..]] {
+        let temp = TempDirGuard::new("shutdown-receipt");
+        let dir = temp.0.join("data");
+        assert_eq!(run_cli_json(&dir, &["start"]).0, 0);
+        let paths = resolve_and_prepare_paths(Some(&dir), None).unwrap();
+        fs::create_dir(paths.runtime_dir.join("shutdown.json")).unwrap();
+        let (code, _) = run_cli_json(&dir, command);
+        assert_ne!(code, 0);
+        assert!(mnemosyne_platform::DataDirLock::is_unlocked(
+            &paths.lock_file
+        ));
+        assert!(!paths.endpoint_file.exists());
+    }
 }
 
 #[test]

@@ -24,7 +24,7 @@ pub struct ResolvedPaths {
     pub keyring_account: String,
 }
 
-fn compute_data_dir_id(canonical_data_dir: &Path) -> String {
+pub(crate) fn compute_data_dir_id(canonical_data_dir: &Path) -> String {
     use std::fmt::Write;
 
     let mut hasher = Sha256::new();

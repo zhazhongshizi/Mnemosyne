@@ -14,8 +14,8 @@ pub mod wsl;
 
 pub use credentials::{CredentialManager, CredentialPolicy, ENV_AUTH_TOKEN_VAR, SecretToken};
 pub use endpoint::{
-    read_endpoint_checked, read_shutdown_outcome, remove_endpoint_if_exists, write_endpoint_atomic,
-    write_shutdown_outcome,
+    read_endpoint_checked, read_shutdown_outcome, recover_endpoint_after_lock,
+    remove_endpoint_if_exists, write_endpoint_atomic, write_shutdown_outcome,
 };
 pub use error::PlatformError;
 pub use fs_sec::{

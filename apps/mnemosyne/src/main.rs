@@ -15,12 +15,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use mnemosyne_bridge::{BridgeError, ControlClient, StdioBridgeConfig, run_stdio_bridge};
 use mnemosyne_daemon::{DaemonConfig, DaemonError, RunningDaemon};
 use mnemosyne_platform::{
-    CredentialManager, CredentialPolicy, DataDirLock, PlatformError, detect_wsl_environment,
-    read_shutdown_outcome, resolve_and_prepare_paths, spawn_detached_background,
-    verify_private_dir, windows_path_to_wsl, wsl_path_to_windows,
+    CredentialManager, CredentialPolicy, DataDirLock, PlatformError, ResolvedPaths,
+    detect_wsl_environment, read_shutdown_outcome, resolve_and_prepare_paths,
+    spawn_detached_background, verify_private_dir, windows_path_to_wsl, wsl_path_to_windows,
 };
-use mnemosyne_protocol::CONTROL_PROTOCOL_VERSION;
+use mnemosyne_protocol::{CONTROL_PROTOCOL_VERSION, ControlAckResponse};
 use serde::Serialize;
+
+const DEFAULT_STOP_WAIT_MS: u64 = 3000;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CredentialBackendArg {
@@ -87,7 +89,7 @@ enum Commands {
     },
     /// Gracefully stop the running daemon for this data directory.
     Stop {
-        #[arg(long, default_value_t = 3000)]
+        #[arg(long, default_value_t = DEFAULT_STOP_WAIT_MS)]
         wait_ms: u64,
     },
     /// Query running daemon status and detect stale endpoints.
@@ -123,7 +125,7 @@ enum Commands {
 enum TokenAction {
     /// Rotate the daemon-managed 256-bit bearer credential.
     Rotate,
-    /// Revoke and erase the active bearer credential immediately.
+    /// Revoke the active daemon-managed credential and gracefully stop the daemon.
     Revoke,
 }
 
@@ -174,6 +176,29 @@ fn print_output<T: Serialize>(as_json: bool, payload: &T, human_summary: &str) {
     } else {
         println!("{human_summary}");
     }
+}
+
+async fn wait_for_shutdown(
+    paths: &ResolvedPaths,
+    ack: &ControlAckResponse,
+    wait_ms: u64,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(200));
+    while !DataDirLock::is_unlocked(&paths.lock_file) {
+        if Instant::now() >= deadline {
+            return Err("daemon still owns the data lock; shutdown outcome unknown".to_owned());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let outcome = read_shutdown_outcome(paths, ack.instance_id)
+        .map_err(|_| format!("no matching shutdown outcome for {}", ack.instance_id))?;
+    if !outcome.failures.is_empty() {
+        return Err(format!(
+            "daemon exited with shutdown failures: {:?}",
+            outcome.failures
+        ));
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -362,31 +387,8 @@ async fn run(cli: Cli) -> ExitCode {
             let client = ControlClient::new(paths.clone(), policy);
             match client.shutdown().await {
                 Ok(ack) => {
-                    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(200));
-                    while !DataDirLock::is_unlocked(&paths.lock_file) {
-                        if Instant::now() >= deadline {
-                            eprintln!(
-                                "mnemosyne stop: daemon still owns the data lock; shutdown outcome unknown"
-                            );
-                            return ExitCode::FAILURE;
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                    let outcome = match read_shutdown_outcome(&paths, ack.instance_id) {
-                        Ok(outcome) => outcome,
-                        Err(_) => {
-                            eprintln!(
-                                "mnemosyne stop: no matching shutdown outcome for {}",
-                                ack.instance_id
-                            );
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if !outcome.failures.is_empty() {
-                        eprintln!(
-                            "mnemosyne stop: daemon exited with shutdown failures: {:?}",
-                            outcome.failures
-                        );
+                    if let Err(err) = wait_for_shutdown(&paths, &ack, wait_ms).await {
+                        eprintln!("mnemosyne stop: {err}");
                         return ExitCode::FAILURE;
                     }
                     print_output(
@@ -533,7 +535,7 @@ async fn run(cli: Cli) -> ExitCode {
                     return exit_code_for_platform(&err);
                 }
             };
-            let client = ControlClient::new(paths, policy);
+            let client = ControlClient::new(paths.clone(), policy);
             match action {
                 TokenAction::Rotate => match client.rotate_token().await {
                     Ok(res) => {
@@ -556,10 +558,19 @@ async fn run(cli: Cli) -> ExitCode {
                 },
                 TokenAction::Revoke => match client.revoke_token().await {
                     Ok(res) => {
+                        if let Err(err) =
+                            wait_for_shutdown(&paths, &res, DEFAULT_STOP_WAIT_MS).await
+                        {
+                            eprintln!("mnemosyne token revoke: credential revoked, {err}");
+                            return ExitCode::FAILURE;
+                        }
                         print_output(
                             cli.json,
                             &res,
-                            &format!("revoked credential: instance={}", res.instance_id),
+                            &format!(
+                                "revoked credential and stopped daemon (instance={})",
+                                res.instance_id
+                            ),
                         );
                         ExitCode::SUCCESS
                     }

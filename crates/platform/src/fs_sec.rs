@@ -272,6 +272,21 @@ pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Pla
 
 /// Verifies both parent directory and file permissions/ACLs, then reads at most `max_bytes`.
 pub fn read_private_file_checked(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PlatformError> {
+    let buf = read_private_file_prefix(path, max_bytes.saturating_add(1))?;
+    if buf.len() > max_bytes {
+        return Err(PlatformError::InvalidArgument(format!(
+            "private file {} exceeds maximum size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Reads a bounded prefix only after verifying permissions on the opened file.
+pub(crate) fn read_private_file_prefix(
+    path: &Path,
+    limit: usize,
+) -> Result<Vec<u8>, PlatformError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -279,7 +294,7 @@ pub fn read_private_file_checked(path: &Path, max_bytes: usize) -> Result<Vec<u8
     }
     let file = open_no_follow(path, false, false, false)?;
     verify_open_object(path, &file, false, true)?;
-    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let limit = u64::try_from(limit).unwrap_or(u64::MAX);
     let mut buf = Vec::new();
     file.take(limit)
         .read_to_end(&mut buf)
@@ -287,12 +302,6 @@ pub fn read_private_file_checked(path: &Path, max_bytes: usize) -> Result<Vec<u8
             context: format!("read private file {}", path.display()),
             detail: e.to_string(),
         })?;
-    if buf.len() > max_bytes {
-        return Err(PlatformError::InvalidArgument(format!(
-            "private file {} exceeds maximum size ({max_bytes} bytes)",
-            path.display()
-        )));
-    }
     Ok(buf)
 }
 

@@ -2,7 +2,9 @@ use std::{env, fs, time::Duration};
 
 use bytes::Bytes;
 use http::Method;
-use mnemosyne_bridge::{ControlClient, LoopbackRequest, send_loopback_http_once};
+use mnemosyne_bridge::{
+    ControlClient, LoopbackRequest, UpstreamCallError, send_loopback_http_once,
+};
 use mnemosyne_daemon::{DaemonConfig, DaemonError, RunningDaemon};
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, PlatformError, SecretToken, ensure_private_dir,
@@ -330,7 +332,7 @@ async fn http_guards_token_rotation_and_revocation_enforced() {
         .expect("ControlClient loads rotated v2 token");
     assert_eq!(status_v2.credential_generation, 2);
 
-    // 3. Credential Revocation: revokes credential and rejects subsequent requests with Unauthenticated
+    // Revocation invalidates the old credential and stops HTTP acceptance.
     let (tok_v2, _) = creds.load(None).expect("load v2");
     control.revoke_token().await.expect("revoke token");
 
@@ -344,9 +346,11 @@ async fn http_guards_token_rotation_and_revocation_enforced() {
         connect_timeout: Duration::from_secs(1),
         request_timeout: Duration::from_secs(2),
     })
-    .await
-    .expect("revoked token call");
-    assert_eq!(revoked_resp.status, 401);
+    .await;
+    assert!(daemon.cancellation_token().is_cancelled());
+    if let Ok(response) = revoked_resp {
+        assert_eq!(response.status, 401);
+    }
 
     let err_after_revoke = control
         .status()
@@ -362,6 +366,14 @@ async fn credential_post(
     action: &str,
     token: &SecretToken,
 ) -> (u16, String) {
+    try_credential_post(daemon, action, token).await.unwrap()
+}
+
+async fn try_credential_post(
+    daemon: &RunningDaemon,
+    action: &str,
+    token: &SecretToken,
+) -> Result<(u16, String), UpstreamCallError> {
     let res = send_loopback_http_once(LoopbackRequest {
         addr: daemon.endpoint().http_addr,
         method: Method::POST,
@@ -372,9 +384,8 @@ async fn credential_post(
         connect_timeout: Duration::from_secs(1),
         request_timeout: Duration::from_secs(2),
     })
-    .await
-    .unwrap();
-    (res.status, String::from_utf8(res.body).unwrap())
+    .await?;
+    Ok((res.status, String::from_utf8(res.body).unwrap()))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -390,20 +401,33 @@ async fn one_generation_can_authorize_at_most_one_concurrent_credential_change()
     let credentials = CredentialManager::new(daemon.paths(), CredentialPolicy::ProtectedFileOnly);
     let old = credentials.load(None).unwrap().0;
     let (rotation, revocation) = tokio::join!(
-        credential_post(&daemon, "rotate", &old),
-        credential_post(&daemon, "revoke", &old)
+        try_credential_post(&daemon, "rotate", &old),
+        try_credential_post(&daemon, "revoke", &old)
     );
     assert_eq!(
-        [rotation.0, revocation.0]
+        [&rotation, &revocation]
             .iter()
-            .filter(|&&s| s == 200)
+            .filter(|result| result.as_ref().is_ok_and(|(status, _)| *status == 200))
             .count(),
         1
     );
     let endpoint = mnemosyne_platform::read_endpoint_checked(daemon.paths()).unwrap();
     assert_eq!(endpoint.credential_generation, 2);
-    assert_eq!(endpoint.credential_revoked, revocation.0 == 200);
-    assert_eq!(credential_post(&daemon, "rotate", &old).await.0, 401);
+    assert_eq!(
+        endpoint.credential_revoked,
+        matches!(revocation, Ok((200, _)))
+    );
+    assert_eq!(
+        daemon.cancellation_token().is_cancelled(),
+        endpoint.credential_revoked
+    );
+    if endpoint.credential_revoked {
+        if let Ok((status, _)) = try_credential_post(&daemon, "rotate", &old).await {
+            assert_eq!(status, 401);
+        }
+    } else {
+        assert_eq!(credential_post(&daemon, "rotate", &old).await.0, 401);
+    }
     daemon.shutdown().await.unwrap();
 }
 
@@ -446,10 +470,10 @@ async fn credential_failures_distinguish_persistence_publication_and_revocation(
     let (status, message) = credential_post(&daemon, "revoke", &active_token).await;
     assert_eq!(status, 500);
     assert!(message.contains("revoked in memory; backend deletion failed"));
-    assert_eq!(
-        credential_post(&daemon, "rotate", &active_token).await.0,
-        401
-    );
+    assert!(daemon.cancellation_token().is_cancelled());
+    if let Ok((status, _)) = try_credential_post(&daemon, "rotate", &active_token).await {
+        assert_eq!(status, 401);
+    }
     assert!(
         mnemosyne_platform::read_endpoint_checked(daemon.paths())
             .unwrap()

@@ -1,12 +1,16 @@
-use std::{fs, io::ErrorKind};
+use std::{ffi::OsStr, fs, io::ErrorKind};
 
-use mnemosyne_protocol::{EndpointMetadata, ShutdownOutcome};
+use mnemosyne_protocol::{
+    ENDPOINT_SCHEMA_VERSION, EndpointMetadata, ProtocolError, ShutdownOutcome,
+};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
     error::PlatformError,
-    fs_sec::{read_private_file_checked, write_private_file_atomic},
-    paths::ResolvedPaths,
+    fs_sec::{read_private_file_checked, read_private_file_prefix, write_private_file_atomic},
+    lock::DataDirLock,
+    paths::{ResolvedPaths, compute_data_dir_id},
 };
 
 const MAX_ENDPOINT_FILE_BYTES: usize = 8 * 1024;
@@ -41,22 +45,95 @@ pub fn write_endpoint_atomic(
 
 /// Verifies directory + file permissions/ACLs, reads `endpoint.json`, and validates protocol compatibility.
 pub fn read_endpoint_checked(paths: &ResolvedPaths) -> Result<EndpointMetadata, PlatformError> {
-    if fs::symlink_metadata(&paths.endpoint_file)
-        .is_err_and(|err| err.kind() == ErrorKind::NotFound)
-    {
-        return Err(PlatformError::EndpointNotFound(paths.endpoint_file.clone()));
+    let bytes = read_endpoint_prefix(paths)?;
+    if bytes.len() > MAX_ENDPOINT_FILE_BYTES {
+        return Err(PlatformError::InvalidArgument(
+            "endpoint metadata exceeds its size limit".to_owned(),
+        ));
     }
-    let bytes = read_private_file_checked(&paths.endpoint_file, MAX_ENDPOINT_FILE_BYTES)?;
-    let meta: EndpointMetadata = serde_json::from_slice(&bytes).map_err(|e| {
-        PlatformError::Protocol(mnemosyne_protocol::ProtocolError::InvalidMetadata(
-            e.to_string(),
-        ))
-    })?;
+    let meta: EndpointMetadata = serde_json::from_slice(&bytes)
+        .map_err(|e| ProtocolError::InvalidMetadata(e.to_string()))?;
     meta.validate()?;
     if meta.data_dir_id != paths.data_dir_id {
         return Err(ownership_error());
     }
     Ok(meta)
+}
+
+fn read_endpoint_prefix(paths: &ResolvedPaths) -> Result<Vec<u8>, PlatformError> {
+    if fs::symlink_metadata(&paths.endpoint_file)
+        .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+    {
+        return Err(PlatformError::EndpointNotFound(paths.endpoint_file.clone()));
+    }
+    read_private_file_prefix(&paths.endpoint_file, MAX_ENDPOINT_FILE_BYTES + 1)
+}
+
+/// Clears stale discovery under the matching data lock. Preserves unreadable
+/// metadata under a quarantine name in the verified per-data runtime directory.
+pub fn recover_endpoint_after_lock(
+    paths: &ResolvedPaths,
+    lock: &DataDirLock,
+) -> Result<Option<Uuid>, PlatformError> {
+    if lock.path() != paths.data_dir.join("daemon.lock")
+        || paths.data_dir_id != compute_data_dir_id(&paths.data_dir)
+        || paths.runtime_dir.file_name() != Some(OsStr::new(&paths.data_dir_id))
+        || paths.endpoint_file != paths.runtime_dir.join("endpoint.json")
+    {
+        return Err(ownership_error());
+    }
+
+    let bytes = match read_endpoint_prefix(paths) {
+        Ok(bytes) => bytes,
+        Err(PlatformError::EndpointNotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if bytes.len() <= MAX_ENDPOINT_FILE_BYTES
+        && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+    {
+        // Refuse an identified foreign owner or schema even if unrelated fields are damaged.
+        if value
+            .get("data_dir_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != paths.data_dir_id)
+        {
+            return Err(ownership_error());
+        }
+        if let Some(schema_version) = value.get("schema_version").and_then(Value::as_u64)
+            && schema_version != u64::from(ENDPOINT_SCHEMA_VERSION)
+        {
+            let found = u32::try_from(schema_version).map_err(|_| {
+                ProtocolError::InvalidMetadata("unsupported endpoint schema".to_owned())
+            })?;
+            return Err(ProtocolError::IncompatibleEndpointSchema {
+                found,
+                expected: ENDPOINT_SCHEMA_VERSION,
+            }
+            .into());
+        }
+        if let Ok(meta) = serde_json::from_slice::<EndpointMetadata>(&bytes) {
+            match meta.validate() {
+                Ok(_) => {
+                    remove_endpoint_file(paths)?;
+                    return Ok(Some(meta.instance_id));
+                }
+                Err(
+                    err @ (ProtocolError::IncompatibleEndpointSchema { .. }
+                    | ProtocolError::IncompatibleMajorVersion { .. }),
+                ) => return Err(err.into()),
+                Err(_) => {}
+            }
+        }
+    }
+
+    let quarantine = paths
+        .runtime_dir
+        .join(format!("endpoint.corrupt-{}.json", Uuid::new_v4()));
+    fs::rename(&paths.endpoint_file, quarantine).map_err(|err| PlatformError::Io {
+        context: "quarantine damaged daemon endpoint".to_owned(),
+        detail: err.to_string(),
+    })?;
+    Ok(None)
 }
 
 /// Removes `endpoint.json` during graceful shutdown or after acquiring the exclusive `DataDirLock`.
@@ -72,6 +149,10 @@ pub fn remove_endpoint_if_exists(
         Err(PlatformError::EndpointNotFound(_)) => return Ok(()),
         Err(err) => return Err(err),
     }
+    remove_endpoint_file(paths)
+}
+
+fn remove_endpoint_file(paths: &ResolvedPaths) -> Result<(), PlatformError> {
     fs::remove_file(&paths.endpoint_file).map_err(|e| PlatformError::Io {
         context: "remove daemon endpoint".to_owned(),
         detail: e.to_string(),
@@ -79,7 +160,7 @@ pub fn remove_endpoint_if_exists(
 }
 
 fn ownership_error() -> PlatformError {
-    PlatformError::Protocol(mnemosyne_protocol::ProtocolError::InvalidMetadata(
+    PlatformError::Protocol(ProtocolError::InvalidMetadata(
         "endpoint belongs to a different data directory or daemon instance".to_owned(),
     ))
 }

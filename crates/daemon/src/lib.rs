@@ -35,7 +35,7 @@ use hyper_util::{
 };
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, DataDirLock, ResolvedPaths, SecretToken,
-    read_endpoint_checked, remove_endpoint_if_exists, resolve_and_prepare_paths,
+    recover_endpoint_after_lock, remove_endpoint_if_exists, resolve_and_prepare_paths,
     write_endpoint_atomic, write_shutdown_outcome,
 };
 use mnemosyne_protocol::{
@@ -402,6 +402,9 @@ async fn change_credential(
     // Once admitted, a timed-out/disconnected HTTP request cannot cancel the state transition.
     match tokio::task::spawn_blocking(move || {
         let _operation = operation;
+        // Once the sole credential is invalidated, close the instance even if
+        // backend deletion or endpoint publication fails.
+        let _stop_after_revoke = revoke.then(|| state.shutdown_token.clone().drop_guard());
         let token = if revoke {
             None
         } else {
@@ -528,14 +531,7 @@ impl RunningDaemon {
         let lock = Arc::new(DataDirLock::try_acquire(&paths.lock_file, instance_id)?);
 
         // Step 2: Detect stale endpoint discovery metadata left behind by a SIGKILL/crash.
-        let recovered_stale_instance = match read_endpoint_checked(&paths) {
-            Ok(stale) => {
-                remove_endpoint_if_exists(&paths, stale.instance_id)?;
-                Some(stale.instance_id)
-            }
-            Err(mnemosyne_platform::PlatformError::EndpointNotFound(_)) => None,
-            Err(err) => return Err(err.into()),
-        };
+        let recovered_stale_instance = recover_endpoint_after_lock(&paths, &lock)?;
 
         // Step 3: Initialize sole-owner SQLite StorageWorker and record lifecycle boot entry.
         let mut storage_cfg = StorageConfig::new(&paths.db_file);
@@ -750,7 +746,7 @@ impl RunningDaemon {
         self.state.shutdown_token.clone()
     }
 
-    /// Waits until either OS termination signal (`SIGINT` / `SIGTERM`) or `/control/v1/shutdown` fires,
+    /// Waits for an OS termination signal or an authenticated shutdown or revoke,
     /// then performs full graceful shutdown.
     pub async fn run_until_shutdown(self) -> Result<(), DaemonError> {
         let token = self.state.shutdown_token.clone();
