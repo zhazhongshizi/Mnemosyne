@@ -12,7 +12,7 @@ use rmcp::{
     model::{ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
     transport::streamable_http_server::{
-        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
     },
 };
 use subtle::ConstantTimeEq;
@@ -84,6 +84,31 @@ fn authorization(token: Option<String>) -> io::Result<String> {
         })
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let authorization = authorization(env::var("MNEMOSYNE_PROBE_TOKEN").ok())?;
@@ -97,7 +122,7 @@ async fn main() -> io::Result<()> {
         .enforce_origin_validation();
     let shutdown = config.cancellation_token.clone();
     let instance = Uuid::new_v4();
-    let service: StreamableHttpService<Probe, LocalSessionManager> =
+    let service: StreamableHttpService<Probe, NeverSessionManager> =
         StreamableHttpService::new(move || Ok(Probe { instance }), Default::default(), config);
     let access = Arc::new(Access {
         authorization,
@@ -109,7 +134,7 @@ async fn main() -> io::Result<()> {
     println!("http://{address}/mcp");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
             shutdown.cancel();
         })
         .await
@@ -125,10 +150,23 @@ mod tests {
             None,
             Some(String::new()),
             Some("a".repeat(63)),
+            Some("a".repeat(65)),
             Some("z".repeat(64)),
+            Some(format!("{} ", "a".repeat(63))),
         ] {
             assert!(authorization(token).is_err());
         }
-        assert!(authorization(Some("A1".repeat(32))).is_ok());
+        assert_eq!(
+            authorization(Some("A1".repeat(32))).unwrap(),
+            format!("Bearer {}", "A1".repeat(32))
+        );
+        assert!(authorization(Some("0f".repeat(32))).is_ok());
+    }
+
+    #[test]
+    fn probe_health_returns_instance_uuid() {
+        let instance = Uuid::new_v4();
+        let probe = Probe { instance };
+        assert_eq!(probe.probe_health(), instance.to_string());
     }
 }

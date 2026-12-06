@@ -26,7 +26,15 @@ node tests/probe.mjs --codex "<Codex 原生可执行文件路径>"
 node tests/probe.mjs --codex "<Codex 原生可执行文件路径>" --agy "<agy 原生可执行文件路径>"
 ```
 
-也可以只传 `--agy`。脚本为 agy 创建临时用户目录和项目，使用独立 MCP 配置运行 `agy mcp list`。随后通过 `agy acp --stdio --process-per-session` 协商 ACP v1 和 HTTP 能力，在 `session/new` 中传入同一地址和认证头。仅 Google 客户端带测试回执标记；脚本检查 Rust 服务完成已认证请求后发出的固定回执。配置列表、ACP 会话创建和服务端回执分别断言。脚本不发送 session/prompt，不能证明模型实际使用了工具。若运行时拒绝或超时，以最后一个通过的断言判定证据边界。
+也可以只传 `--agy`。默认情况下脚本不发送 `session/prompt`（零模型消耗、无需账号登录）：脚本为 `agy` 创建临时用户目录和项目，使用独立 MCP 配置运行 `agy mcp list`，随后通过 `agy acp --stdio --process-per-session` 协商 ACP v1 和 HTTP 能力，在 `session/new` 中传入同一地址和认证头，并核对 Rust 服务发出的固定回执。
+
+若本机已完成官方 `agy` 登录且希望用一次最小模型回合验证真实工具调用与 UUID 一致性，可追加 `--agy-turn`：
+
+```sh
+node tests/probe.mjs --codex "<Codex 原生可执行文件路径>" --agy "<agy 原生可执行文件路径>" --agy-turn
+```
+
+`--agy-turn` 使用当前用户已登录的官方 `agy` 认证，发送单次最小 `session/prompt`，仅在标准 ACP `session/request_permission` 请求目标为 `probe_health` 时返回 `allow_once`，并断言工具调用完成且返回与参考客户端/Codex 一致的实例 UUID。
 
 ## 单独启动和停止
 
@@ -39,6 +47,10 @@ cargo run --locked -p mnemosyne-probe
 
 在 POSIX shell 中可用 `export MNEMOSYNE_PROBE_TOKEN="$(openssl rand -hex 32)"` 后运行同一 Cargo 命令。程序 stdout 第一行为本机 `http://127.0.0.1:<port>/mcp`。将同一地址分别提供给客户端，认证头采用 `Bearer <该进程的令牌>`。Ctrl+C 停止服务，然后清除测试环境变量。新启动会产生新地址和新实例 UUID；请同时生成新令牌。
 
-## 三平台 CI
+## 三平台 CI 与依赖审计
 
-[原生工作流](../.github/workflows/native.yml) 对三个 Tier 1 host 分别执行同一套五步检查。GitHub 托管 runner 自带 Node 和 PowerShell。工作流使用只读仓库权限，无需厂商凭据。代码上传和远端执行需负责人授权；当前结果见[验收报告](phase-0.md)。
+[原生工作流](../.github/workflows/native.yml) 遵循 [ADR-001](adr/001-platform.md) 与 [ADR-007](adr/007-release.md)：
+
+- **三平台原生矩阵（`probe`）**：在 `windows-2022`、`ubuntu-24.04`、`macos-15` 原生 runner 上分别校验 `rustc` host、显式配置测试用 Node.js 24 LTS（与 GitHub Actions 自身的 `node24` 运行时解耦），并运行格式化、检查、Clippy、单测与 `node tests/probe.mjs`。
+- **供应链与许可审计（`audit`）**：在 `ubuntu-24.04` 上运行 `cargo deny check`（依据根目录 [deny.toml](../deny.toml)）与 `cargo audit`。本机如已安装对应工具可直接运行相同命令。
+- **安全约束**：只读仓库权限（`contents: read`）、无需厂商凭据、全部第三方 Actions 均以完整 Commit SHA 锁定。代码上传和远端执行需负责人授权；当前结果见[验收报告](phase-0.md)、[交叉审查报告](phase-0-review.md)与[Phase 0 收尾报告](phase-0-final.md)。

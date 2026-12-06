@@ -36,22 +36,35 @@ function build() {
   return messages.find(m => m.target?.name === 'mnemosyne-probe' && m.executable).executable;
 }
 
-function post(url, message, headers = {}) {
+function sendHttp(url, { method = 'POST', body = undefined, headers = {}, includeAuth = true } = {}) {
   return deadline(new Promise((resolve, reject) => {
-    const req = request(url, { method: 'POST', agent: false, headers: {
-      Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + token, ...headers,
-    } }, res => {
-      let body = '';
+    const merged = {
+      Accept: 'application/json, text/event-stream',
+      ...(includeAuth ? { Authorization: 'Bearer ' + token } : {}),
+      ...headers,
+    };
+    if (body !== undefined && !merged['Content-Type']) {
+      merged['Content-Type'] = 'application/json';
+    }
+    const req = request(url, { method, agent: false, headers: merged }, res => {
+      let data = '';
       res.setEncoding('utf8');
-      res.on('data', chunk => { body += chunk; });
+      res.on('data', chunk => { data += chunk; });
       res.on('error', reject);
-      res.on('end', () => resolve({ status: res.statusCode, body }));
+      res.on('end', () => resolve({ status: res.statusCode, body: data }));
     });
     req.on('error', reject);
     req.setTimeout(6000, () => req.destroy(new Error('HTTP timeout')));
-    req.end(JSON.stringify(message));
+    if (body !== undefined) {
+      req.end(typeof body === 'string' ? body : JSON.stringify(body));
+    } else {
+      req.end();
+    }
   }), 'HTTP');
+}
+
+function post(url, message, headers = {}) {
+  return sendHttp(url, { method: 'POST', body: JSON.stringify(message), headers });
 }
 
 const rpc = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
@@ -123,7 +136,7 @@ async function codex(file, url, expected) {
   await deadline(closed, 'Codex exit');
 }
 
-async function antigravity(file, url, serverEvents) {
+async function antigravity(file, url, serverEvents, { expected, runTurn = false } = {}) {
   const observed = once(serverEvents, 'line');
   const isolated = await mkdtemp(join(tmpdir(), 'mnemosyne-agy-'));
   temporary.push(isolated);
@@ -147,23 +160,84 @@ async function antigravity(file, url, serverEvents) {
   // agy accepts directory names relative to its profile. Unique names also
   // isolate ACP state on platforms that resolve a profile through the OS.
   const profileName = basename(isolated);
-  const child = start(file, ['acp', '--stdio', '--process-per-session', '--disable-telemetry',
-    '--gemini-dir', profileName + '-gemini', '--app-data-dir', profileName + '-data',
-    '--include-default-customizations=false'], {
-    cwd: workspace, env, stdio: ['pipe', 'pipe', 'ignore'],
+  const acpArgs = ['acp', '--stdio', '--process-per-session', '--disable-telemetry',
+    '--include-default-customizations=false'];
+  const acpEnv = runTurn ? { ...process.env } : env;
+  if (!runTurn) {
+    acpArgs.push('--gemini-dir', profileName + '-gemini', '--app-data-dir', profileName + '-data');
+  }
+  const child = start(file, acpArgs, {
+    cwd: workspace, env: acpEnv, stdio: ['pipe', 'pipe', 'ignore'],
   });
-  const call = rpcClient(child, { jsonrpc: '2.0' });
+  const pending = new Map();
+  const agentChunks = [];
+  let toolCompleted = false;
+  let nextId = 0;
+  createInterface({ input: child.stdout }).on('line', line => {
+    if (!line.trim()) return;
+    const message = JSON.parse(line);
+    if (message.id !== undefined && message.method === 'session/request_permission') {
+      const options = message.params?.options || [];
+      const isProbe = JSON.stringify(message.params).includes('probe_health');
+      const allow = options.find(o => o.kind === 'allow_once');
+      const deny = options.find(o => o.kind === 'reject_once') || options[options.length - 1];
+      const optionId = (runTurn && isProbe && allow) ? allow.optionId : (deny?.optionId || 'deny');
+      child.stdin.write(JSON.stringify({
+        jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId } },
+      }) + '\n');
+      return;
+    }
+    if (message.method === 'session/update') {
+      const update = message.params?.update;
+      if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.text) {
+        agentChunks.push(update.content.text);
+      } else if (update?.sessionUpdate === 'tool_call_update'
+          && update.name?.endsWith('probe_health') && update.status === 'completed') {
+        toolCompleted = true;
+      }
+      return;
+    }
+    if (message.id !== undefined && pending.has(message.id)) {
+      const { resolve, reject } = pending.get(message.id);
+      pending.delete(message.id);
+      if (message.error) reject(Object.assign(new Error(message.error.message), { code: message.error.code }));
+      else resolve(message.result);
+    }
+  });
+  function call(method, params, ms = 30000) {
+    const id = ++nextId;
+    return deadline(new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    }), method, ms);
+  }
   const init = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.equal(init.protocolVersion, 1);
   assert.equal(init.agentCapabilities?.mcpCapabilities?.http, true);
   console.log('PASS agy negotiated ACP v1 and advertised HTTP MCP');
-  await call('session/new', { cwd: workspace, mcpServers: [{
+  const session = await call('session/new', { cwd: workspace, mcpServers: [{
     type: 'http', name: 'probe', url, headers: Object.entries(headers).map(([name, value]) => ({ name, value })),
   }] });
   console.log('PASS agy accepted the ACP session');
   const [event] = await deadline(observed, 'authenticated MCP request from agy', 15000);
   assert.equal(event, 'probe: authenticated request succeeded');
-  console.log('PASS probe received an authenticated request from agy; tool invocation remains unverified');
+  if (runTurn) {
+    await call('session/prompt', {
+      sessionId: session.sessionId,
+      prompt: [{
+        type: 'text',
+        text: 'Call the probe_health MCP tool from server "probe" once and reply with ONLY the exact UUID string it returns.',
+      }],
+    }, 90000);
+    assert.ok(toolCompleted, 'agy ACP model turn did not complete probe_health tool call');
+    assert.ok(agentChunks.join('').includes(expected), 'agy ACP reply did not contain the reference instance UUID');
+    console.log('PASS agy ACP model turn invoked probe_health and returned the reference instance UUID');
+  } else {
+    console.log('PASS probe received an authenticated request from agy; tool invocation remains unverified');
+  }
+  const closed = once(child, 'close');
+  child.stdin.end();
+  await deadline(closed, 'agy exit').catch(() => {});
 }
 
 try {
@@ -172,21 +246,36 @@ try {
   const lines = createInterface({ input: server.stdout });
   const [url] = await deadline(once(lines, 'line'), 'probe startup');
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  const port = new URL(url).port;
+  assert.equal((await sendHttp(url, { body: rpc(1, 'tools/list', {}), includeAuth: false })).status, 401);
+  assert.equal((await sendHttp(url, {
+    body: rpc(1, 'tools/list', {}),
+    headers: { Authorization: ['Bearer ' + token, 'Bearer ' + token] },
+  })).status, 401);
   for (const [headers, code] of [
     [{ Authorization: '' }, 401], [{ Authorization: 'Bearer wrong' }, 401],
-    [{ Origin: 'https://example.invalid' }, 403], [{ Host: 'example.invalid' }, 403],
+    [{ Origin: 'https://example.invalid' }, 403], [{ Origin: 'null' }, 403],
+    [{ Host: 'example.invalid' }, 403], [{ Host: 'localhost:' + port }, 403],
   ]) {
     assert.equal((await post(url, rpc(1, 'tools/list', {}), headers)).status, code);
   }
+  assert.equal((await sendHttp(url, { method: 'GET' })).status, 405);
+  assert.equal((await sendHttp(url, { method: 'DELETE' })).status, 405);
+  assert.equal((await sendHttp(url.replace('/mcp', '/other'), { body: rpc(1, 'tools/list', {}) })).status, 404);
   assert.equal((await post(url, 'x'.repeat(16384))).status, 413);
   const [first, second] = await Promise.all(['wire-a', 'wire-b'].map(name => wireClient(url, name)));
   assert.equal(first, second);
-  console.log('PASS two wire clients returned the same instance UUID; auth, Host, Origin and size checks passed');
-  const { values } = parseArgs({ options: { codex: { type: 'string' }, agy: { type: 'string' } } });
+  console.log('PASS two wire clients returned the same instance UUID; auth, Host, Origin, method and size checks passed');
+  const { values } = parseArgs({ options: {
+    codex: { type: 'string' },
+    agy: { type: 'string' },
+    'agy-turn': { type: 'boolean', default: false },
+  } });
   if (values.codex) await codex(values.codex, url, first);
-  if (values.agy) await antigravity(values.agy, url, serverEvents);
+  if (values.agy) await antigravity(values.agy, url, serverEvents, { expected: first, runTurn: values['agy-turn'] });
 } finally {
   await Promise.all([...children].map(child => {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
     const exited = once(child, 'close');
     child.kill();
     return deadline(exited, 'child shutdown');
