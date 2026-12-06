@@ -174,9 +174,29 @@ fn print_output<T: Serialize>(as_json: bool, payload: &T, human_summary: &str) {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
+    let is_stdio = matches!(cli.command, Commands::Mcp { .. });
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("mnemosyne: failed to start runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let status = runtime.block_on(run(cli));
+    if is_stdio {
+        // Tokio's OS stdio uses blocking operations. An unresponsive pipe peer
+        // can leave one of them waiting until the CLI process exits.
+        runtime.shutdown_background();
+    }
+    status
+}
+
+async fn run(cli: Cli) -> ExitCode {
     let policy = CredentialPolicy::from(cli.credential_backend);
 
     match cli.command {

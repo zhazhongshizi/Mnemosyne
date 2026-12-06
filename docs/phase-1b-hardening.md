@@ -16,3 +16,8 @@
 |---|---|---|---|
 | H1 High | `platform::paths` 先前把显式运行基址直接作为实例目录，独立数据目录的 OS 锁无法协调同一发现文件。 | 作用域目录与归属守卫。运行 `shared_runtime_base_keeps_discovery_credentials_and_cleanup_separate` 和 CLI 强杀恢复用例。修复前未取得原生动态证据，首次测试受沙箱临时目录 ACL 拒绝。 | FIXED |
 | H2 High | `daemon::handle_rotate_token` 原先在不同状态锁范围内改存储、内存和发现，`CredentialManager::revoke` 忽略钥匙串错误。 | 代次复核、串行管理、固定后端、明确部分失败；测试以坏目标文件触发写入、发布、删除失败，检查撤销后重新启动。未在旧版本注入 OS 钥匙串异常。 | FIXED |
+| H3 High | `bridge::run_stdio_bridge_io` 原先读完整行再限长，无限制派生请求，stdout 写入会阻塞调度主循环，重复 ID 可覆盖所有权。 | 分块检查 32 KiB 默认帧预算，16 个作业和 16 个在用 ID，16 帧待输出加一个写入中，慢输出有 2 秒单帧预算。重复 ID 返回空 ID 错误，原 ID 保持归属至输出完成。用例覆盖无换行超长帧、过载与 EOF 回收、重复 ID、阻塞输出。修复前为源码确认。 | FIXED |
+| M2 Medium | `bridge::forward_jsonrpc_frame` 原先可缓存未协商的版本，`http_client` future 取消可遗留 HTTP 驱动任务。 | 有效初始化结果与实例绑定，重握手串行，先验证响应 ID/版本再转发。连接驱动以守卫持有，取消释放原 HTTP 连接。仅实例标记匹配的业务前 401 允许重读；变化代次的管理请求 403，已发送后的断连/取消不重放。合成对端观察到取消关闭套接字；官方客户端取消待验。修复前为源码确认。 | FIXED |
+| M3 Medium | `daemon::security_guard` 原先只限制消费请求体的路由，响应写入独立于处理器 timeout。 | 所有已认证路由都在分派前完整消费受限请求体，处理器、头、体、连接寿命和关停排水有不同预算。体未完成仍占 permit，并发超限返回 429。现有连接上限与新增控制请求体超时用例通过。连接寿命也限制慢输出，独立的 TCP 写阻塞故障注入待验。 | FIXED |
+
+HTTP 连接默认最多 64 个，每连接只处理一次请求。默认头和体各 2 秒，认证后的体读取与业务处理共享 32 个请求 permit，体上限 32 KiB，处理器 5 秒。12 秒连接寿命覆盖响应排水。关停停止接收后另给 2 秒排水，超时关闭剩余连接并报错。客户端在途取消关闭对应连接并抑制尚未返回的响应，已提交的业务保持有效。该行为依靠锁定 `rmcp 3.12.1` 的无会话连接取消语义。[MCP 取消规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation)

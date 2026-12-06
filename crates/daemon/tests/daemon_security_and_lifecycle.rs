@@ -12,7 +12,10 @@ use mnemosyne_protocol::{
     CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
     ENDPOINT_SCHEMA_VERSION, EndpointMetadata, ErrorCode,
 };
-use tokio::{io::AsyncWriteExt, net::TcpStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 use uuid::Uuid;
 
 struct TempDirGuard(std::path::PathBuf);
@@ -450,6 +453,85 @@ async fn credential_failures_distinguish_persistence_publication_and_revocation(
     );
     assert_ne!(credentials.load(None).unwrap().0, active_token);
     restarted.shutdown().await.unwrap();
+}
+
+async fn admitted_body(daemon: &RunningDaemon, request: &str, token: &SecretToken) -> TcpStream {
+    let addr = daemon.endpoint().http_addr;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let header = format!(
+        "{request} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n",
+        token.to_bearer_header_value(),
+    );
+    stream.write_all(header.as_bytes()).await.unwrap();
+    let mut response = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&response, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admitted_business_can_finish_but_stale_management_cannot_change_credentials() {
+    let temp = TempDirGuard::new("admitted");
+    let daemon = RunningDaemon::start(DaemonConfig {
+        data_dir: Some(temp.0.join("d")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        body_read_timeout: Duration::from_secs(5),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let credentials = CredentialManager::new(daemon.paths(), CredentialPolicy::ProtectedFileOnly);
+    let old = credentials.load(None).unwrap().0;
+    let mut business = admitted_body(&daemon, "GET /control/v1/status", &old).await;
+    let mut management = admitted_body(&daemon, "POST /control/v1/token/revoke", &old).await;
+    assert_eq!(credential_post(&daemon, "rotate", &old).await.0, 200);
+    for (stream, status) in [(&mut business, "200"), (&mut management, "403")] {
+        stream.write_all(b"{}").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    }
+    assert!(
+        !mnemosyne_platform::read_endpoint_checked(daemon.paths())
+            .unwrap()
+            .credential_revoked
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_control_body_takes_a_permit_but_expires_before_dispatch() {
+    let temp = TempDirGuard::new("body-limit");
+    let daemon = RunningDaemon::start(DaemonConfig {
+        data_dir: Some(temp.0.join("d")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        body_read_timeout: Duration::from_millis(400),
+        max_in_flight_requests: 1,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let credentials = CredentialManager::new(daemon.paths(), CredentialPolicy::ProtectedFileOnly);
+    let old = credentials.load(None).unwrap().0;
+    let mut slow = admitted_body(&daemon, "POST /control/v1/token/revoke", &old).await;
+    assert_eq!(credential_post(&daemon, "rotate", &old).await.0, 429);
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(2), slow.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+    assert_eq!(credential_post(&daemon, "rotate", &old).await.0, 200);
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2,14 +2,16 @@ use std::{net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use http::{
-    Method, Request,
+    HeaderValue, Method, Request,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST},
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use mnemosyne_platform::SecretToken;
+use mnemosyne_protocol::DAEMON_INSTANCE_HEADER;
 use tokio::net::TcpStream;
+use uuid::Uuid;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
 
@@ -18,6 +20,7 @@ const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
 pub struct LoopbackHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub authentication_rejected: bool,
 }
 
 /// Distinguishes failures occurring BEFORE any request byte was transmitted (`PreConnect`)
@@ -44,6 +47,21 @@ pub struct LoopbackRequest<'a> {
 /// Executes a single direct HTTP/1.1 request to `spec.addr` (never consulting `HTTP_PROXY` environment variables).
 pub async fn send_loopback_http_once(
     spec: LoopbackRequest<'_>,
+) -> Result<LoopbackHttpResponse, UpstreamCallError> {
+    send_bound_loopback_http_once(spec, None).await
+}
+
+struct ConnectionTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ConnectionTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) async fn send_bound_loopback_http_once(
+    spec: LoopbackRequest<'_>,
+    instance: Option<Uuid>,
 ) -> Result<LoopbackHttpResponse, UpstreamCallError> {
     let LoopbackRequest {
         addr,
@@ -78,17 +96,20 @@ pub async fn send_loopback_http_once(
             }
         };
 
-    let conn_task = tokio::spawn(async move {
+    let _connection = ConnectionTask(tokio::spawn(async move {
         let _ = conn.await;
-    });
+    }));
 
     let payload = body.unwrap_or_default();
     let has_body = !payload.is_empty();
+    let mut authorization = HeaderValue::from_str(&token.to_bearer_header_value())
+        .map_err(|_| UpstreamCallError::PreConnect("invalid bearer header".to_owned()))?;
+    authorization.set_sensitive(true);
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
         .header(HOST, addr.to_string())
-        .header(AUTHORIZATION, token.to_bearer_header_value())
+        .header(AUTHORIZATION, authorization)
         .header(ACCEPT, "application/json, text/event-stream");
 
     if has_body {
@@ -97,6 +118,10 @@ pub async fn send_loopback_http_once(
     if let Some(ver) = mcp_protocol_version {
         builder = builder.header("MCP-Protocol-Version", ver);
     }
+    let instance_value = instance.map(|id| id.to_string());
+    if let Some(id) = &instance_value {
+        builder = builder.header(DAEMON_INSTANCE_HEADER, id);
+    }
 
     let req = builder
         .body(Full::new(payload))
@@ -104,9 +129,15 @@ pub async fn send_loopback_http_once(
 
     // Once `send_request` begins, bytes may have reached the Daemon; any error or timeout from
     // here onward MUST be classified as `PostSend` so mutating calls are never auto-replayed.
-    let res = match tokio::time::timeout(request_timeout, async {
+    match tokio::time::timeout(request_timeout, async {
         let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
+        let authentication_rejected = status == 401
+            && instance_value.as_deref().is_some_and(|id| {
+                resp.headers()
+                    .get(DAEMON_INSTANCE_HEADER)
+                    .is_some_and(|header| header.as_bytes() == id.as_bytes())
+            });
         let limited = Limited::new(resp.into_body(), MAX_RESPONSE_BODY_BYTES);
         let collected = limited
             .collect()
@@ -115,6 +146,7 @@ pub async fn send_loopback_http_once(
         Ok::<LoopbackHttpResponse, String>(LoopbackHttpResponse {
             status,
             body: collected.to_bytes().to_vec(),
+            authentication_rejected,
         })
     })
     .await
@@ -125,8 +157,5 @@ pub async fn send_loopback_http_once(
             "upstream response timed out after {} ms",
             request_timeout.as_millis()
         ))),
-    };
-
-    conn_task.abort();
-    res
+    }
 }

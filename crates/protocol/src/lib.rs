@@ -30,6 +30,9 @@ pub const DEFAULT_MCP_PATH: &str = "/mcp";
 /// Default local control API prefix.
 pub const DEFAULT_CONTROL_PATH: &str = "/control/v1";
 
+/// Internal request binding and pre-dispatch authentication response header.
+pub const DAEMON_INSTANCE_HEADER: &str = "x-mnemosyne-instance";
+
 /// Unified protocol error codes (PLAN §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

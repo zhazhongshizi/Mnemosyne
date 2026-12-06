@@ -10,7 +10,7 @@ use mnemosyne_protocol::{
     RotateTokenResponse,
 };
 
-use crate::http_client::{LoopbackRequest, UpstreamCallError, send_loopback_http_once};
+use crate::http_client::{LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once};
 
 /// Client errors returned by `ControlClient` and `StdioMcpBridge`.
 #[derive(Debug)]
@@ -106,27 +106,30 @@ impl ControlClient {
             let (token, _) = self.credentials.load(Some(endpoint.credential_backend))?;
             let uri_path = format!("{}{}", endpoint.control_path, suffix);
 
-            let resp = send_loopback_http_once(LoopbackRequest {
-                addr: endpoint.http_addr,
-                method: method.clone(),
-                path: &uri_path,
-                token: &token,
-                mcp_protocol_version: None,
-                body: if method == Method::POST {
-                    Some(Bytes::from_static(b"{}"))
-                } else {
-                    None
+            let resp = send_bound_loopback_http_once(
+                LoopbackRequest {
+                    addr: endpoint.http_addr,
+                    method: method.clone(),
+                    path: &uri_path,
+                    token: &token,
+                    mcp_protocol_version: None,
+                    body: if method == Method::POST {
+                        Some(Bytes::from_static(b"{}"))
+                    } else {
+                        None
+                    },
+                    connect_timeout: self.connect_timeout,
+                    request_timeout: self.request_timeout,
                 },
-                connect_timeout: self.connect_timeout,
-                request_timeout: self.request_timeout,
-            })
+                Some(endpoint.instance_id),
+            )
             .await
             .map_err(|e| match e {
                 UpstreamCallError::PreConnect(d) => BridgeError::Unreachable(d),
                 UpstreamCallError::PostSend(d) => BridgeError::PostSendFailure(d),
             })?;
 
-            if resp.status == 401 && !reloaded_once {
+            if resp.authentication_rejected && !reloaded_once {
                 reloaded_once = true;
                 continue;
             }

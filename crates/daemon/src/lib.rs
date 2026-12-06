@@ -18,9 +18,10 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Extension, Request, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Extension, FromRequest, Request, State},
     http::{
-        Method, StatusCode,
+        HeaderValue, Method, StatusCode,
         header::{AUTHORIZATION, HOST, ORIGIN},
     },
     middleware::{self, Next},
@@ -38,9 +39,10 @@ use mnemosyne_platform::{
     write_endpoint_atomic,
 };
 use mnemosyne_protocol::{
-    CONTROL_PROTOCOL_VERSION, ControlAckResponse, CredentialBackendKind, DEFAULT_CONTROL_PATH,
-    DEFAULT_MCP_PATH, DaemonStatusPayload, ENDPOINT_SCHEMA_VERSION, EndpointMetadata, ErrorCode,
-    ErrorEnvelope, PhaseCapabilities, RotateTokenResponse, StorageHealthSummary,
+    CONTROL_PROTOCOL_VERSION, ControlAckResponse, CredentialBackendKind, DAEMON_INSTANCE_HEADER,
+    DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH, DaemonStatusPayload, ENDPOINT_SCHEMA_VERSION,
+    EndpointMetadata, ErrorCode, ErrorEnvelope, PhaseCapabilities, RotateTokenResponse,
+    StorageHealthSummary,
 };
 use mnemosyne_storage::{
     DAEMON_BOOTSTRAP_MIGRATIONS, SqliteCapabilities, StorageConfig, StorageHandle, StorageWorker,
@@ -51,7 +53,7 @@ use rmcp::transport::streamable_http_server::{
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Semaphore},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -71,7 +73,10 @@ pub struct DaemonConfig {
     pub max_in_flight_requests: usize,
     pub max_request_body_bytes: usize,
     pub header_read_timeout: Duration,
+    pub body_read_timeout: Duration,
     pub request_timeout: Duration,
+    /// Bounds the lifetime of one connection, including response writes to a slow reader.
+    pub connection_timeout: Duration,
     pub drain_timeout: Duration,
     pub storage_queue_capacity: usize,
 }
@@ -87,7 +92,9 @@ impl Default for DaemonConfig {
             max_in_flight_requests: 32,
             max_request_body_bytes: 32 * 1024,
             header_read_timeout: Duration::from_secs(2),
+            body_read_timeout: Duration::from_secs(2),
             request_timeout: Duration::from_secs(5),
+            connection_timeout: Duration::from_secs(12),
             drain_timeout: Duration::from_secs(2),
             storage_queue_capacity: 32,
         }
@@ -104,6 +111,7 @@ pub(crate) struct SharedDaemonState {
     instance_id: Uuid,
     bound_addr: SocketAddr,
     allowed_host: String,
+    instance_header: HeaderValue,
     started_at_unix_ms: u64,
     recovered_stale_instance: Option<Uuid>,
     paths: ResolvedPaths,
@@ -111,6 +119,8 @@ pub(crate) struct SharedDaemonState {
     active_auth: RwLock<ActiveCredential>,
     management: Arc<Mutex<()>>,
     in_flight: Semaphore,
+    body_read_timeout: Duration,
+    max_request_body_bytes: usize,
     request_timeout: Duration,
     rejected_connections: AtomicU64,
     storage_handle: StorageHandle,
@@ -237,25 +247,37 @@ async fn security_guard(
         );
     }
 
+    let mut instance_headers = request.headers().get_all(DAEMON_INSTANCE_HEADER).iter();
+    if let Some(target) = instance_headers.next()
+        && (target != state.instance_header || instance_headers.next().is_some())
+    {
+        return json_error_response(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            "daemon instance changed",
+        );
+    }
+
     let mut auth_headers = request.headers().get_all(AUTHORIZATION).iter();
-    let Some(supplied) = auth_headers.next() else {
-        return json_error_response(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::Unauthenticated,
-            "missing Authorization header",
-        );
-    };
-    let generation = (auth_headers.next().is_none())
-        .then(|| state.verify_bearer_header(supplied.as_bytes()))
-        .flatten();
+    let generation = auth_headers.next().and_then(|supplied| {
+        if auth_headers.next().is_some() {
+            return None;
+        }
+        state.verify_bearer_header(supplied.as_bytes())
+    });
     let Some(generation) = generation else {
-        return json_error_response(
+        let mut response = json_error_response(
             StatusCode::UNAUTHORIZED,
             ErrorCode::Unauthenticated,
-            "invalid, rotated, or revoked bearer token",
+            "missing, invalid, rotated, or revoked bearer token",
         );
+        response
+            .headers_mut()
+            .insert(DAEMON_INSTANCE_HEADER, state.instance_header.clone());
+        return response;
     };
     request.extensions_mut().insert(generation);
+    request.headers_mut().remove(AUTHORIZATION);
 
     let Ok(_permit) = state.in_flight.try_acquire() else {
         return json_error_response(
@@ -274,12 +296,40 @@ async fn security_guard(
         );
     }
 
-    match tokio::time::timeout(state.request_timeout, next.run(request)).await {
+    // Consume every authenticated body before dispatch, including control
+    // routes whose handlers do not deserialize one.
+    DefaultBodyLimit::max(state.max_request_body_bytes).apply(&mut request);
+    let (parts, body) = request.into_parts();
+    let read = Request::from_parts(parts.clone(), body);
+    let body =
+        match tokio::time::timeout(state.body_read_timeout, Bytes::from_request(read, &())).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(err)) => {
+                return json_error_response(
+                    err.status(),
+                    ErrorCode::InvalidArgument,
+                    "invalid or oversized request body",
+                );
+            }
+            Err(_) => {
+                return json_error_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    ErrorCode::Unavailable,
+                    "request body timed out before dispatch",
+                );
+            }
+        };
+    match tokio::time::timeout(
+        state.request_timeout,
+        next.run(Request::from_parts(parts, Body::from(body))),
+    )
+    .await
+    {
         Ok(resp) => resp,
         Err(_) => json_error_response(
             StatusCode::REQUEST_TIMEOUT,
             ErrorCode::Unavailable,
-            "request timed out",
+            "request handler timed out; result unknown",
         ),
     }
 }
@@ -441,10 +491,9 @@ pub struct RunningDaemon {
     endpoint: EndpointMetadata,
     paths: ResolvedPaths,
     state: Arc<SharedDaemonState>,
-    accept_task: JoinHandle<()>,
+    accept_task: JoinHandle<Result<(), DaemonError>>,
     storage_worker: Option<StorageWorker>,
     data_dir_lock: Option<DataDirLock>,
-    drain_timeout: Duration,
 }
 
 impl RunningDaemon {
@@ -460,6 +509,13 @@ impl RunningDaemon {
             || config.max_in_flight_requests == 0
             || config.max_request_body_bytes < 1024
             || config.storage_queue_capacity == 0
+            || config.header_read_timeout.is_zero()
+            || config.body_read_timeout.is_zero()
+            || config.request_timeout.is_zero()
+            || config.connection_timeout.is_zero()
+            || config.drain_timeout.is_zero()
+            || config.max_connections > Semaphore::MAX_PERMITS
+            || config.max_in_flight_requests > Semaphore::MAX_PERMITS
         {
             return Err(DaemonError::InvalidConfig(
                 "connection, concurrency, body size, and storage queue limits must be positive"
@@ -524,6 +580,8 @@ impl RunningDaemon {
             instance_id,
             bound_addr,
             allowed_host: bound_addr.to_string(),
+            instance_header: HeaderValue::from_str(&instance_id.to_string())
+                .map_err(|_| DaemonError::InvalidConfig("invalid instance header".to_owned()))?,
             started_at_unix_ms,
             recovered_stale_instance,
             paths: paths.clone(),
@@ -535,6 +593,8 @@ impl RunningDaemon {
             }),
             management: Arc::new(Mutex::new(())),
             in_flight: Semaphore::new(config.max_in_flight_requests),
+            body_read_timeout: config.body_read_timeout,
+            max_request_body_bytes: config.max_request_body_bytes,
             request_timeout: config.request_timeout,
             rejected_connections: AtomicU64::new(0),
             storage_handle,
@@ -580,7 +640,6 @@ impl RunningDaemon {
                 &format!("{DEFAULT_CONTROL_PATH}/shutdown"),
                 post(handle_shutdown),
             )
-            .layer(DefaultBodyLimit::max(config.max_request_body_bytes))
             .layer(middleware::from_fn_with_state(
                 Arc::clone(&state),
                 security_guard,
@@ -591,35 +650,39 @@ impl RunningDaemon {
         let endpoint = state.build_endpoint_metadata(credential_backend, 1, false);
         write_endpoint_atomic(&paths, &endpoint)?;
 
-        let max_conn_permits = u32::try_from(config.max_connections).unwrap_or(u32::MAX);
-        let conn_semaphore = Arc::new(Semaphore::new(max_conn_permits as usize));
         let header_timeout = config.header_read_timeout;
         let drain_timeout = config.drain_timeout;
+        let connection_timeout = config.connection_timeout;
+        let max_connections = config.max_connections;
         let accept_state = Arc::clone(&state);
 
         let accept_task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            let mut connection_failed = false;
             loop {
                 tokio::select! {
                     biased;
                     () = shutdown_token.cancelled() => {
                         break;
                     }
+                    Some(result) = connections.join_next(), if !connections.is_empty() => {
+                        connection_failed |= result.is_err();
+                    }
                     accepted = listener.accept() => {
                         let Ok((stream, _peer)) = accepted else {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             continue;
                         };
-                        let Ok(conn_permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                        if connections.len() >= max_connections {
                             accept_state.rejected_connections.fetch_add(1, Ordering::Release);
                             drop(stream);
                             continue;
-                        };
+                        }
                         let _ = stream.set_nodelay(true);
                         let router_svc = app.clone();
                         let conn_shutdown = shutdown_token.clone();
 
-                        tokio::spawn(async move {
-                            let _permit = conn_permit;
+                        connections.spawn(async move {
                             let io = TokioIo::new(stream);
                             let hyper_svc = TowerToHyperService::new(router_svc);
                             let mut builder = http1::Builder::new();
@@ -627,26 +690,41 @@ impl RunningDaemon {
                                 .timer(TokioTimer::new())
                                 .header_read_timeout(header_timeout)
                                 .max_buf_size(16 * 1024)
-                                .keep_alive(true);
+                                .keep_alive(false);
 
                             let conn = builder.serve_connection(io, hyper_svc);
                             tokio::pin!(conn);
 
                             tokio::select! {
                                 _ = conn.as_mut() => {}
+                                () = tokio::time::sleep(connection_timeout) => {}
                                 () = conn_shutdown.cancelled() => {
                                     conn.as_mut().graceful_shutdown();
-                                    let _ = tokio::time::timeout(drain_timeout, conn).await;
+                                    let _ = conn.await;
                                 }
                             }
                         });
                     }
                 }
             }
-            // Wait up to drain_timeout for all active connection permits to be returned.
-            let _ =
-                tokio::time::timeout(drain_timeout, conn_semaphore.acquire_many(max_conn_permits))
-                    .await;
+            drop(listener);
+            if tokio::time::timeout(drain_timeout, async {
+                while let Some(result) = connections.join_next().await {
+                    connection_failed |= result.is_err();
+                }
+            })
+            .await
+            .is_err()
+            {
+                connections.shutdown().await;
+                return Err(DaemonError::Io(
+                    "HTTP drain deadline expired; remaining connections closed".to_owned(),
+                ));
+            }
+            if connection_failed {
+                return Err(DaemonError::Io("HTTP connection task failed".to_owned()));
+            }
+            Ok(())
         });
 
         Ok(Self {
@@ -656,7 +734,6 @@ impl RunningDaemon {
             accept_task,
             storage_worker: Some(storage_worker),
             data_dir_lock: Some(lock),
-            drain_timeout,
         })
     }
 
@@ -693,11 +770,10 @@ impl RunningDaemon {
     /// checkpoints & closes SQLite `StorageWorker`, and releases the OS singleton lock.
     pub async fn shutdown(mut self) -> Result<(), DaemonError> {
         self.state.shutdown_token.cancel();
-        let _ = tokio::time::timeout(
-            self.drain_timeout + Duration::from_secs(2),
-            &mut self.accept_task,
-        )
-        .await;
+        let accept_result = (&mut self.accept_task)
+            .await
+            .map_err(|e| DaemonError::Io(format!("HTTP accept task failed: {e}")))
+            .and_then(std::convert::identity);
 
         let _management = self.state.management.lock().await;
         let endpoint_result = remove_endpoint_if_exists(&self.paths, self.endpoint.instance_id);
@@ -707,7 +783,8 @@ impl RunningDaemon {
         }
 
         drop(self.data_dir_lock.take());
-        Ok(endpoint_result?)
+        endpoint_result?;
+        accept_result
     }
 }
 

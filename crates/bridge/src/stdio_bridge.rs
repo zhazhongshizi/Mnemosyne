@@ -1,9 +1,4 @@
-use std::{
-    collections::HashMap,
-    io,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::Method;
@@ -15,14 +10,15 @@ use mnemosyne_protocol::EndpointMetadata;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::mpsc,
+    sync::{Mutex, mpsc},
 };
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::{
     control::BridgeError,
-    http_client::{LoopbackRequest, UpstreamCallError, send_loopback_http_once},
+    http_client::{
+        LoopbackHttpResponse, LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once,
+    },
 };
 
 /// Configuration for the stateless `mnemosyne mcp` `stdio` thin bridge (ADR-002 §2, Phase 1B §5).
@@ -56,7 +52,6 @@ struct ParsedFrame {
     raw_json: String,
     id: Option<Value>,
     method: Option<String>,
-    is_read_only_safe: bool,
     cancel_target_id: Option<String>,
 }
 
@@ -76,11 +71,6 @@ fn inspect_frame(line: &str) -> Result<ParsedFrame, Option<Value>> {
     let id = obj.get("id").cloned().filter(|v| !v.is_null());
     let method = obj.get("method").and_then(Value::as_str).map(str::to_owned);
 
-    let is_read_only_safe = matches!(
-        method.as_deref(),
-        Some("initialize" | "ping" | "tools/list")
-    );
-
     let cancel_target_id = if method.as_deref() == Some("notifications/cancelled") {
         obj.get("params")
             .and_then(Value::as_object)
@@ -95,7 +85,6 @@ fn inspect_frame(line: &str) -> Result<ParsedFrame, Option<Value>> {
         raw_json: compact,
         id,
         method,
-        is_read_only_safe,
         cancel_target_id,
     })
 }
@@ -115,10 +104,9 @@ fn format_jsonrpc_error(id: Value, code: i64, message: &str) -> String {
 /// Ephemeral transport-only link cache (holds NO business state and NO database handle).
 struct UpstreamSessionCache {
     endpoint: Option<EndpointMetadata>,
-    token: Option<SecretToken>,
+    token: Option<Arc<SecretToken>>,
     negotiated_mcp_version: Option<String>,
-    cached_initialize_frame: Option<String>,
-    handshaken_instance_id: Option<Uuid>,
+    cached_initialize_frame: Option<(String, Value)>,
 }
 
 impl UpstreamSessionCache {
@@ -128,208 +116,250 @@ impl UpstreamSessionCache {
             token: None,
             negotiated_mcp_version: None,
             cached_initialize_frame: None,
-            handshaken_instance_id: None,
         }
     }
 }
 
+const MAX_PENDING_REQUESTS: usize = 16;
+const MAX_OUTPUT_FRAMES: usize = 16;
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(2);
+
 enum StdinEvent {
-    Line(String),
+    Line(Vec<u8>),
     Oversized,
     Eof,
 }
 
+struct FrameReader<R> {
+    reader: BufReader<R>,
+    frame: Vec<u8>,
+    discarding: bool,
+    limit: usize,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    // fill_buf is cancellation safe. Committed bytes remain in frame even if the
+    // event loop polls another branch before the next chunk is available.
+    async fn next(&mut self) -> io::Result<StdinEvent> {
+        loop {
+            let chunk = self.reader.fill_buf().await?;
+            if chunk.is_empty() {
+                return Ok(StdinEvent::Eof);
+            }
+            let newline = chunk.iter().position(|&byte| byte == b'\n');
+            let consumed = newline.map_or(chunk.len(), |i| i + 1);
+            let exceeded = !self.discarding && consumed > self.limit - self.frame.len();
+            if exceeded {
+                self.frame.clear();
+                self.discarding = true;
+            }
+            if !self.discarding {
+                self.frame.extend_from_slice(&chunk[..consumed]);
+            }
+            self.reader.consume(consumed);
+            if newline.is_some() {
+                if !self.discarding {
+                    return Ok(StdinEvent::Line(std::mem::take(&mut self.frame)));
+                }
+                self.discarding = false;
+            }
+            if exceeded {
+                return Ok(StdinEvent::Oversized);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+struct OutputFrame {
+    line: String,
+    owner: Option<String>,
+}
+
 /// Runs `mnemosyne mcp` over standard process `stdin` and `stdout`.
-///
-/// Never writes non-protocol text to `stdout`.
 pub async fn run_stdio_bridge(config: StdioBridgeConfig) -> Result<(), BridgeError> {
     run_stdio_bridge_io(tokio::io::stdin(), tokio::io::stdout(), config).await
 }
 
-/// Runs the stateless MCP `stdio` thin bridge over arbitrary async streams `reader` and `writer`.
+/// Runs the stateless MCP bridge over async streams. EOF cancels in-flight work.
+/// A saturated output queue or stalled writer ends the bridge and releases its requests.
 pub async fn run_stdio_bridge_io<R, W>(
     reader: R,
     mut writer: W,
     config: StdioBridgeConfig,
 ) -> Result<(), BridgeError>
 where
-    R: AsyncRead + Unpin + Send + 'static,
+    R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    let credentials = CredentialManager::new(&config.paths, config.credential_policy);
-    let cache = Arc::new(Mutex::new(UpstreamSessionCache::new()));
-    let in_flight: Arc<Mutex<HashMap<String, CancellationToken>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-
-    let eof_token = CancellationToken::new();
-    let (in_tx, mut in_rx) = mpsc::channel::<StdinEvent>(32);
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
-
-    let max_frame_bytes = config.max_frame_bytes;
-    let reader_eof = eof_token.clone();
-    tokio::spawn(async move {
-        let mut buf_reader = BufReader::new(reader);
-        let mut buf = Vec::with_capacity(1024);
-        loop {
-            buf.clear();
-            match buf_reader.read_until(b'\n', &mut buf).await {
-                Ok(0) => {
-                    reader_eof.cancel();
-                    let _ = in_tx.send(StdinEvent::Eof).await;
-                    break;
-                }
-                Ok(_) => {
-                    if buf.len() > max_frame_bytes {
-                        if in_tx.send(StdinEvent::Oversized).await.is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                        buf.pop();
-                    }
-                    if buf.iter().all(u8::is_ascii_whitespace) {
-                        continue;
-                    }
-                    match String::from_utf8(buf.clone()) {
-                        Ok(line) => {
-                            if in_tx.send(StdinEvent::Line(line)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            if in_tx
-                                .send(StdinEvent::Line(String::from("{invalid_utf8")))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
+    let (out_tx, mut out_rx) = mpsc::channel::<OutputFrame>(MAX_OUTPUT_FRAMES);
+    let (written_tx, mut written_rx) = mpsc::channel(MAX_OUTPUT_FRAMES + 1);
+    let output = async {
+        while let Some(OutputFrame { line, owner }) = out_rx.recv().await {
+            match tokio::time::timeout(OUTPUT_TIMEOUT, write_protocol_line(&mut writer, &line))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                Ok(Err(err)) => {
+                    return Err(BridgeError::InvalidResponse(format!(
+                        "stdout write failed: {err}"
+                    )));
                 }
                 Err(_) => {
-                    reader_eof.cancel();
-                    let _ = in_tx.send(StdinEvent::Eof).await;
-                    break;
+                    return Err(BridgeError::InvalidResponse(
+                        "stdout write timed out".to_owned(),
+                    ));
                 }
+            }
+            if let Some(key) = owner {
+                written_tx.try_send(key).map_err(|_| {
+                    BridgeError::InvalidResponse("stdout acknowledgement queue closed".to_owned())
+                })?;
             }
         }
-    });
+        Ok(())
+    };
 
-    let mut active_workers = 0_usize;
-    let (done_tx, mut done_rx) = mpsc::channel::<()>(32);
-    let mut stdin_closed = false;
+    let process = async {
+        let credentials = CredentialManager::new(&config.paths, config.credential_policy);
+        let cache = Arc::new(Mutex::new(UpstreamSessionCache::new()));
+        let mut frames = FrameReader {
+            reader: BufReader::new(reader),
+            frame: Vec::new(),
+            discarding: false,
+            limit: config.max_frame_bytes,
+        };
+        let mut owners = HashMap::<String, (CancellationToken, bool)>::new();
+        let mut jobs = tokio::task::JoinSet::new();
 
-    loop {
-        tokio::select! {
-            biased;
-            Some(out_line) = out_rx.recv() => {
-                if let Err(err) = write_protocol_line(&mut writer, &out_line).await {
-                    if err.kind() == io::ErrorKind::BrokenPipe {
-                        eof_token.cancel();
-                        return Ok(());
-                    }
-                    return Err(BridgeError::InvalidResponse(format!("stdout write failed: {err}")));
+        let queue_output = |line, owner| {
+            out_tx.try_send(OutputFrame { line, owner }).map_err(|_| {
+                BridgeError::InvalidResponse("stdout response queue is full or closed".to_owned())
+            })
+        };
+
+        loop {
+            let frame = tokio::select! {
+                biased;
+                Some(key) = written_rx.recv() => {
+                    owners.remove(&key);
+                    continue;
                 }
-            }
-            Some(()) = done_rx.recv() => {
-                active_workers = active_workers.saturating_sub(1);
-                if stdin_closed && active_workers == 0 && out_rx.is_empty() {
-                    break;
+                Some(job) = jobs.join_next(), if !jobs.is_empty() => {
+                    let (key, reply): (Option<String>, Option<String>) =
+                        job.map_err(|_| BridgeError::InvalidResponse("bridge request task failed".to_owned()))?;
+                    if let Some(reply) = reply {
+                        queue_output(reply, key)?;
+                    } else if let Some(key) = key {
+                        owners.remove(&key);
+                    }
+                    continue;
                 }
-            }
-            maybe_ev = in_rx.recv(), if !stdin_closed => {
-                match maybe_ev {
-                    None | Some(StdinEvent::Eof) => {
-                        stdin_closed = true;
-                        eof_token.cancel();
-                        if active_workers == 0 {
-                            break;
-                        }
+                event = frames.next() => match event {
+                    Ok(StdinEvent::Line(frame)) => frame,
+                    Ok(StdinEvent::Oversized) => {
+                        queue_output(format_jsonrpc_error(Value::Null, -32600,
+                            "INVALID_ARGUMENT: JSON-RPC frame exceeds maximum allowed byte length"), None)?;
+                        continue;
                     }
-                    Some(StdinEvent::Oversized) => {
-                        let err_line = format_jsonrpc_error(
-                            Value::Null,
-                            -32600,
-                            "INVALID_ARGUMENT: JSON-RPC frame exceeds maximum allowed byte length",
-                        );
-                        let _ = out_tx.send(err_line).await;
-                    }
-                    Some(StdinEvent::Line(raw_line)) => {
-                        let frame = match inspect_frame(&raw_line) {
-                            Ok(f) => f,
-                            Err(maybe_id) => {
-                                let err_line = format_jsonrpc_error(
-                                    maybe_id.unwrap_or(Value::Null),
-                                    -32700,
-                                    "INVALID_ARGUMENT: malformed JSON-RPC frame",
-                                );
-                                let _ = out_tx.send(err_line).await;
-                                continue;
-                            }
-                        };
-
-                        // Handle client-initiated cancellation notification immediately!
-                        if let Some(ref target_key) = frame.cancel_target_id
-                            && let Some(tok) = in_flight
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(target_key)
-                        {
-                            tok.cancel();
-                        }
-
-                        let req_cancel = CancellationToken::new();
-                        let tracked_key = frame.id.as_ref().and_then(id_key);
-                        if let Some(ref k) = tracked_key {
-                            in_flight
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .insert(k.clone(), req_cancel.clone());
-                        }
-
-                        active_workers += 1;
-                        let cfg = config.clone();
-                        let creds = credentials.clone();
-                        let session_cache = Arc::clone(&cache);
-                        let in_flight_map = Arc::clone(&in_flight);
-                        let eof_watch = eof_token.clone();
-                        let out_sender = out_tx.clone();
-                        let done_sender = done_tx.clone();
-
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                biased;
-                                () = eof_watch.cancelled() => {}
-                                () = req_cancel.cancelled() => {
-                                    // Per MCP 2025-11-25 cancellation spec: suppress response for cancelled requestId.
-                                }
-                                maybe_reply = forward_jsonrpc_frame(&cfg, &creds, &session_cache, frame) => {
-                                    if let Some(reply_line) = maybe_reply
-                                        && !req_cancel.is_cancelled()
-                                        && !eof_watch.is_cancelled()
-                                    {
-                                        let _ = out_sender.send(reply_line).await;
-                                    }
-                                }
-                            }
-                            if let Some(k) = tracked_key {
-                                in_flight_map
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .remove(&k);
-                            }
-                            let _ = done_sender.send(()).await;
-                        });
-                    }
+                    Ok(StdinEvent::Eof) => return Ok(()),
+                    Err(err) => return Err(BridgeError::InvalidResponse(format!("stdin read failed: {err}"))),
                 }
+            };
+            if frame.iter().all(u8::is_ascii_whitespace) {
+                continue;
             }
+            let frame = std::str::from_utf8(&frame)
+                .map_err(|_| None)
+                .and_then(inspect_frame);
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(id) => {
+                    queue_output(
+                        format_jsonrpc_error(
+                            id.unwrap_or(Value::Null),
+                            -32700,
+                            "INVALID_ARGUMENT: malformed JSON-RPC frame",
+                        ),
+                        None,
+                    )?;
+                    continue;
+                }
+            };
+            if frame.method.as_deref() == Some("notifications/cancelled") {
+                if let Some(target) = frame.cancel_target_id
+                    && let Some((cancel, false)) = owners.get(&target)
+                {
+                    cancel.cancel();
+                }
+                continue;
+            }
+            let key = frame.id.as_ref().and_then(id_key);
+            if frame.id.is_some() && key.is_none() {
+                queue_output(
+                    format_jsonrpc_error(
+                        Value::Null,
+                        -32600,
+                        "INVALID_ARGUMENT: invalid request ID",
+                    ),
+                    None,
+                )?;
+                continue;
+            }
+            if key.as_ref().is_some_and(|key| owners.contains_key(key)) {
+                queue_output(
+                    format_jsonrpc_error(
+                        Value::Null,
+                        -32600,
+                        "INVALID_ARGUMENT: request ID is already in use",
+                    ),
+                    None,
+                )?;
+                continue;
+            }
+            if jobs.len() >= MAX_PENDING_REQUESTS || owners.len() >= MAX_PENDING_REQUESTS {
+                if let Some(id) = frame.id {
+                    queue_output(
+                        format_jsonrpc_error(
+                            id,
+                            -32004,
+                            "RATE_LIMITED: bridge request limit reached",
+                        ),
+                        None,
+                    )?;
+                }
+                continue;
+            }
+
+            let cancel = CancellationToken::new();
+            if let Some(key) = &key {
+                owners.insert(
+                    key.clone(),
+                    (
+                        cancel.clone(),
+                        frame.method.as_deref() == Some("initialize"),
+                    ),
+                );
+            }
+            let cfg = config.clone();
+            let credentials = credentials.clone();
+            let cache = cache.clone();
+            jobs.spawn(async move {
+                let response = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    reply = forward_jsonrpc_frame(&cfg, &credentials, &cache, frame) => reply,
+                };
+                (key, response)
+            });
         }
+    };
+
+    tokio::select! {
+        result = output => result,
+        result = process => result,
     }
-
-    let _ = writer.flush().await;
-    Ok(())
 }
 
 async fn write_protocol_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> io::Result<()> {
@@ -341,20 +371,25 @@ async fn write_protocol_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) 
 fn refresh_discovery_and_token(
     config: &StdioBridgeConfig,
     credentials: &CredentialManager,
-    cache: &Arc<Mutex<UpstreamSessionCache>>,
-) -> Result<(EndpointMetadata, SecretToken), PlatformError> {
+    cache: &mut UpstreamSessionCache,
+) -> Result<(EndpointMetadata, Arc<SecretToken>), PlatformError> {
     let endpoint = read_endpoint_checked(&config.paths)?;
+    if endpoint.credential_revoked {
+        return Err(PlatformError::CredentialNotFound(
+            "daemon credential is revoked".to_owned(),
+        ));
+    }
     let (token, _) = credentials.load(Some(endpoint.credential_backend))?;
-    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-    if guard
+    let token = Arc::new(token);
+    if cache
         .endpoint
         .as_ref()
         .is_some_and(|prev| prev.instance_id != endpoint.instance_id)
     {
-        guard.handshaken_instance_id = None;
+        cache.negotiated_mcp_version = None;
     }
-    guard.endpoint = Some(endpoint.clone());
-    guard.token = Some(token.clone());
+    cache.endpoint = Some(endpoint.clone());
+    cache.token = Some(token.clone());
     Ok((endpoint, token))
 }
 
@@ -362,313 +397,246 @@ async fn ensure_transport_handshake_if_restarted(
     config: &StdioBridgeConfig,
     endpoint: &EndpointMetadata,
     token: &SecretToken,
-    cache: &Arc<Mutex<UpstreamSessionCache>>,
+    cache: &mut UpstreamSessionCache,
 ) -> Result<(), String> {
-    let init_needed = {
-        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.handshaken_instance_id == Some(endpoint.instance_id) {
-            None
-        } else {
-            guard.cached_initialize_frame.clone()
-        }
-    };
-
-    let Some(init_frame) = init_needed else {
+    if cache.negotiated_mcp_version.is_some() {
+        return Ok(());
+    }
+    let Some((init_frame, init_id)) = &cache.cached_initialize_frame else {
         return Ok(());
     };
-
-    let init_resp = send_loopback_http_once(LoopbackRequest {
-        addr: endpoint.http_addr,
-        method: Method::POST,
-        path: &endpoint.mcp_path,
+    let response = send_upstream(
+        config,
+        endpoint,
         token,
-        mcp_protocol_version: None,
-        body: Some(Bytes::from(init_frame)),
-        connect_timeout: config.connect_timeout,
-        request_timeout: config.request_timeout,
-    })
+        None,
+        Bytes::copy_from_slice(init_frame.as_bytes()),
+    )
     .await
-    .map_err(|e| match e {
-        UpstreamCallError::PreConnect(d) | UpstreamCallError::PostSend(d) => d,
-    })?;
-
-    if init_resp.status != 200 {
-        return Err(format!(
-            "re-handshake initialize returned HTTP {}",
-            init_resp.status
-        ));
-    }
-
-    let negotiated_ver = serde_json::from_slice::<Value>(&init_resp.body)
-        .ok()
-        .and_then(|v| {
-            v.get("result")
-                .and_then(|r| r.get("protocolVersion"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "2025-11-25".to_owned());
-
-    let initialized_notif =
+    .map_err(upstream_detail)?;
+    let response_body: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| "invalid initialize response from restarted daemon".to_owned())?;
+    let version = negotiated_version(&response_body, init_id)
+        .filter(|_| response.status == 200)
+        .ok_or_else(|| "restarted daemon did not negotiate an MCP version".to_owned())?;
+    let notification =
         Bytes::from_static(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
-    let notif_resp = send_loopback_http_once(LoopbackRequest {
-        addr: endpoint.http_addr,
-        method: Method::POST,
-        path: &endpoint.mcp_path,
-        token,
-        mcp_protocol_version: Some(&negotiated_ver),
-        body: Some(initialized_notif),
-        connect_timeout: config.connect_timeout,
-        request_timeout: config.request_timeout,
-    })
-    .await
-    .map_err(|e| match e {
-        UpstreamCallError::PreConnect(d) | UpstreamCallError::PostSend(d) => d,
-    })?;
-
-    if notif_resp.status != 202 && notif_resp.status != 200 {
+    let response = send_upstream(config, endpoint, token, Some(&version), notification)
+        .await
+        .map_err(upstream_detail)?;
+    if response.status != 202 && response.status != 200 {
         return Err(format!(
             "re-handshake initialized notification returned HTTP {}",
-            notif_resp.status
+            response.status
         ));
     }
-
-    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-    guard.negotiated_mcp_version = Some(negotiated_ver);
-    guard.handshaken_instance_id = Some(endpoint.instance_id);
+    cache.negotiated_mcp_version = Some(version);
     Ok(())
+}
+
+fn negotiated_version(response: &Value, id: &Value) -> Option<String> {
+    if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || response.get("id") != Some(id)
+        || response.get("error").is_some()
+    {
+        return None;
+    }
+    response
+        .get("result")?
+        .get("protocolVersion")?
+        .as_str()
+        .filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned)
+}
+
+fn upstream_detail(err: UpstreamCallError) -> String {
+    match err {
+        UpstreamCallError::PreConnect(detail) | UpstreamCallError::PostSend(detail) => detail,
+    }
+}
+
+async fn send_upstream(
+    config: &StdioBridgeConfig,
+    endpoint: &EndpointMetadata,
+    token: &SecretToken,
+    version: Option<&str>,
+    body: Bytes,
+) -> Result<LoopbackHttpResponse, UpstreamCallError> {
+    send_bound_loopback_http_once(
+        LoopbackRequest {
+            addr: endpoint.http_addr,
+            method: Method::POST,
+            path: &endpoint.mcp_path,
+            token,
+            mcp_protocol_version: version,
+            body: Some(body),
+            connect_timeout: config.connect_timeout,
+            request_timeout: config.request_timeout,
+        },
+        Some(endpoint.instance_id),
+    )
+    .await
+}
+
+/// Invalidate only the snapshot that produced the failure.
+async fn invalidate_link(cache: &Mutex<UpstreamSessionCache>, token: &Arc<SecretToken>) {
+    let mut session = cache.lock().await;
+    if session
+        .token
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, token))
+    {
+        session.token = None;
+    }
 }
 
 async fn forward_jsonrpc_frame(
     config: &StdioBridgeConfig,
     credentials: &CredentialManager,
-    cache: &Arc<Mutex<UpstreamSessionCache>>,
+    cache: &Mutex<UpstreamSessionCache>,
     frame: ParsedFrame,
 ) -> Option<String> {
     let mut preconnect_attempt = 0_usize;
-    let mut reloaded_auth_once = false;
-    let mut force_refresh = false;
+    let mut reloaded_auth = false;
+    let is_initialize = frame.method.as_deref() == Some("initialize");
+    let error = |code, message: &str| {
+        frame
+            .id
+            .as_ref()
+            .map(|id| format_jsonrpc_error(id.clone(), code, message))
+    };
 
     loop {
-        let cached_pair = if !force_refresh {
-            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-            guard.endpoint.clone().zip(guard.token.clone())
-        } else {
-            None
-        };
-
-        let (endpoint, token) = match cached_pair {
-            Some(pair) => pair,
-            None => match refresh_discovery_and_token(config, credentials, cache) {
-                Ok(pair) => pair,
-                Err(PlatformError::Protocol(proto_err)) => {
-                    // Fail fast on major version mismatch (ADR-002 §4.3) — never loop or downgrade!
-                    return frame.id.map(|id| {
-                        format_jsonrpc_error(
-                            id,
-                            -32003,
-                            &format!("{}: {proto_err}", proto_err.code().as_str()),
-                        )
-                    });
-                }
-                Err(PlatformError::PermissionTooBroad { path, detail }) => {
-                    return frame.id.map(|id| {
-                        format_jsonrpc_error(
-                            id,
-                            -32001,
-                            &format!(
-                                "FORBIDDEN: refusing insecure runtime/credential path ({}): {detail}",
-                                path.display()
-                            ),
-                        )
-                    });
-                }
-                Err(PlatformError::CredentialNotFound(detail))
-                | Err(PlatformError::InvalidCredentialFormat(detail)) => {
-                    return frame.id.map(|id| {
-                        format_jsonrpc_error(id, -32001, &format!("UNAUTHENTICATED: {detail}"))
-                    });
-                }
-                Err(other_disc_err) => {
-                    if preconnect_attempt >= config.max_reconnect_attempts {
-                        return frame.id.map(|id| {
-                            format_jsonrpc_error(
-                                id,
-                                -32002,
-                                &format!("UNAVAILABLE: {other_disc_err}"),
-                            )
-                        });
-                    }
-                    let delay = config
-                        .base_backoff
-                        .saturating_mul(1_u32 << preconnect_attempt.min(4));
-                    preconnect_attempt += 1;
-                    force_refresh = true;
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-            },
-        };
-
-        if frame.method.as_deref() != Some("initialize")
-            && let Err(handshake_err) =
-                ensure_transport_handshake_if_restarted(config, &endpoint, &token, cache).await
-        {
-            if preconnect_attempt >= config.max_reconnect_attempts {
-                return frame.id.map(|id| {
-                    format_jsonrpc_error(
-                        id,
-                        -32002,
-                        &format!("UNAVAILABLE: daemon reconnect handshake failed: {handshake_err}"),
-                    )
-                });
+        let mut session = cache.lock().await;
+        let link = session
+            .endpoint
+            .clone()
+            .zip(session.token.clone())
+            .map_or_else(
+                || refresh_discovery_and_token(config, credentials, &mut session),
+                Ok,
+            );
+        let (endpoint, token) = match link {
+            Ok(pair) => pair,
+            Err(PlatformError::Protocol(err)) => {
+                return error(-32003, &format!("{}: {err}", err.code().as_str()));
             }
-            let delay = config
-                .base_backoff
-                .saturating_mul(1_u32 << preconnect_attempt.min(4));
-            preconnect_attempt += 1;
-            force_refresh = true;
-            tokio::time::sleep(delay).await;
-            continue;
-        }
-
-        let mcp_ver = if frame.method.as_deref() == Some("initialize") {
-            None
-        } else {
-            cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .negotiated_mcp_version
-                .clone()
-        };
-
-        let call_outcome = send_loopback_http_once(LoopbackRequest {
-            addr: endpoint.http_addr,
-            method: Method::POST,
-            path: &endpoint.mcp_path,
-            token: &token,
-            mcp_protocol_version: mcp_ver.as_deref(),
-            body: Some(Bytes::from(frame.raw_json.clone())),
-            connect_timeout: config.connect_timeout,
-            request_timeout: config.request_timeout,
-        })
-        .await;
-
-        match call_outcome {
-            Err(UpstreamCallError::PreConnect(detail)) => {
-                // Zero bytes of this frame were sent over TCP; bounded reconnect is safe.
-                if preconnect_attempt >= config.max_reconnect_attempts {
-                    return frame.id.map(|id| {
-                        format_jsonrpc_error(
-                            id,
-                            -32002,
-                            &format!(
-                                "UNAVAILABLE: could not connect to daemon after {} attempts ({detail})",
-                                preconnect_attempt + 1
-                            ),
-                        )
-                    });
-                }
-                let delay = config
-                    .base_backoff
-                    .saturating_mul(1_u32 << preconnect_attempt.min(4));
+            Err(PlatformError::PermissionTooBroad { .. } | PlatformError::SymlinkRejected(_)) => {
+                return error(-32001, "FORBIDDEN: insecure discovery or credential path");
+            }
+            Err(
+                PlatformError::CredentialNotFound(_) | PlatformError::InvalidCredentialFormat(_),
+            ) => {
+                return error(-32001, "UNAUTHENTICATED: daemon credential unavailable");
+            }
+            Err(_) if preconnect_attempt < config.max_reconnect_attempts => {
+                drop(session);
+                reconnect_delay(config, preconnect_attempt).await;
                 preconnect_attempt += 1;
-                force_refresh = true;
-                tokio::time::sleep(delay).await;
+                continue;
             }
-            Err(UpstreamCallError::PostSend(detail)) => {
-                // Request bytes WERE written to the socket!
-                // Never auto-replay `tools/call` or any non-read-only frame (Phase 1B §5).
-                if !frame.is_read_only_safe || preconnect_attempt >= config.max_reconnect_attempts {
-                    return frame.id.map(|id| {
-                        format_jsonrpc_error(
-                            id,
-                            -32002,
-                            &format!(
-                                "UNAVAILABLE: upstream connection lost or timed out during execution ({detail}); request not auto-replayed"
-                            ),
-                        )
-                    });
+            Err(_) => return error(-32002, "UNAVAILABLE: daemon discovery failed"),
+        };
+
+        let body = Bytes::copy_from_slice(frame.raw_json.as_bytes());
+        let outcome = if is_initialize {
+            let outcome = send_upstream(config, &endpoint, &token, None, body).await;
+            if let Ok(response) = &outcome
+                && response.status == 200
+                && let Some(id) = &frame.id
+            {
+                let version = serde_json::from_slice(&response.body)
+                    .ok()
+                    .and_then(|body| negotiated_version(&body, id));
+                if let Some(version) = version {
+                    session.negotiated_mcp_version = Some(version);
+                    session.cached_initialize_frame = Some((frame.raw_json.clone(), id.clone()));
                 }
-                let delay = config
-                    .base_backoff
-                    .saturating_mul(1_u32 << preconnect_attempt.min(4));
+            }
+            drop(session);
+            outcome
+        } else {
+            if let Err(detail) =
+                ensure_transport_handshake_if_restarted(config, &endpoint, &token, &mut session)
+                    .await
+            {
+                // No application frame has been sent; a subsequent request can
+                // discover again. Keep the last valid initialize request.
+                session.token = None;
+                return error(
+                    -32002,
+                    &format!("UNAVAILABLE: re-handshake failed: {detail}"),
+                );
+            }
+            let version = session.negotiated_mcp_version.clone();
+            drop(session);
+            send_upstream(config, &endpoint, &token, version.as_deref(), body).await
+        };
+
+        match outcome {
+            Err(UpstreamCallError::PreConnect(_))
+                if preconnect_attempt < config.max_reconnect_attempts =>
+            {
+                invalidate_link(cache, &token).await;
+                reconnect_delay(config, preconnect_attempt).await;
                 preconnect_attempt += 1;
-                force_refresh = true;
-                tokio::time::sleep(delay).await;
             }
-            Ok(resp) if resp.status == 401 => {
-                // Auth middleware rejected BEFORE executing any handler; reload token at most ONCE (ADR-002 §4.4).
-                if !reloaded_auth_once {
-                    reloaded_auth_once = true;
-                    force_refresh = true;
-                    continue;
-                }
-                return frame.id.map(|id| {
-                    format_jsonrpc_error(
-                        id,
-                        -32001,
-                        "UNAUTHENTICATED: daemon rejected bearer credential after single reload",
-                    )
-                });
+            Err(UpstreamCallError::PreConnect(_)) => {
+                return error(-32002, "UNAVAILABLE: could not connect to daemon");
             }
-            Ok(resp) if resp.status == 202 => {
-                if frame.method.as_deref() == Some("notifications/initialized") {
-                    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.handshaken_instance_id = Some(endpoint.instance_id);
-                }
-                return None;
+            Err(UpstreamCallError::PostSend(_)) => {
+                invalidate_link(cache, &token).await;
+                return error(
+                    -32002,
+                    "UNAVAILABLE: upstream interrupted or timed out; result unknown; request not auto-replayed",
+                );
             }
-            Ok(resp) if resp.status == 200 => {
-                let parsed_body = match serde_json::from_slice::<Value>(&resp.body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return frame.id.map(|id| {
-                            format_jsonrpc_error(
-                                id,
-                                -32603,
-                                &format!("INTERNAL: invalid JSON from daemon: {e}"),
-                            )
-                        });
+            Ok(response) if response.authentication_rejected && !reloaded_auth => {
+                invalidate_link(cache, &token).await;
+                reloaded_auth = true;
+            }
+            Ok(response) if response.status == 202 => return None,
+            Ok(response) if response.status == 200 => {
+                let id = frame.id.as_ref()?;
+                let parsed: Value = match serde_json::from_slice(&response.body) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        return error(-32603, "INTERNAL: invalid JSON from daemon; result unknown");
                     }
                 };
-
-                if frame.method.as_deref() == Some("initialize") {
-                    let ver = parsed_body
-                        .get("result")
-                        .and_then(|r| r.get("protocolVersion"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.cached_initialize_frame = Some(frame.raw_json);
-                    if let Some(v) = ver {
-                        guard.negotiated_mcp_version = Some(v);
-                    }
-                    guard.handshaken_instance_id = Some(endpoint.instance_id);
+                if parsed.get("id") != Some(id)
+                    || parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+                {
+                    return error(
+                        -32603,
+                        "INTERNAL: unexpected upstream response ID; result unknown",
+                    );
                 }
-
-                frame.id.as_ref()?;
-                return serde_json::to_string(&parsed_body).ok();
+                return serde_json::to_string(&parsed).ok();
             }
-            Ok(resp) => {
-                let code_label = match resp.status {
+            Ok(response) => {
+                let label = match response.status {
+                    401 => "UNAUTHENTICATED",
                     403 => "FORBIDDEN",
-                    408 => "UNAVAILABLE",
+                    408 => "UNAVAILABLE: result unknown",
                     413 => "INVALID_ARGUMENT",
                     429 => "RATE_LIMITED",
-                    _ => "INTERNAL",
+                    409 => {
+                        invalidate_link(cache, &token).await;
+                        "CONFLICT"
+                    }
+                    _ => "INTERNAL: result unknown",
                 };
-                return frame.id.map(|id| {
-                    format_jsonrpc_error(
-                        id,
-                        -32002,
-                        &format!(
-                            "{code_label}: upstream daemon returned HTTP {}",
-                            resp.status
-                        ),
-                    )
-                });
+                return error(
+                    -32002,
+                    &format!("{label}: upstream daemon returned HTTP {}", response.status),
+                );
             }
         }
     }
+}
+
+async fn reconnect_delay(config: &StdioBridgeConfig, attempt: usize) {
+    let delay = config.base_backoff.saturating_mul(1_u32 << attempt.min(4));
+    tokio::time::sleep(delay).await;
 }

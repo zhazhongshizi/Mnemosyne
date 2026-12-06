@@ -451,6 +451,10 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
 
     let tools_call_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&tools_call_hits);
+    let stalled = Arc::new(tokio::sync::Notify::new());
+    let disconnected = Arc::new(tokio::sync::Notify::new());
+    let server_stalled = stalled.clone();
+    let server_disconnected = disconnected.clone();
 
     let mock_server = tokio::spawn(async move {
         loop {
@@ -458,6 +462,8 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
                 break;
             };
             let counter = Arc::clone(&hits_clone);
+            let stalled = server_stalled.clone();
+            let disconnected = server_disconnected.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0_u8; 8192];
                 let Ok(n) = sock.read(&mut buf).await else {
@@ -470,8 +476,10 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
                         // First tools/call: drop socket mid-execution AFTER receiving bytes!
                         drop(sock);
                     } else {
-                        // Second tools/call (id=88): stall 5s so client can test notifications/cancelled
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        stalled.notify_one();
+                        let mut drain = Vec::new();
+                        let _ = sock.read_to_end(&mut drain).await;
+                        disconnected.notify_one();
                     }
                 } else if req_str.contains("\"ping\"") {
                     let body = r#"{"jsonrpc":"2.0","id":99,"result":{}}"#;
@@ -490,7 +498,7 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
     let (bridge_write, client_read) = tokio::io::duplex(16 * 1024);
 
     let mut cfg = StdioBridgeConfig::new(paths, CredentialPolicy::ProtectedFileOnly);
-    cfg.request_timeout = Duration::from_millis(200);
+    cfg.request_timeout = Duration::from_secs(5);
     cfg.max_reconnect_attempts = 3;
 
     let bridge_task =
@@ -554,11 +562,34 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
         .write_all(stall_msg.as_bytes())
         .await
         .expect("write stall");
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(1), stalled.notified())
+        .await
+        .expect("request sent");
+    client_write
+        .write_all(stall_msg.as_bytes())
+        .await
+        .expect("send duplicate ID");
+    let duplicate = tokio::time::timeout(Duration::from_secs(1), out_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let duplicate: Value = serde_json::from_str(&duplicate).unwrap();
+    assert_eq!(duplicate["id"], Value::Null);
+    assert!(
+        duplicate["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already in use")
+    );
+    assert_eq!(tools_call_hits.load(Ordering::Acquire), 2);
     client_write
         .write_all(cancel_msg.as_bytes())
         .await
         .expect("write cancel");
+    tokio::time::timeout(Duration::from_secs(1), disconnected.notified())
+        .await
+        .expect("cancellation must close the upstream socket before its request deadline");
     client_write
         .write_all(ping_msg.as_bytes())
         .await
@@ -579,4 +610,101 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
         .expect("join")
         .expect("bridge ok");
     mock_server.abort();
+}
+
+#[tokio::test]
+async fn stdio_reports_oversize_before_newline_and_eof_can_interrupt_output_backpressure() {
+    let temp = TempDirGuard::new("frame-budget");
+    let paths = resolve_and_prepare_paths(Some(&temp.0.join("data")), None).unwrap();
+    let mut cfg = StdioBridgeConfig::new(paths, CredentialPolicy::ProtectedFileOnly);
+    cfg.max_frame_bytes = 64;
+    let (mut stdin, reader) = tokio::io::duplex(256);
+    let (writer, mut stdout) = tokio::io::duplex(1);
+    let task = tokio::spawn(run_stdio_bridge_io(reader, writer, cfg));
+
+    stdin.write_all(&[b'x'; 65]).await.unwrap();
+    let mut first_byte = [0; 1];
+    tokio::time::timeout(Duration::from_secs(1), stdout.read_exact(&mut first_byte))
+        .await
+        .expect("oversized frame must be detected without waiting for newline")
+        .unwrap();
+    assert_eq!(first_byte, [b'{']);
+    // Do not drain the error response. EOF must still stop the bridge.
+    drop(stdin);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stdio_caps_in_flight_requests_and_closes_them_at_eof() {
+    let temp = TempDirGuard::new("stdio-cap");
+    let paths = resolve_and_prepare_paths(Some(&temp.0.join("data")), None).unwrap();
+    let manager = CredentialManager::new(&paths, CredentialPolicy::ProtectedFileOnly);
+    let (_, backend) = manager.initialize_or_rotate(true).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    write_endpoint_atomic(
+        &paths,
+        &EndpointMetadata {
+            schema_version: ENDPOINT_SCHEMA_VERSION,
+            control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
+            instance_id: Uuid::new_v4(),
+            data_dir_id: paths.data_dir_id.clone(),
+            pid: std::process::id(),
+            http_addr: listener.local_addr().unwrap(),
+            mcp_path: DEFAULT_MCP_PATH.to_owned(),
+            control_path: DEFAULT_CONTROL_PATH.to_owned(),
+            started_at_unix_ms: 1,
+            credential_backend: backend,
+            credential_generation: 1,
+            credential_revoked: false,
+        },
+    )
+    .unwrap();
+    let cfg = StdioBridgeConfig::new(paths, CredentialPolicy::ProtectedFileOnly);
+    let (mut stdin, reader) = tokio::io::duplex(8192);
+    let (writer, stdout) = tokio::io::duplex(8192);
+    let task = tokio::spawn(run_stdio_bridge_io(reader, writer, cfg));
+    for id in 0..24 {
+        stdin
+            .write_all(
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut lines = BufReader::new(stdout).lines();
+    let mut sockets = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for _ in 0..8 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["error"]["code"],
+                -32004
+            );
+        }
+        for _ in 0..16 {
+            sockets.push(listener.accept().await.unwrap().0);
+        }
+    })
+    .await
+    .expect("16 requests admitted, 8 rate limited");
+    drop(stdin);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    for mut socket in sockets {
+        let mut drained = Vec::new();
+        let result = tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut drained))
+            .await
+            .expect("accepted sockets must close promptly");
+        assert!(
+            result.is_ok()
+                || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+    }
 }
