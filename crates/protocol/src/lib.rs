@@ -312,6 +312,23 @@ pub struct ControlAckResponse {
     pub status: String,
 }
 
+/// Local receipt published after shutdown work finishes and before the singleton lock is released.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownOutcome {
+    pub instance_id: Uuid,
+    pub data_dir_id: String,
+    pub failures: Vec<ShutdownFailure>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShutdownFailure {
+    HttpDrain,
+    EndpointCleanup,
+    WalCheckpoint,
+    StorageShutdown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

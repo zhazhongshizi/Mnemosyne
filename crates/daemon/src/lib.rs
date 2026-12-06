@@ -36,16 +36,17 @@ use hyper_util::{
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, DataDirLock, ResolvedPaths, SecretToken,
     read_endpoint_checked, remove_endpoint_if_exists, resolve_and_prepare_paths,
-    write_endpoint_atomic,
+    write_endpoint_atomic, write_shutdown_outcome,
 };
 use mnemosyne_protocol::{
     CONTROL_PROTOCOL_VERSION, ControlAckResponse, CredentialBackendKind, DAEMON_INSTANCE_HEADER,
     DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH, DaemonStatusPayload, ENDPOINT_SCHEMA_VERSION,
     EndpointMetadata, ErrorCode, ErrorEnvelope, PhaseCapabilities, RotateTokenResponse,
-    StorageHealthSummary,
+    ShutdownFailure, ShutdownOutcome, StorageHealthSummary,
 };
 use mnemosyne_storage::{
-    DAEMON_BOOTSTRAP_MIGRATIONS, SqliteCapabilities, StorageConfig, StorageHandle, StorageWorker,
+    DAEMON_BOOTSTRAP_MIGRATIONS, SqliteCapabilities, StorageConfig, StorageError, StorageHandle,
+    StorageWorker,
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
@@ -108,6 +109,7 @@ struct ActiveCredential {
 }
 
 pub(crate) struct SharedDaemonState {
+    _data_dir_lock: Arc<DataDirLock>,
     instance_id: Uuid,
     bound_addr: SocketAddr,
     allowed_host: String,
@@ -493,7 +495,6 @@ pub struct RunningDaemon {
     state: Arc<SharedDaemonState>,
     accept_task: JoinHandle<Result<(), DaemonError>>,
     storage_worker: Option<StorageWorker>,
-    data_dir_lock: Option<DataDirLock>,
 }
 
 impl RunningDaemon {
@@ -529,7 +530,7 @@ impl RunningDaemon {
         let instance_id = Uuid::new_v4();
         // Step 1: Acquire OS exclusive lock FIRST! Losers in a concurrent startup race exit here
         // without touching SQLite, credentials, or endpoint.json.
-        let lock = DataDirLock::try_acquire(&paths.lock_file, instance_id)?;
+        let lock = Arc::new(DataDirLock::try_acquire(&paths.lock_file, instance_id)?);
 
         // Step 2: Detect stale endpoint discovery metadata left behind by a SIGKILL/crash.
         let recovered_stale_instance = match read_endpoint_checked(&paths) {
@@ -544,7 +545,8 @@ impl RunningDaemon {
         // Step 3: Initialize sole-owner SQLite StorageWorker and record lifecycle boot entry.
         let mut storage_cfg = StorageConfig::new(&paths.db_file);
         storage_cfg.queue_capacity = config.storage_queue_capacity;
-        let (storage_worker, sqlite_caps) = StorageWorker::open(storage_cfg)?;
+        let (storage_worker, sqlite_caps) =
+            StorageWorker::open_with_guard(storage_cfg, lock.clone())?;
         let storage_handle = storage_worker.handle();
         storage_handle.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await?;
 
@@ -577,6 +579,7 @@ impl RunningDaemon {
 
         let shutdown_token = CancellationToken::new();
         let state = Arc::new(SharedDaemonState {
+            _data_dir_lock: lock,
             instance_id,
             bound_addr,
             allowed_host: bound_addr.to_string(),
@@ -733,7 +736,6 @@ impl RunningDaemon {
             state,
             accept_task,
             storage_worker: Some(storage_worker),
-            data_dir_lock: Some(lock),
         })
     }
 
@@ -766,8 +768,7 @@ impl RunningDaemon {
         self.shutdown().await
     }
 
-    /// Stops HTTP acceptance, removes `endpoint.json` while holding `DataDirLock`,
-    /// checkpoints & closes SQLite `StorageWorker`, and releases the OS singleton lock.
+    /// Stops HTTP, drains and joins storage, then publishes the shutdown outcome under the OS lock.
     pub async fn shutdown(mut self) -> Result<(), DaemonError> {
         self.state.shutdown_token.cancel();
         let accept_result = (&mut self.accept_task)
@@ -776,15 +777,53 @@ impl RunningDaemon {
             .and_then(std::convert::identity);
 
         let _management = self.state.management.lock().await;
-        let endpoint_result = remove_endpoint_if_exists(&self.paths, self.endpoint.instance_id);
-
-        if let Some(worker) = self.storage_worker.take() {
-            worker.shutdown().await?;
+        let storage_result = match self.storage_worker.take() {
+            Some(worker) => worker.shutdown().await.map_err(DaemonError::from),
+            None => Ok(()),
+        };
+        let storage_failure = if matches!(
+            storage_result,
+            Err(DaemonError::Storage(
+                StorageError::CheckpointIncomplete(_) | StorageError::CheckpointFailed(_)
+            ))
+        ) {
+            ShutdownFailure::WalCheckpoint
+        } else {
+            ShutdownFailure::StorageShutdown
+        };
+        let endpoint_result = remove_endpoint_if_exists(&self.paths, self.endpoint.instance_id)
+            .map_err(DaemonError::from);
+        let mut failures = Vec::new();
+        let mut errors = Vec::new();
+        for (category, result) in [
+            (ShutdownFailure::HttpDrain, accept_result),
+            (storage_failure, storage_result),
+            (ShutdownFailure::EndpointCleanup, endpoint_result),
+        ] {
+            if let Err(err) = result {
+                failures.push(category);
+                errors.push(err);
+            }
         }
+        let outcome = ShutdownOutcome {
+            instance_id: self.endpoint.instance_id,
+            data_dir_id: self.paths.data_dir_id.clone(),
+            failures,
+        };
+        if let Err(err) = write_shutdown_outcome(&self.paths, &outcome) {
+            errors.push(err.into());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(DaemonError::Shutdown(errors))
+        }
+    }
+}
 
-        drop(self.data_dir_lock.take());
-        endpoint_result?;
-        accept_result
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        self.state.shutdown_token.cancel();
     }
 }
 

@@ -192,6 +192,21 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
     assert_eq!(final_stop, 0);
 }
 
+#[test]
+fn cli_stop_requires_the_shutdown_receipt_even_after_lock_release() {
+    let temp = TempDirGuard::new("shutdown-receipt");
+    let dir = temp.0.join("data");
+    assert_eq!(run_cli_json(&dir, &["start"]).0, 0);
+    let paths = resolve_and_prepare_paths(Some(&dir), None).unwrap();
+    fs::create_dir(paths.runtime_dir.join("shutdown.json")).unwrap();
+    let (code, _) = run_cli_json(&dir, &["stop"]);
+    assert_ne!(code, 0);
+    assert!(mnemosyne_platform::DataDirLock::is_unlocked(
+        &paths.lock_file
+    ));
+    assert!(!paths.endpoint_file.exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stdio_thin_bridge_protocol_integrity_token_rotation_daemon_restart_and_eof() {
     let temp = TempDirGuard::new("stdio-bridge");

@@ -1,6 +1,6 @@
 use std::{fs, io::ErrorKind};
 
-use mnemosyne_protocol::EndpointMetadata;
+use mnemosyne_protocol::{EndpointMetadata, ShutdownOutcome};
 use uuid::Uuid;
 
 use crate::{
@@ -82,4 +82,37 @@ fn ownership_error() -> PlatformError {
     PlatformError::Protocol(mnemosyne_protocol::ProtocolError::InvalidMetadata(
         "endpoint belongs to a different data directory or daemon instance".to_owned(),
     ))
+}
+
+pub fn write_shutdown_outcome(
+    paths: &ResolvedPaths,
+    outcome: &ShutdownOutcome,
+) -> Result<(), PlatformError> {
+    if outcome.data_dir_id != paths.data_dir_id {
+        return Err(ownership_error());
+    }
+    let bytes = serde_json::to_vec(outcome).map_err(|err| PlatformError::Io {
+        context: "serialize shutdown outcome".to_owned(),
+        detail: err.to_string(),
+    })?;
+    write_private_file_atomic(&paths.runtime_dir.join("shutdown.json"), &bytes)
+}
+
+pub fn read_shutdown_outcome(
+    paths: &ResolvedPaths,
+    instance: Uuid,
+) -> Result<ShutdownOutcome, PlatformError> {
+    let bytes = read_private_file_checked(
+        &paths.runtime_dir.join("shutdown.json"),
+        MAX_ENDPOINT_FILE_BYTES,
+    )?;
+    let result: ShutdownOutcome =
+        serde_json::from_slice(&bytes).map_err(|err| PlatformError::Io {
+            context: "parse shutdown outcome".to_owned(),
+            detail: err.to_string(),
+        })?;
+    if result.data_dir_id != paths.data_dir_id || result.instance_id != instance {
+        return Err(ownership_error());
+    }
+    Ok(result)
 }

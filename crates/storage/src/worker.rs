@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle, ThreadId},
@@ -10,7 +10,7 @@ use std::{
 };
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 
 use crate::{
     backup::{
@@ -202,16 +202,59 @@ struct RequestMeta {
 
 type WorkerTask = Box<dyn FnOnce(&mut Connection, &ExecutionGate, RequestMeta) + Send>;
 
-enum WorkerCommand {
-    Execute {
-        meta: RequestMeta,
-        is_closed: Box<dyn Fn() -> bool + Send>,
-        on_pre_abort: Box<dyn FnOnce(StorageError) + Send>,
-        task: WorkerTask,
-    },
-    Shutdown {
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
+struct WorkerCommand {
+    meta: RequestMeta,
+    is_closed: Box<dyn Fn() -> bool + Send>,
+    on_pre_abort: Box<dyn FnOnce(StorageError) + Send>,
+    task: WorkerTask,
+}
+
+struct AdmissionState {
+    // No sender copies escape this mutex. Removing this sender is an
+    // out-of-band close even when every channel slot is full.
+    sender: Option<mpsc::Sender<(WorkerCommand, OwnedSemaphorePermit)>>,
+    active_backups: usize,
+}
+
+struct Admission {
+    state: Mutex<AdmissionState>,
+    slots: Arc<Semaphore>,
+    backups_finished: Condvar,
+}
+
+impl Admission {
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.sender.take();
+        self.slots.close();
+    }
+
+    fn wait_for_backups(&self) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let _state = self
+            .backups_finished
+            .wait_while(state, |state| state.active_backups != 0)
+            .unwrap_or_else(|p| p.into_inner());
+    }
+}
+
+struct BackupActivity(Arc<Admission>);
+
+impl Drop for BackupActivity {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.active_backups -= 1;
+        self.0.backups_finished.notify_all();
+    }
+}
+
+struct WorkerExit(Arc<Admission>);
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        self.0.close();
+        self.0.wait_for_backups();
+    }
 }
 
 struct CancelOnDrop {
@@ -240,28 +283,36 @@ impl Drop for CancelOnDrop {
 /// Cloneable client handle submitting bounded requests to the dedicated SQLite worker thread.
 #[derive(Clone)]
 pub struct StorageHandle {
-    sender: mpsc::Sender<WorkerCommand>,
+    admission: Arc<Admission>,
     db_path: PathBuf,
     canonical_path: PathBuf,
     queue_capacity: usize,
     busy_timeout: Duration,
     default_options: RequestOptions,
-    alive: Arc<AtomicBool>,
 }
 
 /// Lifecycle owner for the dedicated single-writer SQLite OS thread.
 pub struct StorageWorker {
     handle: StorageHandle,
-    join_handle: Option<JoinHandle<()>>,
+    join_handle: Option<JoinHandle<Result<(), StorageError>>>,
 }
 
 impl StorageWorker {
     /// Opens the file-backed SQLite database on a dedicated named OS thread, configures WAL + FK,
     /// registers `progress_handler`, and returns the worker lifecycle owner.
     pub fn open(config: StorageConfig) -> Result<(Self, SqliteCapabilities), StorageError> {
-        if config.queue_capacity == 0 {
+        Self::open_with_guard(config, ())
+    }
+
+    /// Keeps the daemon's OS lock alive until SQLite and all managed backup connections exit,
+    /// including when startup or shutdown futures are dropped.
+    pub fn open_with_guard(
+        config: StorageConfig,
+        lifetime_guard: impl Send + 'static,
+    ) -> Result<(Self, SqliteCapabilities), StorageError> {
+        if config.queue_capacity == 0 || config.queue_capacity > Semaphore::MAX_PERMITS {
             return Err(StorageError::InvalidArgument(
-                "queue_capacity must be >= 1".to_owned(),
+                "queue_capacity is outside the supported semaphore range".to_owned(),
             ));
         }
         if config.progress_handler_ops < 1 {
@@ -273,11 +324,18 @@ impl StorageWorker {
         let canonical_path = canonical_db_identity(&config.db_path)?;
         let ownership_guard = DbOwnershipGuard::acquire(canonical_path.clone())?;
 
-        let (tx, mut rx) = mpsc::channel::<WorkerCommand>(config.queue_capacity);
+        let (tx, mut rx) = mpsc::channel(config.queue_capacity);
+        let admission = Arc::new(Admission {
+            state: Mutex::new(AdmissionState {
+                sender: Some(tx),
+                active_backups: 0,
+            }),
+            slots: Arc::new(Semaphore::new(config.queue_capacity)),
+            backups_finished: Condvar::new(),
+        });
         let (init_tx, init_rx) =
             std::sync::mpsc::sync_channel::<Result<SqliteCapabilities, StorageError>>(1);
-        let alive = Arc::new(AtomicBool::new(true));
-        let worker_alive = Arc::clone(&alive);
+        let worker_admission = admission.clone();
 
         let open_path = config.db_path.clone();
         let busy_timeout = config.busy_timeout;
@@ -287,7 +345,9 @@ impl StorageWorker {
         let join_handle = thread::Builder::new()
             .name("mnemosyne-sqlite-worker".to_owned())
             .spawn(move || {
+                let _lifetime_guard = lifetime_guard;
                 let _owned = ownership_guard;
+                let _exit = WorkerExit(worker_admission.clone());
                 let init_outcome = (|| -> Result<(Connection, Arc<ExecutionGate>, SqliteCapabilities), StorageError> {
                     let mut conn = Connection::open(&open_path).map_err(StorageError::from_rusqlite)?;
                     let caps = configure_connection(&conn, busy_timeout, autocheckpoint)?;
@@ -304,53 +364,46 @@ impl StorageWorker {
                 let (mut conn, gate, caps) = match init_outcome {
                     Ok(tuple) => tuple,
                     Err(err) => {
-                        worker_alive.store(false, Ordering::Release);
                         let _ = init_tx.send(Err(err));
-                        return;
+                        return Ok(());
                     }
                 };
 
                 if init_tx.send(Ok(caps)).is_err() {
-                    worker_alive.store(false, Ordering::Release);
-                    return;
+                    return Ok(());
                 }
 
-                while let Some(cmd) = rx.blocking_recv() {
-                    match cmd {
-                        WorkerCommand::Execute {
-                            meta,
-                            is_closed,
-                            on_pre_abort,
-                            task,
-                        } => {
-                            let now = Instant::now();
-                            if meta.cancelled.load(Ordering::Acquire) || is_closed() {
-                                on_pre_abort(StorageError::Cancelled);
-                                continue;
-                            }
-                            if now >= meta.queue_deadline {
-                                on_pre_abort(StorageError::QueueTimeout {
-                                    waited: now.saturating_duration_since(meta.enqueued_at),
-                                });
-                                continue;
-                            }
-                            task(&mut conn, &gate, meta);
-                        }
-                        WorkerCommand::Shutdown { reply } => {
-                            let res = if autocheckpoint > 0 {
-                                wal_checkpoint_truncate(&conn).map(|_| ())
-                            } else {
-                                Ok(())
-                            };
-                            worker_alive.store(false, Ordering::Release);
-                            let _ = reply.send(res);
-                            break;
-                        }
+                while let Some((command, slot)) = rx.blocking_recv() {
+                    drop(slot);
+                    let WorkerCommand { meta, is_closed, on_pre_abort, task } = command;
+                    let now = Instant::now();
+                    if meta.cancelled.load(Ordering::Acquire) || is_closed() {
+                        on_pre_abort(StorageError::Cancelled);
+                    } else if now >= meta.queue_deadline {
+                        on_pre_abort(StorageError::QueueTimeout {
+                            waited: now.saturating_duration_since(meta.enqueued_at),
+                        });
+                    } else {
+                        task(&mut conn, &gate, meta);
                     }
                 }
 
-                worker_alive.store(false, Ordering::Release);
-                drop(conn);
+                worker_admission.wait_for_backups();
+                let checkpoint = wal_checkpoint_truncate(&conn)
+                    .map_err(|err| StorageError::CheckpointFailed(Box::new(err)))
+                    .and_then(|stats| {
+                    if stats.busy != 0 || stats.log_frames != stats.checkpointed_frames {
+                        Err(StorageError::CheckpointIncomplete(stats))
+                    } else {
+                        Ok(())
+                    }
+                });
+                let closed = conn.close().map_err(|(_, err)| StorageError::from_rusqlite(err));
+                match (checkpoint, closed) {
+                    (Err(checkpoint), Err(close)) => Err(StorageError::ShutdownFailures(vec![checkpoint, close])),
+                    (Err(err), _) | (_, Err(err)) => Err(err),
+                    (Ok(()), Ok(())) => Ok(()),
+                }
             })
             .map_err(|e| StorageError::Io(format!("failed to spawn sqlite worker thread: {e}")))?;
 
@@ -367,7 +420,7 @@ impl StorageWorker {
         };
 
         let handle = StorageHandle {
-            sender: tx,
+            admission,
             db_path: config.db_path,
             canonical_path,
             queue_capacity: config.queue_capacity,
@@ -377,7 +430,6 @@ impl StorageWorker {
                 queue_timeout: config.default_queue_timeout,
                 execution_timeout: config.default_execution_timeout,
             },
-            alive,
         };
 
         Ok((
@@ -393,41 +445,22 @@ impl StorageWorker {
         self.handle.clone()
     }
 
-    /// Gracefully checkpoints (unless disabled by config), closes SQLite, and joins the OS thread.
+    /// Closes admission without waiting for a queue slot, drains accepted work,
+    /// waits for managed backup readers, checkpoints, closes and joins.
     pub async fn shutdown(mut self) -> Result<(), StorageError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .handle
-            .sender
-            .send(WorkerCommand::Shutdown { reply: reply_tx })
+        self.handle.admission.close();
+        let join = self.join_handle.take().ok_or(StorageError::WorkerClosed)?;
+        tokio::task::spawn_blocking(move || join.join())
             .await
-            .is_ok()
-        {
-            let _ = reply_rx.await;
-        }
-        if let Some(join) = self.join_handle.take() {
-            let _ = tokio::task::spawn_blocking(move || join.join()).await;
-        }
-        Ok(())
+            .map_err(|_| StorageError::WorkerPanicked)?
+            .map_err(|_| StorageError::WorkerPanicked)?
     }
 }
 
 impl Drop for StorageWorker {
     fn drop(&mut self) {
-        if let Some(join) = self.join_handle.take() {
-            let (reply_tx, _reply_rx) = oneshot::channel();
-            let _ = self
-                .handle
-                .sender
-                .try_send(WorkerCommand::Shutdown { reply: reply_tx });
-            // Only block-join if we are not already on the worker thread.
-            if join.thread().id() != thread::current().id() {
-                // Drop handle sender clone first so channel closes if Shutdown could not fit.
-                let (dummy_tx, _) = mpsc::channel(1);
-                self.handle.sender = dummy_tx;
-                let _ = join.join();
-            }
-        }
+        self.handle.admission.close();
+        // The detached worker owns both guards until SQLite and backup readers close.
     }
 }
 
@@ -441,23 +474,35 @@ impl StorageHandle {
     }
 
     async fn enqueue(&self, cmd: WorkerCommand, opts: RequestOptions) -> Result<(), StorageError> {
-        if opts.enqueue_wait.is_zero() {
-            self.sender.try_send(cmd).map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => StorageError::Backpressure {
-                    queue_capacity: self.queue_capacity,
-                },
-                mpsc::error::TrySendError::Closed(_) => StorageError::WorkerClosed,
-            })
+        let full = || StorageError::Backpressure {
+            queue_capacity: self.queue_capacity,
+        };
+        let slots = self.admission.slots.clone();
+        let slot = if opts.enqueue_wait.is_zero() {
+            slots.try_acquire_owned().map_err(|err| match err {
+                TryAcquireError::NoPermits => full(),
+                TryAcquireError::Closed => StorageError::WorkerClosed,
+            })?
         } else {
             let wait = opts.enqueue_wait.min(opts.queue_timeout);
-            match tokio::time::timeout(wait, self.sender.send(cmd)).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) => Err(StorageError::WorkerClosed),
-                Err(_) => Err(StorageError::Backpressure {
-                    queue_capacity: self.queue_capacity,
-                }),
-            }
-        }
+            tokio::time::timeout(wait, slots.acquire_owned())
+                .await
+                .map_err(|_| full())?
+                .map_err(|_| StorageError::WorkerClosed)?
+        };
+        let admission = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let sender = admission
+            .sender
+            .as_ref()
+            .ok_or(StorageError::WorkerClosed)?;
+        sender.try_send((cmd, slot)).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => full(),
+            mpsc::error::TrySendError::Closed(_) => StorageError::WorkerClosed,
+        })
     }
 
     /// Executes a read closure on the dedicated SQLite worker thread with default timeouts.
@@ -494,7 +539,7 @@ impl StorageHandle {
         let closed_slot = Arc::clone(&reply_slot);
         let abort_slot = Arc::clone(&reply_slot);
 
-        let cmd = WorkerCommand::Execute {
+        let cmd = WorkerCommand {
             meta,
             is_closed: Box::new(move || {
                 closed_slot
@@ -610,7 +655,7 @@ impl StorageHandle {
         let closed_slot = Arc::clone(&reply_slot);
         let abort_slot = Arc::clone(&reply_slot);
 
-        let cmd = WorkerCommand::Execute {
+        let cmd = WorkerCommand {
             meta,
             is_closed: Box::new(move || {
                 closed_slot
@@ -784,7 +829,7 @@ impl StorageHandle {
         let closed_slot = Arc::clone(&reply_slot);
         let abort_slot = Arc::clone(&reply_slot);
 
-        let cmd = WorkerCommand::Execute {
+        let cmd = WorkerCommand {
             meta,
             is_closed: Box::new(move || {
                 closed_slot
@@ -839,14 +884,29 @@ impl StorageHandle {
         pages_per_step: i32,
         step_pause: Duration,
     ) -> Result<BackupStats, StorageError> {
-        if !self.alive.load(Ordering::Acquire) {
-            return Err(StorageError::WorkerClosed);
-        }
+        let activity = {
+            let mut state = self
+                .admission
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if state.sender.is_none() {
+                return Err(StorageError::WorkerClosed);
+            }
+            if state.active_backups >= self.queue_capacity {
+                return Err(StorageError::Backpressure {
+                    queue_capacity: self.queue_capacity,
+                });
+            }
+            state.active_backups += 1;
+            BackupActivity(self.admission.clone())
+        };
         let src_db = self.db_path.clone();
         let src_canonical = self.canonical_path.clone();
         let dst = dst_path.into();
         let busy = self.busy_timeout;
         tokio::task::spawn_blocking(move || {
+            let _activity = activity;
             backup_readonly_concurrent(
                 &src_db,
                 &src_canonical,
@@ -883,7 +943,7 @@ impl StorageHandle {
         let closed_slot = Arc::clone(&reply_slot);
         let abort_slot = Arc::clone(&reply_slot);
 
-        let cmd = WorkerCommand::Execute {
+        let cmd = WorkerCommand {
             meta,
             is_closed: Box::new(move || {
                 closed_slot

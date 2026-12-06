@@ -16,8 +16,8 @@ use mnemosyne_bridge::{BridgeError, ControlClient, StdioBridgeConfig, run_stdio_
 use mnemosyne_daemon::{DaemonConfig, DaemonError, RunningDaemon};
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, DataDirLock, PlatformError, detect_wsl_environment,
-    resolve_and_prepare_paths, spawn_detached_background, verify_private_dir, windows_path_to_wsl,
-    wsl_path_to_windows,
+    read_shutdown_outcome, resolve_and_prepare_paths, spawn_detached_background,
+    verify_private_dir, windows_path_to_wsl, wsl_path_to_windows,
 };
 use mnemosyne_protocol::CONTROL_PROTOCOL_VERSION;
 use serde::Serialize;
@@ -160,7 +160,9 @@ fn exit_code_for_daemon(err: &DaemonError) -> ExitCode {
     match err {
         DaemonError::Platform(p) => exit_code_for_platform(p),
         DaemonError::InvalidConfig(_) => ExitCode::from(2),
-        DaemonError::Storage(_) | DaemonError::Io(_) => ExitCode::from(1),
+        DaemonError::Storage(_) | DaemonError::Io(_) | DaemonError::Shutdown(_) => {
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -361,15 +363,35 @@ async fn run(cli: Cli) -> ExitCode {
             match client.shutdown().await {
                 Ok(ack) => {
                     let deadline = Instant::now() + Duration::from_millis(wait_ms.max(200));
-                    while Instant::now() < deadline
-                        && (paths.endpoint_file.exists()
-                            || !DataDirLock::is_unlocked(&paths.lock_file))
-                    {
+                    while !DataDirLock::is_unlocked(&paths.lock_file) {
+                        if Instant::now() >= deadline {
+                            eprintln!(
+                                "mnemosyne stop: daemon still owns the data lock; shutdown outcome unknown"
+                            );
+                            return ExitCode::FAILURE;
+                        }
                         tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    let outcome = match read_shutdown_outcome(&paths, ack.instance_id) {
+                        Ok(outcome) => outcome,
+                        Err(_) => {
+                            eprintln!(
+                                "mnemosyne stop: no matching shutdown outcome for {}",
+                                ack.instance_id
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if !outcome.failures.is_empty() {
+                        eprintln!(
+                            "mnemosyne stop: daemon exited with shutdown failures: {:?}",
+                            outcome.failures
+                        );
+                        return ExitCode::FAILURE;
                     }
                     print_output(
                         cli.json,
-                        &ack,
+                        &serde_json::json!({ "status": "stopped", "instance_id": ack.instance_id }),
                         &format!("daemon stopped (instance={})", ack.instance_id),
                     );
                     ExitCode::SUCCESS
@@ -377,7 +399,7 @@ async fn run(cli: Cli) -> ExitCode {
                 Err(
                     BridgeError::Platform(PlatformError::EndpointNotFound(_))
                     | BridgeError::Unreachable(_),
-                ) => {
+                ) if DataDirLock::is_unlocked(&paths.lock_file) => {
                     print_output(
                         cli.json,
                         &serde_json::json!({ "status": "not_running" }),

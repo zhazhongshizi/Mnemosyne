@@ -14,6 +14,10 @@ use uuid::Uuid;
 
 use crate::{
     error::StorageError,
+    migration::{
+        DAEMON_APPLICATION_ID, DAEMON_BOOTSTRAP_MIGRATIONS, VALIDATION_APPLICATION_ID,
+        VALIDATION_MIGRATIONS, application_id, apply_migrations, validate_migration_ledger,
+    },
     pragma::{HealthReport, canonical_db_identity, inspect_health},
 };
 
@@ -185,8 +189,25 @@ pub(crate) fn backup_readonly_concurrent(
     )
 }
 
-/// Validates a backup file first, then atomically restores its pages into the live connection
-/// via SQLite's Online Backup API and re-enforces WAL + foreign-key invariants.
+type SchemaObject = (String, String, String, Option<String>);
+
+fn schema_objects(conn: &Connection, limit: i64) -> Result<Vec<SchemaObject>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema
+         WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name LIMIT ?1",
+        )
+        .map_err(StorageError::from_rusqlite)?;
+    stmt.query_map([limit], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })
+    .map_err(StorageError::from_rusqlite)?
+    .collect::<Result<_, _>>()
+    .map_err(StorageError::from_rusqlite)
+}
+
+/// Preflights a pinned read-only snapshot, then copies its committed pages using the Online Backup API.
+/// Older or untagged backups require an explicit offline upgrade before becoming eligible.
 pub(crate) fn restore_connection_from_file(
     dst_conn: &mut Connection,
     dst_canonical: &Path,
@@ -198,23 +219,71 @@ pub(crate) fn restore_connection_from_file(
             backup_path.display()
         )));
     }
-    let backup_canonical = canonical_db_identity(backup_path)?;
+    let backup_canonical =
+        fs::canonicalize(backup_path).map_err(|err| StorageError::Io(err.to_string()))?;
     if backup_canonical == dst_canonical {
         return Err(StorageError::InvalidArgument(
             "cannot restore a database from its own active file".to_owned(),
         ));
     }
 
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let src_conn =
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut src_conn =
         Connection::open_with_flags(backup_path, flags).map_err(StorageError::from_rusqlite)?;
     src_conn
-        .pragma_update(None, "foreign_keys", "ON")
+        .execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")
         .map_err(StorageError::from_rusqlite)?;
-    inspect_health(&src_conn)?;
+    let snapshot = src_conn
+        .transaction()
+        .map_err(StorageError::from_rusqlite)?;
+    let expected_id = application_id(dst_conn)?;
+    let migrations = match expected_id {
+        DAEMON_APPLICATION_ID => DAEMON_BOOTSTRAP_MIGRATIONS,
+        VALIDATION_APPLICATION_ID => VALIDATION_MIGRATIONS,
+        _ => {
+            return Err(StorageError::InvalidArgument(
+                "restore destination has no supported application identity".to_owned(),
+            ));
+        }
+    };
+    if application_id(&snapshot)? != expected_id {
+        return Err(StorageError::InvalidArgument(
+            "backup application identity does not match the destination".to_owned(),
+        ));
+    }
+    let supported = migrations.last().map_or(0, |migration| migration.version);
+    if validate_migration_ledger(&snapshot, migrations)? != supported
+        || validate_migration_ledger(dst_conn, migrations)? != supported
+    {
+        return Err(StorageError::InvalidArgument(
+            "restore requires the current application schema version".to_owned(),
+        ));
+    }
+    let mut reference = Connection::open_in_memory().map_err(StorageError::from_rusqlite)?;
+    apply_migrations(&mut reference, migrations)?;
+    let expected = schema_objects(&reference, -1)?;
+    let limit = i64::try_from(expected.len().saturating_add(1)).unwrap_or(i64::MAX);
+    if schema_objects(&snapshot, limit)? != expected || schema_objects(dst_conn, limit)? != expected
+    {
+        return Err(StorageError::IntegrityFailure(
+            "restore schema objects differ from the migration baseline".to_owned(),
+        ));
+    }
+    inspect_health(&snapshot)?;
+    let dst_health = inspect_health(dst_conn)?;
+    if !dst_health.is_autocommit
+        || dst_health.journal_mode != "wal"
+        || !dst_health.foreign_keys_enabled
+    {
+        return Err(StorageError::IntegrityFailure(
+            "restore requires an idle WAL destination with foreign keys enabled".to_owned(),
+        ));
+    }
 
     {
-        let restore = Backup::new(&src_conn, dst_conn).map_err(StorageError::from_rusqlite)?;
+        let restore = Backup::new(&snapshot, dst_conn).map_err(StorageError::from_rusqlite)?;
         let mut busy_retries = 0_usize;
         loop {
             match restore.step(256).map_err(StorageError::from_rusqlite)? {
@@ -239,17 +308,18 @@ pub(crate) fn restore_connection_from_file(
         }
     }
 
-    let journal_mode: String = dst_conn
-        .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
-        .map_err(StorageError::from_rusqlite)?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(StorageError::IntegrityFailure(format!(
-            "failed to re-enable WAL after restore, got '{journal_mode}'"
-        )));
-    }
-    dst_conn
-        .pragma_update(None, "foreign_keys", "ON")
-        .map_err(StorageError::from_rusqlite)?;
-
     inspect_health(dst_conn)
+        .and_then(|health| {
+            if health.journal_mode != "wal"
+                || !health.foreign_keys_enabled
+                || health.user_version != supported
+            {
+                Err(StorageError::IntegrityFailure(
+                    "SQLite invariants changed after backup commit".to_owned(),
+                ))
+            } else {
+                Ok(health)
+            }
+        })
+        .map_err(|err| StorageError::RestoreCommittedButVerificationFailed(Box::new(err)))
 }

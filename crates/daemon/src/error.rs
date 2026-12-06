@@ -11,6 +11,7 @@ pub enum DaemonError {
     Storage(StorageError),
     InvalidConfig(String),
     Io(String),
+    Shutdown(Vec<DaemonError>),
 }
 
 impl DaemonError {
@@ -26,7 +27,7 @@ impl DaemonError {
                 _ => ErrorCode::Internal,
             },
             Self::InvalidConfig(_) => ErrorCode::InvalidArgument,
-            Self::Io(_) => ErrorCode::Internal,
+            Self::Io(_) | Self::Shutdown(_) => ErrorCode::Internal,
         }
     }
 }
@@ -38,6 +39,13 @@ impl fmt::Display for DaemonError {
             Self::Storage(s) => fmt::Display::fmt(s, f),
             Self::InvalidConfig(msg) => write!(f, "invalid daemon configuration: {msg}"),
             Self::Io(msg) => write!(f, "daemon I/O error: {msg}"),
+            Self::Shutdown(errors) => {
+                write!(f, "daemon shutdown failed")?;
+                for error in errors {
+                    write!(f, ". {error}")?;
+                }
+                Ok(())
+            }
         }
     }
 }

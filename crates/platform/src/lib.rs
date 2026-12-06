@@ -13,7 +13,10 @@ pub mod process;
 pub mod wsl;
 
 pub use credentials::{CredentialManager, CredentialPolicy, ENV_AUTH_TOKEN_VAR, SecretToken};
-pub use endpoint::{read_endpoint_checked, remove_endpoint_if_exists, write_endpoint_atomic};
+pub use endpoint::{
+    read_endpoint_checked, read_shutdown_outcome, remove_endpoint_if_exists, write_endpoint_atomic,
+    write_shutdown_outcome,
+};
 pub use error::PlatformError;
 pub use fs_sec::{
     ensure_private_dir, loosen_permissions_for_testing, read_private_file_checked,

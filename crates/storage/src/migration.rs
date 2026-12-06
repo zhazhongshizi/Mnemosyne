@@ -5,6 +5,9 @@ use serde::Serialize;
 
 use crate::error::StorageError;
 
+pub(crate) const DAEMON_APPLICATION_ID: i32 = 0x4d4e454d; // MNEM
+pub(crate) const VALIDATION_APPLICATION_ID: i32 = 0x4d4e4554; // MNET
+
 /// Versioned SQLite migration step executed atomically inside an explicit write transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Migration {
@@ -22,10 +25,11 @@ pub struct MigrationReport {
 }
 
 /// Minimal Phase 1B daemon lifecycle bootstrap schema (no Phase 1C CRUD tables).
-pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "create_daemon_lifecycle_ledger",
-    sql: "
+pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "create_daemon_lifecycle_ledger",
+        sql: "
         CREATE TABLE daemon_lifecycle_ledger (
             boot_seq INTEGER PRIMARY KEY AUTOINCREMENT,
             instance_id TEXT NOT NULL,
@@ -34,7 +38,13 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[Migration {
             started_at_unix_ms INTEGER NOT NULL
         ) STRICT;
     ",
-}];
+    },
+    Migration {
+        version: 2,
+        name: "identify_daemon_database",
+        sql: "PRAGMA application_id = 0x4d4e454d;",
+    },
+];
 
 /// Minimal Phase 1A validation schema exercising foreign keys, revisions, idempotency, and FTS5.
 ///
@@ -95,6 +105,11 @@ pub const VALIDATION_MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 3,
+        name: "identify_validation_database",
+        sql: "PRAGMA application_id = 0x4d4e4554;",
+    },
 ];
 
 fn validate_migration_slice(migrations: &[Migration]) -> Result<u32, StorageError> {
@@ -126,6 +141,65 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn validate_migration_ledger(
+    conn: &Connection,
+    migrations: &[Migration],
+) -> Result<u32, StorageError> {
+    let max_supported = validate_migration_slice(migrations)?;
+    let version: u32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(StorageError::from_rusqlite)?;
+    if version > max_supported {
+        return Err(StorageError::UnsupportedSchemaVersion {
+            found: version,
+            max_supported,
+        });
+    }
+    let has_ledger: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations')",
+        [], |row| row.get(0),
+    ).map_err(StorageError::from_rusqlite)?;
+    let invalid = || {
+        StorageError::IntegrityFailure(
+            "schema_migrations does not match the expected migration sequence".to_owned(),
+        )
+    };
+    if !has_ledger {
+        return if version == 0 {
+            Ok(version)
+        } else {
+            Err(invalid())
+        };
+    }
+    let mut stmt = conn
+        .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
+        .map_err(StorageError::from_rusqlite)?;
+    let mut rows = stmt.query([]).map_err(StorageError::from_rusqlite)?;
+    for expected in migrations.iter().filter(|m| m.version <= version) {
+        let row = rows
+            .next()
+            .map_err(StorageError::from_rusqlite)?
+            .ok_or_else(invalid)?;
+        if row.get::<_, u32>(0).map_err(StorageError::from_rusqlite)? != expected.version
+            || row
+                .get::<_, String>(1)
+                .map_err(StorageError::from_rusqlite)?
+                != expected.name
+        {
+            return Err(invalid());
+        }
+    }
+    if rows.next().map_err(StorageError::from_rusqlite)?.is_some() {
+        return Err(invalid());
+    }
+    Ok(version)
+}
+
+pub(crate) fn application_id(conn: &Connection) -> Result<i32, StorageError> {
+    conn.pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(StorageError::from_rusqlite)
+}
+
 /// Applies all pending migrations sequentially, running each step inside an atomic `BEGIN IMMEDIATE` transaction.
 ///
 /// Guarantees:
@@ -138,44 +212,23 @@ pub fn apply_migrations(
     conn: &mut Connection,
     migrations: &[Migration],
 ) -> Result<MigrationReport, StorageError> {
-    let max_supported = validate_migration_slice(migrations)?;
-
-    let initial_version: u32 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(StorageError::from_rusqlite)?;
-
-    if initial_version > max_supported {
-        return Err(StorageError::UnsupportedSchemaVersion {
-            found: initial_version,
-            max_supported,
-        });
-    }
-
-    let has_ledger: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations');",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(StorageError::from_rusqlite)?;
-
-    if has_ledger {
-        let ledger_max: u32 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(StorageError::from_rusqlite)?;
-        if ledger_max != initial_version {
-            return Err(StorageError::IntegrityFailure(format!(
-                "schema_migrations max version ({ledger_max}) diverges from PRAGMA user_version ({initial_version})"
-            )));
+    let initial_version = validate_migration_ledger(conn, migrations)?;
+    let identity = match migrations.first() {
+        Some(first) if first == &DAEMON_BOOTSTRAP_MIGRATIONS[0] => Some((2, DAEMON_APPLICATION_ID)),
+        Some(first) if first == &VALIDATION_MIGRATIONS[0] => Some((3, VALIDATION_APPLICATION_ID)),
+        _ => None,
+    };
+    if let Some((identity_version, id)) = identity {
+        let expected = if initial_version >= identity_version {
+            id
+        } else {
+            0
+        };
+        if application_id(conn)? != expected {
+            return Err(StorageError::IntegrityFailure(
+                "SQLite application identity does not match the migration lineage".to_owned(),
+            ));
         }
-    } else if initial_version != 0 {
-        return Err(StorageError::IntegrityFailure(format!(
-            "PRAGMA user_version is {initial_version} but schema_migrations table is missing"
-        )));
     }
 
     let mut current_version = initial_version;

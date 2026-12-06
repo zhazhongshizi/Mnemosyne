@@ -21,6 +21,11 @@ pub enum StorageError {
     },
     Cancelled,
     WorkerClosed,
+    WorkerPanicked,
+    CheckpointIncomplete(crate::pragma::WalCheckpointStats),
+    CheckpointFailed(Box<StorageError>),
+    ShutdownFailures(Vec<StorageError>),
+    RestoreCommittedButVerificationFailed(Box<StorageError>),
     Busy(String),
     ConstraintViolation(String),
     Conflict(String),
@@ -53,10 +58,15 @@ impl StorageError {
             Self::QueueTimeout { .. }
             | Self::ExecutionTimeout { .. }
             | Self::WorkerClosed
+            | Self::CheckpointIncomplete(_)
             | Self::Busy(_) => "UNAVAILABLE",
             Self::Cancelled => "CANCELLED",
             Self::UnsupportedSchemaVersion { .. } => "UNSUPPORTED",
             Self::MigrationFailed { .. }
+            | Self::WorkerPanicked
+            | Self::CheckpointFailed(_)
+            | Self::ShutdownFailures(_)
+            | Self::RestoreCommittedButVerificationFailed(_)
             | Self::IntegrityFailure(_)
             | Self::Io(_)
             | Self::Engine { .. } => "INTERNAL",
@@ -121,6 +131,24 @@ impl fmt::Display for StorageError {
             }
             Self::Cancelled => write!(f, "storage request cancelled before commit"),
             Self::WorkerClosed => write!(f, "storage worker channel is closed"),
+            Self::WorkerPanicked => write!(f, "storage worker failed to join cleanly"),
+            Self::CheckpointIncomplete(stats) => write!(
+                f,
+                "WAL checkpoint incomplete (busy={}, frames={}/{})",
+                stats.busy, stats.checkpointed_frames, stats.log_frames
+            ),
+            Self::CheckpointFailed(err) => write!(f, "WAL checkpoint failed: {err}"),
+            Self::ShutdownFailures(errors) => {
+                write!(f, "storage shutdown failed")?;
+                for error in errors {
+                    write!(f, ". {error}")?;
+                }
+                Ok(())
+            }
+            Self::RestoreCommittedButVerificationFailed(err) => write!(
+                f,
+                "restore committed, but destination verification failed: {err}"
+            ),
             Self::Busy(detail) => write!(f, "sqlite database busy/locked: {detail}"),
             Self::ConstraintViolation(detail) => {
                 write!(f, "sqlite constraint violation: {detail}")

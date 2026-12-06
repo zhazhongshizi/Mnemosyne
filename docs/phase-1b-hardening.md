@@ -19,5 +19,13 @@
 | H3 High | `bridge::run_stdio_bridge_io` 原先读完整行再限长，无限制派生请求，stdout 写入会阻塞调度主循环，重复 ID 可覆盖所有权。 | 分块检查 32 KiB 默认帧预算，16 个作业和 16 个在用 ID，16 帧待输出加一个写入中，慢输出有 2 秒单帧预算。重复 ID 返回空 ID 错误，原 ID 保持归属至输出完成。用例覆盖无换行超长帧、过载与 EOF 回收、重复 ID、阻塞输出。修复前为源码确认。 | FIXED |
 | M2 Medium | `bridge::forward_jsonrpc_frame` 原先可缓存未协商的版本，`http_client` future 取消可遗留 HTTP 驱动任务。 | 有效初始化结果与实例绑定，重握手串行，先验证响应 ID/版本再转发。连接驱动以守卫持有，取消释放原 HTTP 连接。仅实例标记匹配的业务前 401 允许重读；变化代次的管理请求 403，已发送后的断连/取消不重放。合成对端观察到取消关闭套接字；官方客户端取消待验。修复前为源码确认。 | FIXED |
 | M3 Medium | `daemon::security_guard` 原先只限制消费请求体的路由，响应写入独立于处理器 timeout。 | 所有已认证路由都在分派前完整消费受限请求体，处理器、头、体、连接寿命和关停排水有不同预算。体未完成仍占 permit，并发超限返回 429。现有连接上限与新增控制请求体超时用例通过。连接寿命也限制慢输出，独立的 TCP 写阻塞故障注入待验。 | FIXED |
+| H4 High | `StorageWorker::shutdown` 和 `Drop` 先前把关闭命令塞入业务队列；队列满且有发送端副本时，析构可能阻塞。关闭回执和 join 错误被丢弃。 | 独立关闭入口撤销唯一发送端，排空已接受工作与受控备份，显式 TRUNCATE checkpoint 后关闭和 join。数据库活跃时持续持有 OS 锁。测试覆盖满队列、阻塞事务、析构、worker panic、busy checkpoint 和重启后持久性。修复前为源码确认。 | FIXED |
+| H5 High | `restore_connection_from_file` 先前只做结构健康和外键检查，`apply_migrations` 原来只检查账本最大版本。 | Daemon v2 和验证库 v3 以迁移写入不同应用身份。只读固定快照比对身份、版本、逐行账本、schema、完整性与外键，随后 Online Backup API 写入。测试覆盖外来身份、未来版本、账本缺行或改名、额外 schema、外键异常、实际写锁阻塞及恢复后重试。修复前为源码确认。 | FIXED |
 
 HTTP 连接默认最多 64 个，每连接只处理一次请求。默认头和体各 2 秒，认证后的体读取与业务处理共享 32 个请求 permit，体上限 32 KiB，处理器 5 秒。12 秒连接寿命覆盖响应排水。关停停止接收后另给 2 秒排水，超时关闭剩余连接并报错。客户端在途取消关闭对应连接并抑制尚未返回的响应，已提交的业务保持有效。该行为依靠锁定 `rmcp 3.12.1` 的无会话连接取消语义。[MCP 取消规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation)
+
+## 存储关停与恢复契约
+
+- Daemon 停止接收和排水后关闭存储入口。已接受的请求仍按其取消与截止时间契约排空；已进入提交的事务按 SQLite 提交语义完成。备份读者退出后尝试 TRUNCATE checkpoint，再关闭 SQLite 并 join 工作线程。持有数据目录锁直至数据库关闭及停机回执发布。背景线程可能受本机 I/O 或系统 API 阻塞，析构只关闭入口并保留所有权至线程退出。CLI `stop` 的等待时限只决定何时报告结果未知。
+- busy checkpoint 表示 WAL 尚未完全 checkpoint，已提交事务仍依赖 SQLite WAL 恢复。收到关闭 HTTP 回执只表示启动了停机。CLI 必须等锁释放并读取同一实例的停机回执才报告成功。
+- 仅内部合成数据测试使用恢复接口。既有活库走版本化迁移，旧备份若无识别身份或版本低于当前版本则拒绝，需要在隔离副本执行并验证显式升级后才可再评估。预检失败不会写入目标。SQLite 备份步骤失败会放弃未完成的目标事务。若已提交后验证失败，明确报告可能已替换，后续只允许离线核查和用已验证的备份恢复。[SQLite Online Backup API](https://www.sqlite.org/backup.html)

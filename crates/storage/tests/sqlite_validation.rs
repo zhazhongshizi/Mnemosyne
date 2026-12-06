@@ -43,8 +43,8 @@ async fn capabilities_wal_and_foreign_keys_enforced() {
         .await
         .expect("apply validation migrations");
     assert_eq!(mig.initial_version, 0);
-    assert_eq!(mig.current_version, 2);
-    assert_eq!(mig.applied_versions, vec![1, 2]);
+    assert_eq!(mig.current_version, 3);
+    assert_eq!(mig.applied_versions, vec![1, 2, 3]);
 
     // Inserting child row referencing missing scope_id must fail with ConstraintViolation
     let fk_err = handle
@@ -635,18 +635,19 @@ async fn post_commit_cancellation_preserves_commit_and_supports_idempotent_repla
     worker.shutdown().await.expect("shutdown");
 }
 
-static BROKEN_V3_MIGRATIONS: &[Migration] = &[
+static BROKEN_V4_MIGRATIONS: &[Migration] = &[
     VALIDATION_MIGRATIONS[0],
     VALIDATION_MIGRATIONS[1],
+    VALIDATION_MIGRATIONS[2],
     Migration {
-        version: 3,
+        version: 4,
         name: "broken_ddl_and_dml_step",
         sql: "
-            CREATE TABLE transient_v3_table (
+            CREATE TABLE transient_v4_table (
                 id TEXT PRIMARY KEY
             ) STRICT;
 
-            UPDATE validation_records SET title = 'corrupted-by-failed-v3';
+            UPDATE validation_records SET title = 'corrupted-by-failed-v4';
 
             -- Intentional invalid SQL statement after DDL + DML to verify full atomic rollback
             INSERT INTO nonexistent_table_triggering_rollback VALUES (1);
@@ -662,20 +663,25 @@ async fn schema_migrations_rollback_on_failure_and_reject_future_versions() {
     let (worker, _) = StorageWorker::open(StorageConfig::new(&db_path)).expect("open");
     let handle = worker.handle();
 
-    // Apply v1..v2 and insert baseline user data
+    // Seed the pre-identity schema and then upgrade it in-place.
+    handle
+        .migrate(&VALIDATION_MIGRATIONS[..2])
+        .await
+        .expect("legacy schema");
     let r1 = handle
         .migrate(VALIDATION_MIGRATIONS)
         .await
         .expect("initial migrate");
-    assert_eq!(r1.current_version, 2);
+    assert_eq!(r1.current_version, 3);
+    assert_eq!(r1.applied_versions, [3]);
 
-    // Re-running v1..v2 is a clean no-op
+    // Re-running the current migration sequence is a clean no-op.
     let r_idem = handle
         .migrate(VALIDATION_MIGRATIONS)
         .await
         .expect("idempotent migrate");
-    assert_eq!(r_idem.initial_version, 2);
-    assert_eq!(r_idem.current_version, 2);
+    assert_eq!(r_idem.initial_version, 3);
+    assert_eq!(r_idem.current_version, 3);
     assert!(r_idem.applied_versions.is_empty());
 
     handle
@@ -696,14 +702,14 @@ async fn schema_migrations_rollback_on_failure_and_reject_future_versions() {
         .await
         .expect("seed user data");
 
-    // Attempt broken v3 migration -> must fail and roll back BOTH transient_v3_table AND the UPDATE
+    // Verify that the failing migration rolls back its DDL and update.
     let mig_err = handle
-        .migrate(BROKEN_V3_MIGRATIONS)
+        .migrate(BROKEN_V4_MIGRATIONS)
         .await
-        .expect_err("broken v3 must fail");
+        .expect_err("broken v4 must fail");
     assert!(matches!(
         mig_err,
-        StorageError::MigrationFailed { version: 3, .. }
+        StorageError::MigrationFailed { version: 4, .. }
     ));
 
     let (title, has_transient_table, ledger_max): (String, bool, u32) = handle
@@ -717,7 +723,7 @@ async fn schema_migrations_rollback_on_failure_and_reject_future_versions() {
                 .expect("read title");
             let has_table: bool = conn
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'transient_v3_table');",
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'transient_v4_table');",
                     [],
                     |r| r.get(0),
                 )
@@ -740,10 +746,10 @@ async fn schema_migrations_rollback_on_failure_and_reject_future_versions() {
         !has_transient_table,
         "DDL inside failed migration must roll back"
     );
-    assert_eq!(ledger_max, 2);
+    assert_eq!(ledger_max, 3);
 
     let health = handle.health_check().await.expect("health after rollback");
-    assert_eq!(health.user_version, 2);
+    assert_eq!(health.user_version, 3);
     assert!(health.integrity_ok);
 
     // Simulate future schema version (e.g. database written by newer release v99)
@@ -764,7 +770,7 @@ async fn schema_migrations_rollback_on_failure_and_reject_future_versions() {
         unsupported,
         StorageError::UnsupportedSchemaVersion {
             found: 99,
-            max_supported: 2
+            max_supported: 3
         }
     );
     assert_eq!(unsupported.code(), "UNSUPPORTED");
