@@ -18,7 +18,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Extension, Request, State},
     http::{
         Method, StatusCode,
         header::{AUTHORIZATION, HOST, ORIGIN},
@@ -48,7 +48,11 @@ use mnemosyne_storage::{
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
 };
-use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, Semaphore},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -105,6 +109,7 @@ pub(crate) struct SharedDaemonState {
     paths: ResolvedPaths,
     credentials: CredentialManager,
     active_auth: RwLock<ActiveCredential>,
+    management: Arc<Mutex<()>>,
     in_flight: Semaphore,
     request_timeout: Duration,
     rejected_connections: AtomicU64,
@@ -143,32 +148,35 @@ impl SharedDaemonState {
                 singleton_daemon: true,
                 streamable_http_mcp: true,
                 stdio_bridge: true,
-                credential_rotation: true,
+                credential_rotation: backend != CredentialBackendKind::EnvOverride,
                 project_memory_crud: false,
             },
         })
     }
 
-    fn verify_bearer_header(&self, raw_header: &[u8]) -> bool {
+    fn verify_bearer_header(&self, raw_header: &[u8]) -> Option<AuthenticatedGeneration> {
         let guard = self
             .active_auth
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.token.as_ref() {
-            Some(active) => active.matches_authorization_header(raw_header),
-            None => false,
-        }
+        guard
+            .token
+            .as_ref()
+            .filter(|active| active.matches_authorization_header(raw_header))
+            .map(|_| AuthenticatedGeneration(guard.generation))
     }
 
     fn build_endpoint_metadata(
         &self,
         backend: CredentialBackendKind,
         generation: u64,
+        credential_revoked: bool,
     ) -> EndpointMetadata {
         EndpointMetadata {
             schema_version: ENDPOINT_SCHEMA_VERSION,
             control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
             instance_id: self.instance_id,
+            data_dir_id: self.paths.data_dir_id.clone(),
             pid: std::process::id(),
             http_addr: self.bound_addr,
             mcp_path: DEFAULT_MCP_PATH.to_owned(),
@@ -176,6 +184,7 @@ impl SharedDaemonState {
             started_at_unix_ms: self.started_at_unix_ms,
             credential_backend: backend,
             credential_generation: generation,
+            credential_revoked,
         }
     }
 }
@@ -201,7 +210,7 @@ fn json_error_response(
 /// 3. Enforces bounded in-flight concurrency (`429`) and per-request wall-clock timeout (`408`).
 async fn security_guard(
     State(state): State<Arc<SharedDaemonState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if request.headers().contains_key(ORIGIN) {
@@ -236,13 +245,17 @@ async fn security_guard(
             "missing Authorization header",
         );
     };
-    if auth_headers.next().is_some() || !state.verify_bearer_header(supplied.as_bytes()) {
+    let generation = (auth_headers.next().is_none())
+        .then(|| state.verify_bearer_header(supplied.as_bytes()))
+        .flatten();
+    let Some(generation) = generation else {
         return json_error_response(
             StatusCode::UNAUTHORIZED,
             ErrorCode::Unauthenticated,
             "invalid, rotated, or revoked bearer token",
         );
-    }
+    };
+    request.extensions_mut().insert(generation);
 
     let Ok(_permit) = state.in_flight.try_acquire() else {
         return json_error_response(
@@ -277,84 +290,141 @@ async fn handle_status(State(state): State<Arc<SharedDaemonState>>) -> Response 
         Err(err) => json_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             err.code(),
-            err.to_string(),
+            "failed to read daemon storage status",
         ),
     }
 }
 
-async fn handle_rotate_token(State(state): State<Arc<SharedDaemonState>>) -> Response {
-    // ADR-002 §4.4: Persist new token to secure credential store FIRST, then switch active verifier
-    // and update endpoint discovery metadata generation.
-    let (new_token, backend) = match state.credentials.initialize_or_rotate(true) {
-        Ok(pair) => pair,
-        Err(err) => {
-            return json_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                err.code(),
-                err.to_string(),
-            );
+#[derive(Clone, Copy)]
+struct AuthenticatedGeneration(u64);
+
+impl SharedDaemonState {
+    fn management_backend(
+        &self,
+        generation: AuthenticatedGeneration,
+    ) -> Option<CredentialBackendKind> {
+        let active = self.active_auth.read().unwrap_or_else(|p| p.into_inner());
+        (active.generation == generation.0
+            && active.token.is_some()
+            && !self.shutdown_token.is_cancelled())
+        .then_some(active.backend)
+    }
+}
+
+fn stale_management_request() -> Response {
+    json_error_response(
+        StatusCode::FORBIDDEN,
+        ErrorCode::Forbidden,
+        "credential changed or daemon is stopping",
+    )
+}
+
+fn management_busy() -> Response {
+    json_error_response(
+        StatusCode::CONFLICT,
+        ErrorCode::Conflict,
+        "another management operation is in progress",
+    )
+}
+
+async fn change_credential(
+    state: Arc<SharedDaemonState>,
+    generation: AuthenticatedGeneration,
+    revoke: bool,
+) -> Response {
+    let Ok(operation) = state.management.clone().try_lock_owned() else {
+        return management_busy();
+    };
+    let Some(backend) = state.management_backend(generation) else {
+        return stale_management_request();
+    };
+    if backend == CredentialBackendKind::EnvOverride {
+        return json_error_response(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            "environment credentials must be changed by the caller before restarting the daemon",
+        );
+    }
+    let Some(next_generation) = generation.0.checked_add(1) else {
+        return json_error_response(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            "credential generation exhausted",
+        );
+    };
+    // Once admitted, a timed-out/disconnected HTTP request cannot cancel the state transition.
+    match tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        let token = if revoke {
+            None
+        } else {
+            match state.credentials.rotate(backend) {
+                Ok(token) => Some(token),
+                Err(_) => return json_error_response(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal,
+                    "credential persistence failed; live generation unchanged; backend state may require restart"),
+            }
+        };
+        {
+            let mut active = state.active_auth.write().unwrap_or_else(|p| p.into_inner());
+            active.token = token;
+            active.generation = next_generation;
         }
-    };
-
-    let next_gen = {
-        let mut guard = state
-            .active_auth
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.generation = guard.generation.saturating_add(1);
-        guard.token = Some(new_token);
-        guard.backend = backend;
-        guard.generation
-    };
-
-    let updated_meta = state.build_endpoint_metadata(backend, next_gen);
-    if let Err(err) = write_endpoint_atomic(&state.paths.endpoint_file, &updated_meta) {
-        return json_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            err.code(),
-            err.to_string(),
-        );
+        let deletion_failed = revoke && state.credentials.revoke(backend).is_err();
+        let metadata = state.build_endpoint_metadata(backend, next_generation, revoke);
+        let publication_failed = write_endpoint_atomic(&state.paths, &metadata).is_err();
+        let partial_failure = match (deletion_failed, publication_failed, revoke) {
+            (true, true, _) => Some("credential revoked in memory; backend deletion and endpoint publication failed"),
+            (true, false, _) => Some("credential revoked in memory; backend deletion failed"),
+            (false, true, true) => Some("credential revoked and deleted; endpoint publication failed"),
+            (false, true, false) => Some("new credential persisted and active; endpoint publication failed"),
+            (false, false, _) => None,
+        };
+        if let Some(message) = partial_failure {
+            return json_error_response(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal, message);
+        }
+        if revoke {
+            Json(ControlAckResponse {
+                instance_id: state.instance_id,
+                status: "revoked".to_owned(),
+            }).into_response()
+        } else {
+            Json(RotateTokenResponse {
+                instance_id: state.instance_id,
+                credential_backend: backend,
+                credential_generation: next_generation,
+            }).into_response()
+        }
+    }).await {
+        Ok(response) => response,
+        Err(_) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal,
+            "credential operation interrupted; outcome unknown"),
     }
-
-    (
-        StatusCode::OK,
-        Json(RotateTokenResponse {
-            instance_id: state.instance_id,
-            credential_backend: backend,
-            credential_generation: next_gen,
-        }),
-    )
-        .into_response()
 }
 
-async fn handle_revoke_token(State(state): State<Arc<SharedDaemonState>>) -> Response {
-    if let Err(err) = state.credentials.revoke() {
-        return json_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            err.code(),
-            err.to_string(),
-        );
-    }
-    {
-        let mut guard = state
-            .active_auth
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.token = None;
-        guard.generation = guard.generation.saturating_add(1);
-    }
-
-    (
-        StatusCode::OK,
-        Json(ControlAckResponse {
-            instance_id: state.instance_id,
-            status: "revoked".to_owned(),
-        }),
-    )
-        .into_response()
+async fn handle_rotate_token(
+    State(state): State<Arc<SharedDaemonState>>,
+    Extension(generation): Extension<AuthenticatedGeneration>,
+) -> Response {
+    change_credential(state, generation, false).await
 }
 
-async fn handle_shutdown(State(state): State<Arc<SharedDaemonState>>) -> Response {
+async fn handle_revoke_token(
+    State(state): State<Arc<SharedDaemonState>>,
+    Extension(generation): Extension<AuthenticatedGeneration>,
+) -> Response {
+    change_credential(state, generation, true).await
+}
+
+async fn handle_shutdown(
+    State(state): State<Arc<SharedDaemonState>>,
+    Extension(generation): Extension<AuthenticatedGeneration>,
+) -> Response {
+    let Ok(_operation) = state.management.try_lock() else {
+        return management_busy();
+    };
+    if state.management_backend(generation).is_none() {
+        return stale_management_request();
+    }
     state.shutdown_token.cancel();
     (
         StatusCode::OK,
@@ -406,14 +476,13 @@ impl RunningDaemon {
         let lock = DataDirLock::try_acquire(&paths.lock_file, instance_id)?;
 
         // Step 2: Detect stale endpoint discovery metadata left behind by a SIGKILL/crash.
-        let recovered_stale_instance = if paths.endpoint_file.exists() {
-            let stale_uuid = read_endpoint_checked(&paths.endpoint_file)
-                .ok()
-                .map(|m| m.instance_id);
-            let _ = remove_endpoint_if_exists(&paths.endpoint_file);
-            stale_uuid
-        } else {
-            None
+        let recovered_stale_instance = match read_endpoint_checked(&paths) {
+            Ok(stale) => {
+                remove_endpoint_if_exists(&paths, stale.instance_id)?;
+                Some(stale.instance_id)
+            }
+            Err(mnemosyne_platform::PlatformError::EndpointNotFound(_)) => None,
+            Err(err) => return Err(err.into()),
         };
 
         // Step 3: Initialize sole-owner SQLite StorageWorker and record lifecycle boot entry.
@@ -464,6 +533,7 @@ impl RunningDaemon {
                 backend: credential_backend,
                 generation: 1,
             }),
+            management: Arc::new(Mutex::new(())),
             in_flight: Semaphore::new(config.max_in_flight_requests),
             request_timeout: config.request_timeout,
             rejected_connections: AtomicU64::new(0),
@@ -518,8 +588,8 @@ impl RunningDaemon {
             .with_state(Arc::clone(&state));
 
         // Step 6: Atomically publish endpoint discovery file (never containing secrets).
-        let endpoint = state.build_endpoint_metadata(credential_backend, 1);
-        write_endpoint_atomic(&paths.endpoint_file, &endpoint)?;
+        let endpoint = state.build_endpoint_metadata(credential_backend, 1, false);
+        write_endpoint_atomic(&paths, &endpoint)?;
 
         let max_conn_permits = u32::try_from(config.max_connections).unwrap_or(u32::MAX);
         let conn_semaphore = Arc::new(Semaphore::new(max_conn_permits as usize));
@@ -629,14 +699,15 @@ impl RunningDaemon {
         )
         .await;
 
-        let _ = remove_endpoint_if_exists(&self.paths.endpoint_file);
+        let _management = self.state.management.lock().await;
+        let endpoint_result = remove_endpoint_if_exists(&self.paths, self.endpoint.instance_id);
 
         if let Some(worker) = self.storage_worker.take() {
             worker.shutdown().await?;
         }
 
         drop(self.data_dir_lock.take());
-        Ok(())
+        Ok(endpoint_result?)
     }
 }
 

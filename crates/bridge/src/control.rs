@@ -86,7 +86,7 @@ impl ControlClient {
     }
 
     pub fn discover_endpoint(&self) -> Result<EndpointMetadata, BridgeError> {
-        Ok(read_endpoint_checked(&self.paths.endpoint_file)?)
+        Ok(read_endpoint_checked(&self.paths)?)
     }
 
     async fn call_control<T: serde::de::DeserializeOwned>(
@@ -97,6 +97,12 @@ impl ControlClient {
         let mut reloaded_once = false;
         loop {
             let endpoint = self.discover_endpoint()?;
+            if endpoint.credential_revoked {
+                return Err(PlatformError::CredentialNotFound(
+                    "daemon credential is revoked".to_owned(),
+                )
+                .into());
+            }
             let (token, _) = self.credentials.load(Some(endpoint.credential_backend))?;
             let uri_path = format!("{}{}", endpoint.control_path, suffix);
 

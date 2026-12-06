@@ -343,7 +343,7 @@ fn refresh_discovery_and_token(
     credentials: &CredentialManager,
     cache: &Arc<Mutex<UpstreamSessionCache>>,
 ) -> Result<(EndpointMetadata, SecretToken), PlatformError> {
-    let endpoint = read_endpoint_checked(&config.paths.endpoint_file)?;
+    let endpoint = read_endpoint_checked(&config.paths)?;
     let (token, _) = credentials.load(Some(endpoint.credential_backend))?;
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     if guard

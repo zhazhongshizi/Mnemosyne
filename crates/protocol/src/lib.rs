@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Current schema version for `<runtime_dir>/endpoint.json` discovery metadata.
-pub const ENDPOINT_SCHEMA_VERSION: u32 = 1;
+pub const ENDPOINT_SCHEMA_VERSION: u32 = 2;
 
 /// Current major version of Mnemosyne's internal control & discovery protocol (ADR-002 §4.3).
 pub const CONTROL_PROTOCOL_MAJOR: u32 = 1;
@@ -95,6 +95,8 @@ pub struct EndpointMetadata {
     pub schema_version: u32,
     pub control_protocol_version: String,
     pub instance_id: Uuid,
+    /// Identity of the canonical local data directory, independent of the runtime base.
+    pub data_dir_id: String,
     /// Diagnostic PID only; singleton authority is strictly OS file locking (`DataDirLock`).
     pub pid: u32,
     pub http_addr: SocketAddr,
@@ -103,6 +105,8 @@ pub struct EndpointMetadata {
     pub started_at_unix_ms: u64,
     pub credential_backend: CredentialBackendKind,
     pub credential_generation: u64,
+    #[serde(default)]
+    pub credential_revoked: bool,
 }
 
 impl EndpointMetadata {
@@ -123,6 +127,16 @@ impl EndpointMetadata {
             });
         }
         let compat = check_version_compatibility(&self.control_protocol_version)?;
+        if self.data_dir_id.len() != 64
+            || !self
+                .data_dir_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(ProtocolError::InvalidMetadata(
+                "invalid data directory identity".to_owned(),
+            ));
+        }
         if self.http_addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
             return Err(ProtocolError::NonLoopbackEndpoint(self.http_addr));
         }

@@ -382,6 +382,7 @@ async fn stdio_thin_bridge_protocol_integrity_token_rotation_daemon_restart_and_
         "schema_version": ENDPOINT_SCHEMA_VERSION,
         "control_protocol_version": "2.0",
         "instance_id": Uuid::new_v4(),
+        "data_dir_id": paths.data_dir_id,
         "pid": 1,
         "http_addr": "127.0.0.1:49999",
         "mcp_path": "/mcp",
@@ -436,6 +437,7 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
         schema_version: ENDPOINT_SCHEMA_VERSION,
         control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
         instance_id: Uuid::new_v4(),
+        data_dir_id: paths.data_dir_id.clone(),
         pid: std::process::id(),
         http_addr: mock_addr,
         mcp_path: DEFAULT_MCP_PATH.to_owned(),
@@ -443,8 +445,9 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
         started_at_unix_ms: 1,
         credential_backend: backend,
         credential_generation: 1,
+        credential_revoked: false,
     };
-    write_endpoint_atomic(&paths.endpoint_file, &ep).expect("write endpoint");
+    write_endpoint_atomic(&paths, &ep).expect("write endpoint");
 
     let tools_call_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&tools_call_hits);

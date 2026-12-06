@@ -6,7 +6,7 @@ use mnemosyne_bridge::{ControlClient, LoopbackRequest, send_loopback_http_once};
 use mnemosyne_daemon::{DaemonConfig, DaemonError, RunningDaemon};
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, PlatformError, SecretToken, ensure_private_dir,
-    loosen_permissions_for_testing, write_endpoint_atomic,
+    loosen_permissions_for_testing, resolve_and_prepare_paths, write_endpoint_atomic,
 };
 use mnemosyne_protocol::{
     CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
@@ -37,12 +37,56 @@ impl Drop for TempDirGuard {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_runtime_base_keeps_discovery_credentials_and_cleanup_separate() {
+    let temp = TempDirGuard::new("shared-runtime");
+    let runtime = temp.0.join("runtime");
+    ensure_private_dir(&runtime).expect("shared runtime base");
+    let config = |name| DaemonConfig {
+        data_dir: Some(temp.0.join(name)),
+        runtime_dir: Some(runtime.clone()),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        ..DaemonConfig::default()
+    };
+    let (a, b) = tokio::join!(
+        RunningDaemon::start(config("a")),
+        RunningDaemon::start(config("b"))
+    );
+    let a = a.expect("start a");
+    let b = b.expect("start b");
+    let control_a = ControlClient::new(a.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    let control_b = ControlClient::new(b.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    assert_ne!(a.paths().endpoint_file, b.paths().endpoint_file);
+    assert_ne!(a.paths().secret_file, b.paths().secret_file);
+    assert_eq!(
+        control_a.status().await.unwrap().1.instance_id,
+        a.endpoint().instance_id
+    );
+    assert_eq!(
+        control_b.status().await.unwrap().1.instance_id,
+        b.endpoint().instance_id
+    );
+
+    let duplicate = DaemonConfig {
+        data_dir: Some(temp.0.join("a").join(".")),
+        ..config("a")
+    };
+    assert!(matches!(
+        RunningDaemon::start(duplicate).await,
+        Err(DaemonError::Platform(PlatformError::AlreadyLocked(_)))
+    ));
+    a.shutdown().await.unwrap();
+    assert_eq!(
+        control_b.status().await.unwrap().1.instance_id,
+        b.endpoint().instance_id
+    );
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_endpoint_takeover_singleton_enforcement_and_multi_datadir_isolation() {
     let temp = TempDirGuard::new("lifecycle");
     let dir_a = temp.0.join("dir_a");
-    let rt_a = dir_a.join("runtime");
-    ensure_private_dir(&dir_a).expect("dir_a");
-    ensure_private_dir(&rt_a).expect("rt_a");
+    let paths_a = resolve_and_prepare_paths(Some(&dir_a), None).expect("paths");
 
     // Seed a stale endpoint.json from a simulated crashed process (dead port, no OS lock held)
     let stale_id = Uuid::new_v4();
@@ -50,6 +94,7 @@ async fn stale_endpoint_takeover_singleton_enforcement_and_multi_datadir_isolati
         schema_version: ENDPOINT_SCHEMA_VERSION,
         control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
         instance_id: stale_id,
+        data_dir_id: paths_a.data_dir_id.clone(),
         pid: 999_999,
         http_addr: "127.0.0.1:9".parse().expect("addr"),
         mcp_path: DEFAULT_MCP_PATH.to_owned(),
@@ -57,8 +102,9 @@ async fn stale_endpoint_takeover_singleton_enforcement_and_multi_datadir_isolati
         started_at_unix_ms: 1,
         credential_backend: CredentialBackendKind::ProtectedSecretFile,
         credential_generation: 1,
+        credential_revoked: false,
     };
-    write_endpoint_atomic(&rt_a.join("endpoint.json"), &stale_ep).expect("seed stale endpoint");
+    write_endpoint_atomic(&paths_a, &stale_ep).expect("seed stale endpoint");
 
     // Start Daemon A -> must acquire OS lock, detect stale_id, overwrite endpoint.json, and serve
     let cfg_a = DaemonConfig {
@@ -292,6 +338,118 @@ async fn http_guards_token_rotation_and_revocation_enforced() {
     assert_eq!(err_after_revoke.code(), ErrorCode::Unauthenticated);
 
     daemon.shutdown().await.expect("shutdown");
+}
+
+async fn credential_post(
+    daemon: &RunningDaemon,
+    action: &str,
+    token: &SecretToken,
+) -> (u16, String) {
+    let res = send_loopback_http_once(LoopbackRequest {
+        addr: daemon.endpoint().http_addr,
+        method: Method::POST,
+        path: &format!("/control/v1/token/{action}"),
+        token,
+        mcp_protocol_version: None,
+        body: None,
+        connect_timeout: Duration::from_secs(1),
+        request_timeout: Duration::from_secs(2),
+    })
+    .await
+    .unwrap();
+    (res.status, String::from_utf8(res.body).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_generation_can_authorize_at_most_one_concurrent_credential_change() {
+    let temp = TempDirGuard::new("credential-race");
+    let daemon = RunningDaemon::start(DaemonConfig {
+        data_dir: Some(temp.0.join("d")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let credentials = CredentialManager::new(daemon.paths(), CredentialPolicy::ProtectedFileOnly);
+    let old = credentials.load(None).unwrap().0;
+    let (rotation, revocation) = tokio::join!(
+        credential_post(&daemon, "rotate", &old),
+        credential_post(&daemon, "revoke", &old)
+    );
+    assert_eq!(
+        [rotation.0, revocation.0]
+            .iter()
+            .filter(|&&s| s == 200)
+            .count(),
+        1
+    );
+    let endpoint = mnemosyne_platform::read_endpoint_checked(daemon.paths()).unwrap();
+    assert_eq!(endpoint.credential_generation, 2);
+    assert_eq!(endpoint.credential_revoked, revocation.0 == 200);
+    assert_eq!(credential_post(&daemon, "rotate", &old).await.0, 401);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credential_failures_distinguish_persistence_publication_and_revocation() {
+    let temp = TempDirGuard::new("credential-failure");
+    let config = DaemonConfig {
+        data_dir: Some(temp.0.join("d")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        ..DaemonConfig::default()
+    };
+    let daemon = RunningDaemon::start(config.clone()).await.unwrap();
+    let credentials = CredentialManager::new(daemon.paths(), CredentialPolicy::ProtectedFileOnly);
+    let old = credentials.load(None).unwrap().0;
+    let token_file = &daemon.paths().secret_file;
+    fs::remove_file(token_file).unwrap();
+    fs::create_dir(token_file).unwrap();
+    let (status, message) = credential_post(&daemon, "rotate", &old).await;
+    assert_eq!(status, 500);
+    assert!(message.contains("live generation unchanged"));
+    assert_eq!(
+        mnemosyne_platform::read_endpoint_checked(daemon.paths())
+            .unwrap()
+            .credential_generation,
+        1
+    );
+    fs::remove_dir(token_file).unwrap();
+
+    let endpoint_file = &daemon.paths().endpoint_file;
+    let discovery = fs::read(endpoint_file).unwrap();
+    fs::write(endpoint_file, "invalid discovery metadata").unwrap();
+    let (status, message) = credential_post(&daemon, "rotate", &old).await;
+    assert_eq!(status, 500);
+    assert!(message.contains("persisted and active; endpoint publication failed"));
+    assert_eq!(credential_post(&daemon, "rotate", &old).await.0, 401);
+    fs::write(endpoint_file, discovery).unwrap();
+    let active_token = credentials.load(None).unwrap().0;
+    fs::remove_file(token_file).unwrap();
+    fs::create_dir(token_file).unwrap();
+    let (status, message) = credential_post(&daemon, "revoke", &active_token).await;
+    assert_eq!(status, 500);
+    assert!(message.contains("revoked in memory; backend deletion failed"));
+    assert_eq!(
+        credential_post(&daemon, "rotate", &active_token).await.0,
+        401
+    );
+    assert!(
+        mnemosyne_platform::read_endpoint_checked(daemon.paths())
+            .unwrap()
+            .credential_revoked
+    );
+    fs::remove_dir(token_file).unwrap();
+    // Even if an inactive backend entry survives a failed deletion, boot persists and uses a fresh token.
+    mnemosyne_platform::write_private_file_atomic(token_file, active_token.as_hex_str().as_bytes())
+        .unwrap();
+    daemon.shutdown().await.unwrap();
+    let restarted = RunningDaemon::start(config).await.unwrap();
+    assert_eq!(
+        credential_post(&restarted, "rotate", &active_token).await.0,
+        401
+    );
+    assert_ne!(credentials.load(None).unwrap().0, active_token);
+    restarted.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

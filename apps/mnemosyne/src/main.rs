@@ -121,7 +121,7 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum TokenAction {
-    /// Atomically generate, store, and activate a new 256-bit bearer credential.
+    /// Rotate the daemon-managed 256-bit bearer credential.
     Rotate,
     /// Revoke and erase the active bearer credential immediately.
     Revoke,

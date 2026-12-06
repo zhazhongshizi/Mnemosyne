@@ -1,4 +1,4 @@
-use std::{env, fmt, fs, path::PathBuf};
+use std::{env, fmt, fs, io::ErrorKind, path::PathBuf};
 
 use mnemosyne_protocol::CredentialBackendKind;
 use subtle::ConstantTimeEq;
@@ -196,8 +196,6 @@ impl CredentialManager {
             }
             CredentialPolicy::AutoSafe => {
                 if self.write_os_keyring(token).is_ok() {
-                    // Remove any stale fallback file if OS keyring succeeded
-                    let _ = self.scrub_and_remove_file();
                     Ok(CredentialBackendKind::OsKeyring)
                 } else {
                     self.write_protected_file(token).map_err(|err| {
@@ -219,7 +217,10 @@ impl CredentialManager {
         &self,
         expected_backend: Option<CredentialBackendKind>,
     ) -> Result<(SecretToken, CredentialBackendKind), PlatformError> {
-        if let Some(raw_os) = env::var_os(ENV_AUTH_TOKEN_VAR) {
+        if (expected_backend.is_none()
+            || expected_backend == Some(CredentialBackendKind::EnvOverride))
+            && let Some(raw_os) = env::var_os(ENV_AUTH_TOKEN_VAR)
+        {
             let raw = raw_os.to_str().ok_or_else(|| {
                 PlatformError::InvalidCredentialFormat(
                     "MNEMOSYNE_AUTH_TOKEN contains non-UTF-8 bytes".to_owned(),
@@ -264,16 +265,52 @@ impl CredentialManager {
         }
     }
 
-    /// Revokes and deletes stored credentials across configured backends.
-    pub fn revoke(&self) -> Result<(), PlatformError> {
-        if matches!(
-            self.policy,
-            CredentialPolicy::AutoSafe | CredentialPolicy::OsKeyringOnly
-        ) && let Ok(entry) = keyring::Entry::new(&self.keyring_service, &self.keyring_account)
-        {
-            let _ = entry.delete_credential();
+    /// Replaces the credential in the backend selected at daemon startup.
+    pub fn rotate(&self, backend: CredentialBackendKind) -> Result<SecretToken, PlatformError> {
+        let token = SecretToken::generate()?;
+        match backend {
+            CredentialBackendKind::OsKeyring => self.write_os_keyring(&token)?,
+            CredentialBackendKind::ProtectedSecretFile => self.write_protected_file(&token)?,
+            CredentialBackendKind::EnvOverride => return Err(Self::external_credential()),
         }
-        self.scrub_and_remove_file()
+        Ok(token)
+    }
+
+    /// Deletes the active backend entry and propagates deletion failures.
+    pub fn revoke(&self, backend: CredentialBackendKind) -> Result<(), PlatformError> {
+        match backend {
+            CredentialBackendKind::OsKeyring => {
+                let entry = keyring::Entry::new(&self.keyring_service, &self.keyring_account)
+                    .map_err(|_| {
+                        PlatformError::InsecureCredentialStorage(
+                            "OS keyring unavailable for deletion".to_owned(),
+                        )
+                    })?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                    Err(_) => Err(PlatformError::InsecureCredentialStorage(
+                        "OS keyring deletion failed".to_owned(),
+                    )),
+                }
+            }
+            CredentialBackendKind::ProtectedSecretFile => {
+                match fs::remove_file(&self.secret_file) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(PlatformError::Io {
+                        context: "remove protected credential".to_owned(),
+                        detail: err.to_string(),
+                    }),
+                }
+            }
+            CredentialBackendKind::EnvOverride => Err(Self::external_credential()),
+        }
+    }
+
+    fn external_credential() -> PlatformError {
+        PlatformError::InvalidArgument(
+            "environment credentials must be managed by the caller".to_owned(),
+        )
     }
 
     fn write_os_keyring(&self, token: &SecretToken) -> Result<(), PlatformError> {
@@ -326,21 +363,5 @@ impl CredentialManager {
             PlatformError::InvalidCredentialFormat("credential file is not valid UTF-8".to_owned())
         })?;
         SecretToken::parse_hex(text)
-    }
-
-    fn scrub_and_remove_file(&self) -> Result<(), PlatformError> {
-        if self.secret_file.exists() {
-            if let Ok(sym) = fs::symlink_metadata(&self.secret_file)
-                && !sym.file_type().is_symlink()
-                && sym.is_file()
-            {
-                let _ = fs::write(&self.secret_file, [0_u8; 64]);
-            }
-            fs::remove_file(&self.secret_file).map_err(|e| PlatformError::Io {
-                context: format!("remove revoked secret file {}", self.secret_file.display()),
-                detail: e.to_string(),
-            })?;
-        }
-        Ok(())
     }
 }

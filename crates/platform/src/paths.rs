@@ -25,12 +25,11 @@ pub struct ResolvedPaths {
 }
 
 fn compute_data_dir_id(canonical_data_dir: &Path) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(canonical_data_dir.to_string_lossy().as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write;
+    use std::fmt::Write;
+
+    let digest = Sha256::digest(canonical_data_dir.as_os_str().as_encoded_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
@@ -39,12 +38,13 @@ fn compute_data_dir_id(canonical_data_dir: &Path) -> String {
 /// Resolves and initializes `data_dir` and the protected `runtime_dir` according to ADR-002 §3.
 ///
 /// - If `explicit_data_dir` is `None`, uses the OS user-local application data directory.
-/// - If `explicit_runtime_dir` is `Some`, strictly verifies/initializes that directory (failing closed
-///   with `PermissionTooBroad` if it already exists with insecure permissions/ACL).
+/// - If `explicit_runtime_dir` is `Some`, uses it as a private runtime base.
 /// - Otherwise:
 ///   - When `explicit_data_dir` is `None` on Unix, prefers `$XDG_RUNTIME_DIR/mnemosyne/<id>` if
 ///     `$XDG_RUNTIME_DIR` exists and passes `verify_private_dir`, falling back to `<data_dir>/runtime`.
-///   - Otherwise uses `<data_dir>/runtime` with owner-only `0700` / Protected User-Only DACL.
+///   - Otherwise uses `<data_dir>/runtime` as the private base.
+///
+/// The effective runtime directory is always the data identity's child of that base.
 pub fn resolve_and_prepare_paths(
     explicit_data_dir: Option<&Path>,
     explicit_runtime_dir: Option<&Path>,
@@ -68,30 +68,30 @@ pub fn resolve_and_prepare_paths(
     })?;
     let data_dir_id = compute_data_dir_id(&canonical_data);
 
-    let runtime_dir = match explicit_runtime_dir {
+    let runtime_base = match explicit_runtime_dir {
         Some(rt) => {
             if rt.as_os_str().is_empty() {
                 return Err(PlatformError::InvalidArgument(
                     "runtime_dir must not be empty".to_owned(),
                 ));
             }
-            ensure_private_dir(rt)?;
             rt.to_path_buf()
         }
-        None => {
-            resolve_default_runtime_dir(&raw_data_dir, explicit_data_dir.is_some(), &data_dir_id)?
-        }
+        None => resolve_default_runtime_base(&canonical_data, explicit_data_dir.is_some()),
     };
 
-    let lock_file = raw_data_dir.join("daemon.lock");
-    let db_file = raw_data_dir.join("mnemosyne.db");
+    ensure_private_dir(&runtime_base)?;
+    let runtime_dir = runtime_base.join(&data_dir_id);
+    ensure_private_dir(&runtime_dir)?;
+    let lock_file = canonical_data.join("daemon.lock");
+    let db_file = canonical_data.join("mnemosyne.db");
     let endpoint_file = runtime_dir.join("endpoint.json");
     let secret_file = runtime_dir.join("auth.token");
     let keyring_service = "mnemosyne-local-daemon".to_owned();
     let keyring_account = format!("instance-{data_dir_id}");
 
     Ok(ResolvedPaths {
-        data_dir: raw_data_dir,
+        data_dir: canonical_data,
         runtime_dir,
         lock_file,
         db_file,
@@ -103,32 +103,23 @@ pub fn resolve_and_prepare_paths(
     })
 }
 
-fn resolve_default_runtime_dir(
-    data_dir: &Path,
-    has_explicit_data_dir: bool,
-    data_dir_id: &str,
-) -> Result<PathBuf, PlatformError> {
+fn resolve_default_runtime_base(data_dir: &Path, has_explicit_data_dir: bool) -> PathBuf {
     #[cfg(unix)]
     if !has_explicit_data_dir && let Some(xdg) = env::var_os("XDG_RUNTIME_DIR") {
         let xdg_path = PathBuf::from(xdg);
         if !xdg_path.as_os_str().is_empty() && verify_private_dir(&xdg_path).is_ok() {
             let base = xdg_path.join("mnemosyne");
             if ensure_private_dir(&base).is_ok() {
-                let scoped = base.join(data_dir_id);
-                if ensure_private_dir(&scoped).is_ok() {
-                    return Ok(scoped);
-                }
+                return base;
             }
         }
     }
 
-    let _ = (has_explicit_data_dir, data_dir_id, env::consts::OS);
+    let _ = has_explicit_data_dir;
     #[cfg(not(unix))]
     let _ = verify_private_dir;
 
-    let fallback = data_dir.join("runtime");
-    ensure_private_dir(&fallback)?;
-    Ok(fallback)
+    data_dir.join("runtime")
 }
 
 fn default_os_user_data_dir() -> Result<PathBuf, PlatformError> {

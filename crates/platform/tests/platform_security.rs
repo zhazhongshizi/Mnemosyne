@@ -163,6 +163,7 @@ fn credential_file_and_runtime_dir_permission_and_acl_negative_tests() {
         schema_version: ENDPOINT_SCHEMA_VERSION,
         control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
         instance_id: Uuid::new_v4(),
+        data_dir_id: paths.data_dir_id.clone(),
         pid: 1,
         http_addr: "127.0.0.1:43210".parse().expect("socket addr"),
         mcp_path: DEFAULT_MCP_PATH.to_owned(),
@@ -170,8 +171,9 @@ fn credential_file_and_runtime_dir_permission_and_acl_negative_tests() {
         started_at_unix_ms: 100,
         credential_backend: backend,
         credential_generation: 1,
+        credential_revoked: false,
     };
-    write_endpoint_atomic(&paths.endpoint_file, &ep).expect("write endpoint");
+    write_endpoint_atomic(&paths, &ep).expect("write endpoint");
     let ep_raw = fs::read_to_string(&paths.endpoint_file).expect("read raw endpoint");
     assert!(
         !ep_raw.contains(token.as_hex_str()),
@@ -195,12 +197,12 @@ fn credential_file_and_runtime_dir_permission_and_acl_negative_tests() {
     );
 
     // Revoke cleans up the file
-    creds.revoke().expect("revoke secret file");
+    creds.revoke(backend).expect("revoke secret file");
     assert!(!paths.secret_file.exists());
 
     // NEGATIVE TEST 2: Loosen permissions/ACL on `runtime_dir` (`0755` on Unix / `Everyone` ACE on Windows)
     loosen_permissions_for_testing(&paths.runtime_dir, true).expect("loosen runtime dir");
-    let bad_dir_read = read_endpoint_checked(&paths.endpoint_file)
+    let bad_dir_read = read_endpoint_checked(&paths)
         .expect_err("endpoint inside insecure runtime_dir must be rejected");
     assert!(matches!(
         bad_dir_read,
@@ -236,7 +238,9 @@ fn credential_rotation_revocation_and_optional_os_keyring_roundtrip() {
         .load(Some(CredentialBackendKind::ProtectedSecretFile))
         .expect("load t2");
     assert_eq!(loaded_t2, t2);
-    file_mgr.revoke().expect("revoke");
+    file_mgr
+        .revoke(CredentialBackendKind::ProtectedSecretFile)
+        .expect("revoke");
     assert!(matches!(
         file_mgr.load(Some(CredentialBackendKind::ProtectedSecretFile)),
         Err(PlatformError::CredentialNotFound(_))
@@ -245,16 +249,16 @@ fn credential_rotation_revocation_and_optional_os_keyring_roundtrip() {
     // 3. AutoSafe policy succeeds on every platform (either OS keyring or verified 0600/DACL file)
     // Always revoke at end so no test entry remains in host keyring!
     let auto_mgr = CredentialManager::new(&paths, CredentialPolicy::AutoSafe);
-    struct RevokeGuard(CredentialManager);
+    struct RevokeGuard(CredentialManager, CredentialBackendKind);
     impl Drop for RevokeGuard {
         fn drop(&mut self) {
-            let _ = self.0.revoke();
+            let _ = self.0.revoke(self.1);
         }
     }
-    let cleanup = RevokeGuard(auto_mgr.clone());
     let (auto_tok, chosen_backend) = auto_mgr
         .initialize_or_rotate(true)
         .expect("AutoSafe credential init must succeed");
+    let cleanup = RevokeGuard(auto_mgr.clone(), chosen_backend);
     let (auto_loaded, _) = auto_mgr
         .load(Some(chosen_backend))
         .expect("AutoSafe credential load must succeed");
