@@ -1,7 +1,43 @@
 # ADR-002 · 单服务与本地传输
 
-**状态** proposed。多个客户端要访问同一进程，厂商会话 ID 和 MCP 会话 ID 都不适合作为服务身份。
+- **状态**：`accepted`（2026-12-06 负责人批准）
 
-**候选与决定** 优先同一 IPv4 loopback 上的 Streamable HTTP，通过调用同一只读工具比较启动时生成的 UUID。HTTP 由官方 rmcp 协商版本和处理消息，使用无会话状态的 JSON 响应。stdio 只在客户端能力需要时作为薄桥接入同一服务；每客户端独立启动有业务状态的 daemon 会造成数据分裂。探针不打开数据库，端口由 OS 分配。
+## 背景与约束
 
-**后果与验证** 端口、实例 UUID 和认证凭据各有用途。UUID 能验证同一运行实例，不能作为认证或未来的项目主键。重启后需要重新取得端点。生产版本需先设计每数据目录的单例锁、受保护的端点发现、令牌轮换和异常退出恢复；Phase 0 不据探针宣称这些能力。WSL2 优先在同一 OS 内运行，跨边界需有受保护的网络路由，不能让两个系统直接写同一数据库。[MCP 传输](https://modelcontextprotocol.io/specification/latest/basic/transports) · [Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)
+同一台机器上的多个客户端（Codex CLI/App、Antigravity CLI/App、Mnemosyne CLI 及后续可选 GUI）必须访问同一个逻辑记忆服务，防止多写者损坏或分裂本地数据。厂商会话 ID、MCP 会话 ID 与动态分配端口均不适合作为持久服务或项目身份。
+
+同时，不同客户端对本地传输与凭据注入的支持存在差异（参见 [ADR-006](006-security.md)）：部分客户端支持环境变量注入的 Streamable HTTP，部分客户端仅支持 `stdio` 或在 HTTP 配置中会导致静态令牌明文落盘；WSL2 默认 NAT 模式下亦无法直接连通 Windows 宿主 `127.0.0.1`。
+
+## 候选方案
+
+1. 每个客户端按需启动各自持有业务状态并直接读写 SQLite 的独立进程（存在多进程并发写冲突、WAL 锁竞争、权限状态不一致与跨 OS 损坏风险）。
+2. 每个数据目录维持唯一持有 OS 单例锁的本地 Daemon，默认仅在 `127.0.0.1` 提供受认证的 Streamable HTTP，并由无状态的 `mnemosyne mcp` `stdio` 薄桥按需转发与注入凭据（推荐）。
+
+## 决定
+
+1. **单逻辑 Daemon 与强单例控制**：
+   - 每个数据目录在任意时刻**只能存在一个持有有效单例锁的 Daemon**，Daemon 是 SQLite 数据库唯一的业务读写服务入口。
+   - **严禁仅依靠 PID 文件实现单例控制**（PID 文件易受进程崩溃残留与操作系统 PID 复用影响）。单例控制必须通过 `crates/platform` 封装 OS 内核级排他文件锁（Windows `LockFileEx`、Unix `flock`/`fcntl` 锁文件）实现，PID 与实例 UUID 仅作为锁持有期间的诊断与校验元数据。
+2. **默认环回监听与双标准传输**：
+   - **不扩大默认网络监听范围**：Daemon 默认仅绑定本机 IPv4 loopback（`127.0.0.1`），强制恒时 Bearer 校验、严格 `Host` 白名单与拒绝任意 `Origin`，禁止自动监听 `0.0.0.0`/非环回网卡或自动改动系统防火墙与 `.wslconfig`。
+   - **Streamable HTTP**：由锁定版本的官方 Rust SDK `rmcp` 处理协议协商与消息承载，适合支持安全环境变量凭据注入的本地客户端与控制接口。
+   - **`mnemosyne mcp` `stdio` 薄桥**：只承担本地协议转发与必要的凭据读取/注入，**不持有任何业务状态，严禁直接打开或访问 SQLite 数据库**。
+3. **受保护的端点发现**：
+   - 端点发现信息（监听地址、运行实例 UUID、内部协议/元数据 schema 版本、启动时间戳）必须存储于**受保护的用户专属运行时目录**：Unix 下优先 `$XDG_RUNTIME_DIR/mnemosyne/`（不可用时回退至数据目录下受保护运行时子目录），强制目录权限 `0700`、文件权限 `0600`；Windows 下置于用户专属本机 AppData 运行时目录并校验当前用户独占 ACL。
+   - 端点文件采用“临时文件写入 + 原子重命名”更新，且**不得包含明文认证令牌**；认证令牌按 [ADR-006](006-security.md) 独立保存在 OS 安全凭据存储或受保护秘密文件中。
+4. **进程异常退出、失效端点、重连、协议版本兼容与凭据轮换**：
+   - **异常退出与失效端点清理**：Daemon 崩溃或被强制终止（如 `SIGKILL` / `TerminateProcess`）时，OS 内核自动释放排他文件锁，但旧端点发现文件可能残留。客户端或薄桥读取端点后须执行短超时健康与实例 UUID 校验；当连接失败时，唯有成功取得该数据目录排他单例锁的新 Daemon 实例才允许原子覆盖失效端点并执行存储恢复，未取得单例锁的进程严禁删除端点文件或操作数据库。
+   - **有界重连策略**：`mnemosyne mcp` 薄桥与 CLI 在遇到瞬时断连或 Daemon 重启时，执行有界指数退避重连（设明确重试上限与单次/总超时，禁止无间隔死循环重试）。每次重连必须重新读取受保护运行时目录中的最新端点发现文件，核验新实例 UUID 与协议版本，并按规范重建上游连接握手，不沿用缓存的失效端口。
+   - **协议版本兼容**：明确分离 MCP 传输协议版本（由 `rmcp` 按规范协商）与 Mnemosyne 内部控制/端点元数据版本（端点文件及健康握手显式声明版本号）。次版本变更保持向后兼容；主版本不兼容时由薄桥或服务端立即快速失败并返回 `UNSUPPORTED` 及明确的组件升级提示，禁止静默降级解析未知格式。
+   - **凭据轮换策略**：Daemon 支持重启轮换与显式管理命令触发的认证令牌轮换。新令牌先写入 [ADR-006](006-security.md) 定义的受保护凭据存储，切换生效后旧令牌失效（仅允许极短在途请求排水窗口）。`mnemosyne mcp` 薄桥收到 `401` 或检测到服务端实例 UUID 变化时，允许从安全凭据存储重读一次最新令牌并重试；若仍失败则立即终止并返回 `UNAUTHENTICATED`，防止认证重试风暴。
+5. **WSL2 跨环境通信一致性**：
+   - 与 [ADR-006](006-security.md) 完全保持一致：优先采用同环境运行（纯 Windows 或纯 WSL2 独立 Daemon）；当需要从 WSL2 访问 Windows 宿主同一 Daemon 时，优先采用 **WSL2 Interop `stdio` 薄桥（`mnemosyne.exe mcp`）**，借助宿主网络命名空间直连宿主 `127.0.0.1` 并读取 Windows 凭据存储，严禁跨 OS 直接共用同一 SQLite WAL 文件。
+
+## 待验证条件与后果
+
+- **Phase 0 已验证范围**：无状态探针已验证同一 `127.0.0.1` Streamable HTTP 实例可被多个官方/测试客户端共享访问并返回一致实例 UUID，且 `401`/`403`/`405`/`413` 边界有效（[MCP 传输规范](https://modelcontextprotocol.io/specification/latest/basic/transports) · [Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)）。
+- **Phase 1 必须实测验证的条件**：
+  1. Windows、Linux、macOS 三平台下排他文件锁在并发启动竞争与进程强杀（非正常退出）后的自动释放与陈旧端点安全接管。
+  2. 受保护运行时目录权限（Unix `0700`/`0600`、Windows 当前用户 ACL）的创建校验及权限过宽时的拒绝启动负向测试。
+  3. `mnemosyne mcp` 薄桥在 Daemon 重启、端口变更、协议主版本不匹配及令牌轮换场景下的有界重连与快速失败行为。
+  4. HTTP/1.1 header 读取超时、TCP 并发连接上限及 WSL2 Interop `mnemosyne.exe mcp` 端到端转发实测。

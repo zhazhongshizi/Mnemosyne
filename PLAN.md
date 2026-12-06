@@ -1,7 +1,7 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
-> 版本：v0.1 / 架构基线草案 · 2026-12-06  
-> 状态：待项目负责人确认；本文是设计与验收计划，不代表任何功能已经实现。  
+> 版本：v0.1 / 架构基线 · 2026-12-06  
+> 状态：Phase 0 七份架构决策已审定（其中 [ADR-003](docs/adr/003-storage.md) 驱动与分词选型为有条件批准，待 Phase 1 初始子阶段验证锁定；总表见 [docs/adr/README.md](docs/adr/README.md)）；Phase 1–5 仍为设计与验收计划，不代表后续阶段功能已经实现。  
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
 ## 1. 项目定义
@@ -74,11 +74,11 @@ flowchart TB
 
 ### 3.1 部署及通信
 
-- 单用户、单数据目录、单逻辑 Daemon；同一机器上的多个客户端访问同一服务。Daemon 是数据库唯一业务写入入口，CLI、GUI、插件不得直接修改 DB。
-- 首选本机 Streamable HTTP MCP；客户端只支持 stdio 时，启动 `mnemosyne mcp` 作为薄代理，经本地受认证通道连接同一个 Daemon。不要为每个 stdio 实例创建独立数据库。具体 HTTP/stdio 组合在 Phase 0 做最小兼容性验证。
+- 单用户、单数据目录、单逻辑 Daemon；每个数据目录仅允许一个持有有效 OS 单例锁（禁止仅依赖 PID 文件）的 Daemon 运行，端点发现信息存入受保护运行时目录（见 [ADR-002](docs/adr/002-transport.md)）。同一机器上的多个客户端访问同一服务；Daemon 是数据库唯一业务读写入口，CLI、GUI、插件与薄桥不得直接打开或修改 DB。
+- 保留本机 `127.0.0.1` Streamable HTTP MCP 与 `mnemosyne mcp` `stdio` 薄桥双标准接入（见 [ADR-002](docs/adr/002-transport.md)、[ADR-006](docs/adr/006-security.md)）：客户端只支持 `stdio`、避免在配置文件中写入静态明文令牌，或跨 WSL2 边界访问宿主时，启动无状态 `mnemosyne mcp` 薄桥经受认证通道连接同一个 Daemon，不持有业务状态、不为每个 `stdio` 实例创建独立数据库。
 - 本地控制 API 与 MCP 工具共享领域服务和授权逻辑；不要复制业务实现。API 仅在需要时提供，MVP 可先让 CLI 走同一传输层。
-- 默认仅监听 loopback；认证、Host/Origin 校验、请求限制、超时、日志脱敏、禁止宽松 CORS。MCP 版本按所选 SDK 协商，不硬编码未经验证的协议头或旧会话语义。认证不可因使用 localhost 而省略。
-- WSL2 不假设 localhost 一定互通；优先同环境运行。跨环境共享时由用户显式配置受保护端点，记录网络模式、路径映射及防火墙要求。禁止自动监听所有网卡。不同 OS 不得通过网络文件系统或 `/mnt/c` 直接同时写同一个 SQLite WAL 数据库。
+- 默认仅监听 loopback（不扩大默认网络监听范围）；认证、Host/Origin 校验、请求限制、超时、日志脱敏、禁止宽松 CORS。MCP 版本按所选 SDK 协商，不硬编码未经验证的协议头或旧会话语义。认证不可因使用 localhost 而省略。
+- WSL2 不假设 localhost 一定互通；优先同环境运行。需要跨环境共享 Windows 宿主 Daemon 时，优先通过 WSL2 Interop 调用宿主原生 `stdio` 薄桥（`mnemosyne.exe mcp`），并在 PAL 边界维护显式工作区映射（见 [ADR-002](docs/adr/002-transport.md)、[ADR-006](docs/adr/006-security.md)）。禁止自动监听所有网卡、自动改写防火墙或 `.wslconfig`。不同 OS 不得通过网络文件系统或 `/mnt/c` 直接同时写同一个 SQLite WAL 数据库。
 - 系统托盘、自启动、后台服务管理与 Native IPC（Unix socket / Windows named pipe）是可选优化，不能成为核心工作流的前置条件。
 
 ### 3.2 平台抽象层（PAL）
@@ -175,7 +175,7 @@ mnemosyne/
 | messages（Phase 4） | id, project_id, sender, recipient, task_ref, body, ack_at, created_at |
 | embedding_indices（Phase 3） | revision_id, provider, model/version, dimension, normalization, vector, status |
 
-所有 ID 由服务生成（UUID 等）；时间以 UTC 保存、本地显示；每次写操作明确 project scope；对修改、消息发送、任务创建提供 idempotency key 或等效机制。并发更新用 expected_revision + 事务，失败返回冲突，不覆盖另一 Agent 的修改。逻辑删除、历史清除及物理数据删除策略在 Phase 1 确立；FTS、向量、日志、备份的相关数据必须有一致的清理机制，不能只隐藏 UI。
+所有权威 ID 由服务生成（严格区分 `project_id`、`workspace_id`、`memory_id`、`principal_id`、`agent_id`、`session_id` 与单调递增 `revision`，禁止将路径、目录名、Git remote 或厂商会话 ID 直接作为全局项目身份，见 [ADR-004](docs/adr/004-identity.md)）；时间以 UTC 保存、本地显示；每次写操作明确 project scope；对修改、消息发送、任务创建提供带复合作用域、有效期与请求内容冲突校验的 `idempotency_key`。并发更新用 `expected_revision` + 单事务原子保证，失败返回冲突，不覆盖另一 Agent 的修改。归档、逻辑删除与管理级彻底清除（Purge）的权限及修订、FTS/向量索引、审计日志 tombstone 与离线备份保留边界按 [ADR-004](docs/adr/004-identity.md) 执行，不能只隐藏 UI。
 
 ### 5.3 检索与上下文构建
 
@@ -277,13 +277,15 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 阶段 | 实现内容 | 退出条件（Gate） |
 |---|---|---|
 | 0：架构与兼容性验证 | ADR、Rust Workspace、三平台 CI、MCP 最小 server、两客户端探针、平台矩阵、最小安全模型 | 三个 Tier 1 原生 runner 编译并运行 smoke test；记录客户端版本、传输、认证、规则加载、安装及缺失能力；确认一个可用的 App/CLI 接入路径，不以猜测作为架构依据 |
-| 1：共享记忆 MVP | 单 Daemon、CLI、SQLite 迁移/备份、项目注册、FTS/精确检索、读写修订、checkpoint、两边插件/手动接入、基本审计 | Codex 写→AGY 新会话读→AGY 写→Codex 新会话读；重启仍可恢复；并发冲突不丢写；项目隔离、认证、删除/备份恢复测试通过；三平台 CI 绿；App/CLI 真实接入结果有证据 |
+| 1：共享记忆 MVP | 初始子阶段先完成 [ADR-003](docs/adr/003-storage.md) 存储与多语种/代码检索验证门禁；随后实现单 Daemon、CLI、SQLite 迁移/热备、项目与工作区注册、FTS/精确检索、读写修订、checkpoint、两边插件/薄桥接入、基本审计 | 初始存储与 6 类语料检索评测通过；Codex 写→AGY 新会话读→AGY 写→Codex 新会话读；重启仍可恢复；并发冲突不丢写；项目隔离、认证、归档/清除与备份恢复测试通过；三平台 CI 绿；App/CLI 真实接入结果有证据 |
 | 2：自动工作记忆 | 可用 Hooks、显式交接 Skill、去重、过期、检查点策略、导出清理 | 有 Hook 时自动保存；无 Hook 时手动流程完整；不无限注入记忆；旧记录可归档/修订；重启与压缩场景按实测支持能力验收 |
 | 3：语义检索 | provider 接口、CPU/FTS fallback、可选 Intel NPU、索引迁移、融合检索 | 无加速设备正常工作；索引可重建；不同模型索引不混用；固定中英文/代码检索样本有可复现基线与质量报告；加速后端分别标记实测平台 |
 | 4：多 Agent 协作 | task/message API、租约、适配器、官方 Headless/ACP/App Server、隔离 worktree、取消 | 一条可复现跨厂商委派与审查；崩溃、重复投递、租约失效、超时、取消、不支持能力均有测试；无自动未授权合并；核心记忆独立于适配器 |
 | 5：管理与发行 | 可选 Tauri、诊断、安装/升级/卸载、签名、发布包与文档 | Tier 1 真机安装、升级、保留数据/卸载测试；CLI 与 GUI 权限一致；明确列出 Tier 2 未验证项 |
 
 ### 11.1 Phase 0 决策记录（ADR）
+
+完整决策与状态总表见 [docs/adr/README.md](docs/adr/README.md)：
 
 - ADR-001：平台矩阵、最低 OS/工具链、原生 runner、分发边界。
 - ADR-002：单 Daemon、传输、stdio 代理、认证、WSL 互操作。

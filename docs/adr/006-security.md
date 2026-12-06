@@ -30,4 +30,4 @@
 
 - Antigravity 等客户端在 Phase 1 可通过 `mnemosyne mcp` 接入，彻底消除 `mcp_config.json` 明文静态令牌风险，同时保留 HTTP 直连能力供支持环境变量注入的客户端使用。
 - 生产 Daemon 在 Phase 1 仍需补齐 HTTP/1.1 header 读取超时、TCP 连接上限及结构化脱敏审计日志（见 [威胁模型](../security.md)）。
-- 详细传输协议、单例锁与端点发现机制仍待 ADR-002 审定。
+- 详细传输协议、每数据目录单例锁、受保护端点发现、断线重连与凭据轮换机制见已批准的 [ADR-002](002-transport.md)。
