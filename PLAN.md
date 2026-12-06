@@ -1,7 +1,7 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
-> 版本：v0.1 / 架构基线 · 2026-12-06  
-> 状态：全部七份架构决策（[ADR-001～ADR-007](docs/adr/README.md)）均已正式批准（`accepted`），其中 [ADR-003](docs/adr/003-storage.md) 已随 [Phase 1A 验收](docs/phase-1a.md) 正式锁定 `rusqlite 0.43` + `bundled` SQLite `3.54.1` 与 `FTS5 trigram` 混合回退选型；当前正在推进 Phase 1B（Daemon & Transport），后续阶段仍为计划，不代表尚未开发的功能已经实现。  
+> 版本：v0.2 / 阶段路线更新 · 2026-12-06  
+> 状态：全部七份架构决策（[ADR-001～ADR-007](docs/adr/README.md)）均已正式批准（`accepted`），其中 [ADR-003](docs/adr/003-storage.md) 已随 [Phase 1A 验收](docs/phase-1a.md) 正式锁定 `rusqlite 0.43` + `bundled` SQLite `3.54.1` 与 `FTS5 trigram` 混合回退选型；Phase 0、1A、1B 和 1B.1 已完成基础设施验收；最终基线 `5d0f8e89112ac5911ec1acb139a70fa06bd90c48`（[CI Run 47652103014](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47652103014)，三平台原生及依赖审计 4/4 通过）。据负责人转达的 Astra 最终增量复核，Phase 1C 合成数据开发为 CONDITIONAL GO，待负责人明确启动；真实记忆数据仍为 NO-GO。后续阶段均为计划，不代表功能已实现。  
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
 ## 1. 项目定义
@@ -203,7 +203,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | memory_write | 1 | project_id, kind, title, content, evidence?, idempotency_key；新增 |
 | memory_update | 1 | project_id, memory_id, expected_revision, patch, reason；生成修订 |
 | session_checkpoint | 1 | project_id, session/task_ref, completed, remaining, blockers, evidence, git_sha?；检查点 |
-| memory_list / memory_archive | 2 | 列举或归档；删除/导出由授权管理接口处理 |
+| memory_list / memory_archive | 1C.3 | 列举或归档；删除由授权入口处理，导出与自动清理策略在 Phase 2 完善 |
 | task_create | 4 | project_id, objective, acceptance, target_capabilities, idempotency_key |
 | task_claim / task_heartbeat | 4 | task_id, revision/lease_token；领取与续租 |
 | task_complete / task_fail | 4 | task_id, lease_token, evidence/artifacts 或 reason |
@@ -277,13 +277,60 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 阶段 | 实现内容 | 退出条件（Gate） |
 |---|---|---|
 | 0：架构与兼容性验证 | ADR、Rust Workspace、三平台 CI、MCP 最小 server、两客户端探针、平台矩阵、最小安全模型 | 三个 Tier 1 原生 runner 编译并运行 smoke test；记录客户端版本、传输、认证、规则加载、安装及缺失能力；确认一个可用的 App/CLI 接入路径，不以猜测作为架构依据 |
-| 1：共享记忆 MVP | **1A（已完成）**：[ADR-003](docs/adr/003-storage.md) 存储与 6 类语料检索验证；**1B**：单 Daemon（OS 单例锁、受保护端点发现、安全通信层、跨平台凭据管理）、CLI、`mnemosyne mcp` `stdio` 薄桥与 WSL2 Interop 验证；**1C**：项目与工作区注册、带隔离/超时/限额的检索、记忆读写修订、checkpoint、管理级 Purge、双端插件接入与审计 | 1A 存储与 6 类语料检索评测通过；1B 单例锁、权限/ACL、慢连接/并发防护、凭据轮换、薄桥恢复与三平台 CI 通过；1C Codex 写→AGY 新会话读→AGY 写→Codex 新会话读、重启恢复、并发 CAS 冲突、项目隔离与备份恢复测试通过 |
+| 1：共享记忆 MVP | 1A 存储验证；1B Daemon 与通信；1B.1 基础设施加固；1C.1 身份与授权；1C.2 记忆事务；1C.3 检索与生命周期；1D 双客户端接入；1E 最终安全验收与自举（详见下节） | 逐子阶段验收；权限隔离、原子写入、检索与恢复通过后，以合成数据完成 Codex ↔ AGY 跨会话闭环；真实数据接入须另经专项门禁与负责人批准 |
 | 2：自动工作记忆 | 可用 Hooks、显式交接 Skill、去重、过期、检查点策略、导出清理 | 有 Hook 时自动保存；无 Hook 时手动流程完整；不无限注入记忆；旧记录可归档/修订；重启与压缩场景按实测支持能力验收 |
 | 3：语义检索 | provider 接口、CPU/FTS fallback、可选 Intel NPU、索引迁移、融合检索 | 无加速设备正常工作；索引可重建；不同模型索引不混用；固定中英文/代码检索样本有可复现基线与质量报告；加速后端分别标记实测平台 |
 | 4：多 Agent 协作 | task/message API、租约、适配器、官方 Headless/ACP/App Server、隔离 worktree、取消 | 一条可复现跨厂商委派与审查；崩溃、重复投递、租约失效、超时、取消、不支持能力均有测试；无自动未授权合并；核心记忆独立于适配器 |
 | 5：管理与发行 | 可选 Tauri、诊断、安装/升级/卸载、签名、发布包与文档 | Tier 1 真机安装、升级、保留数据/卸载测试；CLI 与 GUI 权限一致；明确列出 Tier 2 未验证项 |
 
-**Phase 1B.1** 位于 Phase 1B 与 1C 之间，针对本地实例、凭据、传输和 SQLite 生命周期加固。以 [实施与验收记录](docs/phase-1b-hardening.md)及[独立审查](docs/phase-1b-review.md)为依据。进入 1C 须另经独立复核和项目负责人批准，并满足[安全准入契约](docs/security.md#phase-1c-准入契约)。
+### 11.0 Phase 1 子阶段执行路线（2026-12-06 更新）
+
+本节细化原 Phase 1 范围与门禁，不新增 Phase 2–5 功能，不变更已批准 ADR。阶段结束须记录实际测试、被测提交 SHA、CI Run/Job ID、PASS / FAIL / NOT RUN / DEFERRED 和剩余风险；独立复核优先审查上次基线后的增量。不得自行跨越负责人审批门禁。
+
+| 子阶段 | 状态 | 目标与退出条件 |
+|---|---|---|
+| 1A · Storage Feasibility | 已验收 | [存储与六类语料检索验证](docs/phase-1a.md)；锁定 ADR-003 选型 |
+| 1B · Daemon & Transport | 已验收（可信本机基础设施） | [Daemon、PAL、认证、stdio 薄桥与 WSL2 Interop](docs/phase-1b.md) |
+| 1B.1 · Infrastructure Hardening | 已验收 | [实施与验收记录](docs/phase-1b-hardening.md)、[原始独立审查](docs/phase-1b-review.md)；最终基线 `5d0f8e8`，[CI Run 47652103014](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47652103014) 4/4 通过；最终增量审查由负责人转达，报告尚待纳入版本管理 |
+| 1C.1 · Identity & Authorization | 待启动（合成数据 CONDITIONAL GO） | 项目/工作区、主体、凭据、项目授权与越权测试；独立权限复核通过后方可进入 1C.2 |
+| 1C.2 · Memory Transactions | 计划 | 记忆 CRUD、修订、CAS、幂等、事务及审计；并发、故障与重启一致性验证通过 |
+| 1C.3 · Retrieval & Memory Lifecycle | 计划 | 项目隔离检索、证据可信边界、归档、软删除与管理级 Purge；负向测试与资源预算通过 |
+| 1D · Dual-client Integration | 计划 | 两个官方客户端使用不同普通 Agent 凭据，在隔离合成项目中双向读写、手动 checkpoint、跨会话交接、重启恢复与取消验收 |
+| 1E · Security Acceptance & Self-hosting | 计划 | 独立安全与数据一致性复核、真实数据门禁审定、经负责人授权后以 Mnemosyne 辅助自身开发；门禁未通过只能使用合成数据 |
+
+#### Phase 1B.1 收尾与未关闭风险
+
+Astra 最终复核范围为 `fd14b7a → 5d0f8e8`。据负责人转达：macOS 备份规范路径修复（保留 NOFOLLOW）、撤销唯一管理凭据后的真实 CLI 优雅停机与再次启动、Storage 单包三平台构建均 VERIFIED；损坏端点恢复为 PARTIAL、不阻塞合成数据开发。损坏记录仍可解析出不兼容协议主版本时，可能隔离后继续启动而非按契约拒绝；在 1C.1 开始时核实源码、最小修复并增加回归，不重开全量加固阶段。保留原始审查与加固报告；本地 `docs/phase-1b-hardening-review.md` 在下一次开发时检查并按原文纳入 Git，缺失则记录，不伪造证据。
+
+M1b 完整路径 TOCTOU、真实官方客户端取消、断电恢复及其他未验文件系统组合仍未验证；不得将原生 CI、进程强杀、合成对端取消或路径转换当作这些风险已解决的证据。接入真实数据前遵守[安全准入契约](docs/security.md#phase-1c-准入契约)。
+
+#### Phase 1C.1 · Identity & Authorization
+
+- 先实现受控管理员注册项目与工作区，区分服务端生成的 project_id、workspace_id、principal_id、agent_id、session_id；路径、Git remote、cwd、外部会话 ID 不授予权限。显式关联多工作区、Worktree 与 WSL2 路径；在三平台验证规范化、重复与冲突。
+- 管理凭据与普通 Agent 凭据分离；Agent 凭据可受控签发、撤销及失效，验证记录不得保存可直接认证的明文；交付与保存符合 ADR-006，不在 argv、日志、端点文件或 Git 中泄露。薄桥不得回退至管理员凭据。
+- HTTP 与 stdio 共用服务端授权入口：认证 principal_id → 项目 grant → scope → 目标 project_id；未认证 401，已认证越权 403，避免项目存在性泄露。普通 Agent 不得关闭 Daemon、创建项目、修改授权、轮换其他凭据或 Purge。普通凭据撤销不应停止 Daemon；管理凭据撤销保持 1B.1 契约。明确在途请求及重启后的失效语义，同一 OS 用户的逻辑授权不等于 OS 级隔离。
+- 通过 StorageWorker 的版本化迁移建立最小项目、工作区、主体、凭据验证、授权及脱敏审计模型，保留外键、唯一性、备份身份与迁移兼容检查。仅开放验证授权所需的受控最小接口；不实现记忆 CRUD 或检索。
+- 门禁：两个合成项目 A/B、不同 Agent 主体、管理员、读/写 scope、无授权及撤销凭据的正负向测试；验证伪造身份/路径、跨项目访问、管理接口、重连缓存、重启、并发撤销以及 HTTP/stdio 一致性。保持旧数据库迁移与全部前置回归通过；三平台原生 CI、Storage 独立构建及依赖审计通过，交付 `docs/phase-1c1.md` 并独立复核。
+
+#### Phase 1C.2 · Memory Transactions
+
+- 在已验收授权入口下实现记忆 CRUD、服务端 memory_id、单调 revision、历史修订及最小审计；记忆内容始终为不可信数据，记录来源与验证状态，不自动认可 Agent 自述。
+- 每个写入在单一 SQLite 事务内完成权限校验所需的一致性控制、expected_revision CAS、内容/修订、必要索引一致性、审计及幂等回执；检索索引若尚未启用，明确迁移与构建门禁，不暴露部分实现的查询。幂等键包含项目、主体、操作与键，记录请求摘要和有效期；同键同参返回原结果，同键异参冲突。
+- 已发送后断连、超时或取消的结果可能未知；调用者显式查询或使用同一键重试，传输层不自动重放。已提交事务不因取消而伪造回滚。
+- 门禁：原子 CAS 竞争仅一方成功、幂等重试、异参冲突、权限变化与写入竞态、故障回滚、提交后断连与重启恢复，覆盖所有写入入口。三平台 CI、独立构建及审计通过；交付 `docs/phase-1c2.md`，独立复核后进入 1C.3。
+
+#### Phase 1C.3 · Retrieval & Memory Lifecycle
+
+- 按 ADR-003 实现 FTS5 trigram 主索引与参数化转义短词精确子串回退；在查询和候选集合中强制限定授权项目、有效状态、执行时间、并发、结果数和上下文预算。索引维护与记忆变更保持事务一致性。
+- 来源与验证状态独立，验证由授权及实际证据支持；项目上下文和手动 checkpoint 提供给 1D，自动 Hook 留至 Phase 2。
+- 明确归档、软删除、修订历史和管理级 Purge 的不同语义；Purge 只允许本机管理员明确确认，事务内清除正文、修订、索引和内部副本，保留无正文的脱敏 tombstone。旧备份恢复可能重新带回内容；不得承诺擦除外部备份或物理介质。真实恢复仍受独立准入限制。
+- 门禁：六类语料检索回归、短词转义、跨项目/状态隔离、预算与负向注入、索引重建、归档/删除/Purge 及合成数据备份恢复一致性。三平台 CI、独立构建及审计通过；交付 `docs/phase-1c3.md`，独立复核后进入 1D。
+
+#### Phase 1D / 1E · 集成与自举门禁
+
+1D 使用官方 Codex 与 Antigravity 实际版本、独立普通 Agent 凭据和隔离合成项目完成第 11.2 节闭环，记录 OS、客户端形态、传输、授权、取消及重启结果。未实测 App/CLI/OS 组合保持 unknown。1E 进行最终安全与事务复核，核查真实数据目录及完整路径 TOCTOU、断电恢复、备份恢复和删除治理等剩余风险；真实数据接入由负责人另行明确批准，之后才允许用真实项目记忆自举。若任何门禁仍不满足，维持合成数据模式。Phase 2–5 不提前实现。
+
+每个子阶段默认单独审批、独立提交、三平台 CI 与依赖审计；开发模型可按额度与任务难度更换，以仓库文档和证据交接，不依赖特定聊天历史。禁止未授权扩展、强制推送或为了绿灯弱化测试。
 
 ### 11.1 Phase 0 决策记录（ADR）
 
@@ -347,4 +394,4 @@ Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认�
 
 项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
 
-Phase 0 完成后，下一步是 Phase 1 的共享记忆闭环。验收成功之前，其他阶段全部视为计划。
+以上首次开发任务为历史基线。当前 Phase 0 至 1B.1 已验收；下一步为第 11.0 节 Phase 1C.1，待负责人明确批准后，仅使用合成数据启动。真实数据接入仍为 NO-GO。
