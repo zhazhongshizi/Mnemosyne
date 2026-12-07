@@ -254,13 +254,18 @@ print(json.dumps({
             report["tools"],
             serde_json::json!([
                 "daemon_health",
+                "memory_archive",
                 "memory_get",
                 "memory_history",
                 "memory_list",
+                "memory_reactivate",
+                "memory_search",
+                "memory_soft_delete",
                 "memory_update",
                 "memory_write",
                 "project_check_write",
-                "project_context"
+                "project_context",
+                "session_checkpoint"
             ])
         );
         assert_eq!(

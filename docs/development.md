@@ -71,3 +71,7 @@ cargo run --locked -p mnemosyne-probe
 - **三平台原生矩阵（`probe`）**：在 `windows-2022`、`ubuntu-24.04`、`macos-15` 原生 runner 上分别校验 `rustc` host、显式配置测试用 Node.js 24 LTS（与 GitHub Actions 自身的 `node24` 运行时解耦），并运行格式化、检查、Clippy、全量单测/集成测试（覆盖 Phase 1B 多进程抢锁、强杀恢复、权限/DACL 负向测试、慢连接驱逐、连接上限、凭据轮换、`stdio` 薄桥重启恢复与防重复写重放，以及 Phase 1A 存储/FTS5 全套回归）、`node tests/probe.mjs` 及 `--release` 存储检索基准（`phase1a_bench`）。
 - **供应链与许可审计（`audit`）**：在 `ubuntu-24.04` 上运行 `cargo deny check`（依据根目录 [deny.toml](../deny.toml)）与 `cargo audit`。本机如已安装对应工具可直接运行相同命令。
 - **安全约束**：只读仓库权限（`contents: read`）、无需厂商凭据、全部第三方 Actions 均以完整 Commit SHA 锁定。代码上传和远端执行需负责人授权；当前结果见[验收报告](phase-0.md)、[交叉审查报告](phase-0-review.md)与[Phase 0 收尾报告](phase-0-final.md)。
+
+## Phase 1D 双客户端合成联调
+
+[Phase 1D 验收及运维](phase-1d.md)记录隔离目录、普通 Agent 凭据、桌面 App 挂载和卸载。Windows、Linux、macOS CI 执行 `node plugins/phase-1d-smoke.mjs --mnemosyne "<absolute binary>"`。加 `--codex`、`--agy` 可用指定的官方客户端执行直接调用和配置校验。加 `--models` 会用已登录的官方 CLI 执行有界的纯合成模型交接。用 `--prepare-desktop` 可生成待手工启动的桌面验收夹具。

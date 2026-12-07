@@ -35,7 +35,7 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 
 | 客户端 / 环境 | MCP 工具调用 | Plugin / Rule / Skill | 自动 Hooks | ACP / App Server / Headless（Phase 4 范围） | 缺失或失败时的标准降级路径 |
 |---|---|---|---|---|---|
-| Codex CLI `0.173.0`（Windows x64） | `supported`（HTTP + 环境变量 bearer 探针已验证；真实 Codex CLI 挂载 `mnemosyne mcp` `stdio` 薄桥待 Phase 2 插件接入实测，当前 NOT RUN） | `unknown`（打包与规则加载 NOT RUN） | `unknown`（`hooks/hooks.json` NOT RUN） | App Server 基础工具发现/调用 `supported`；完整任务生命周期与 SDK `unknown` | 无 Hook/插件时降级至手动 MCP 配置、Skill 指引或 `mnemosyne` CLI |
+| Codex CLI `0.173.0`（Windows x64） | `supported`（HTTP + 环境变量 bearer 探针已验证；Phase 1D 的 `stdio` 薄桥见下方实测小节） | `unknown`（打包与规则加载 NOT RUN） | `unknown`（`hooks/hooks.json` NOT RUN） | App Server 基础工具发现/调用 `supported`；完整任务生命周期与 SDK `unknown` | 无 Hook/插件时降级至手动 MCP 配置、Skill 指引或 `mnemosyne` CLI |
 | Codex Desktop（全平台） | `unknown`（NOT RUN） | `unknown`（NOT RUN） | `unknown`（NOT RUN） | 桌面既有会话自动唤醒/接管不作假设（`unknown` / 非目标） | 人工在前台会话调用 MCP/Skill，或使用独立 CLI/`mnemosyne` CLI |
 | Antigravity CLI `1.5.25`（Windows x64） | `supported`（HTTP 已验证；Phase 1 优先走 `mnemosyne mcp` `stdio` 薄桥防令牌明文落盘） | `supported`（`.agents/plugins/`、`AGENTS.md`、Skill 已验证；工具全名受 64 字符上限约束；旧版 HTTP+SSE 与独立 `.agents/mcp_config.json` `unsupported`） | `SessionStart` `supported`；`PreToolUse` / `PostToolUse` / `Stop` `unknown`（NOT RUN） | ACP v1 会话与单轮审批调用、Headless `-p` `supported`；`session/cancel` 与配额边界 `unknown` | Hook 不可用或受限时降级至 Skill、手动 MCP 调用或 `mnemosyne` CLI |
 | Antigravity Desktop `2.38.0.0`（Windows x64） | `unknown`（针对本项目探针的 UI 挂载与审批 NOT RUN） | 根目录 `AGENTS.md` `supported`；插件挂载本项目服务 `unknown`（NOT RUN） | `unknown`（桌面生命周期事件 NOT RUN） | 桌面既有会话外部自动唤醒/接管不作假设（`unknown` / 非目标） | 用户前台会话手动触发 Skill/MCP，或由独立 CLI worker / `mnemosyne` CLI 执行 |
@@ -48,3 +48,15 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 - **插件、规则与 Hook**。Codex 官方打包页列出根目录 `plugin.json`、`mcp.json` 与兼容旧布局，Hook 可通过 `hooks/hooks.json` 声明。AGY 支持根目录 `plugin.json`（或 `.antigravity-plugin/plugin.json`）、`mcp_config.json`、`skills/<name>/SKILL.md`、`rules/AGENTS.md` 与插件根目录 `hooks.json`（原生插件不会自动提升 `hooks/hooks.json`）。AGY 工具全名按 `mcp_<plugin>_<server>_<tool>` 拼接且受 **64 字符上限**约束（经 `agy plugin validate --strict` 实测，超长会导致工具静默跳过）。AGY `PostToolUse` 不提供完整工具输出；`SessionStart` 在 Windows 上通过 `cmd /c`、Unix 上通过 `sh -c` 执行，命令应指向二进制或脚本文件避免 shell 转义差异。仓库根目录 `AGENTS.md` 在 AGY CLI Headless 与 Desktop App 均实测自动生效。Codex 插件/Hook 及 AGY `PreToolUse`/`PostToolUse`/`Stop` 退出语义尚未验收，均保持 `unknown`。[Codex 插件](https://developers.openai.com/plugins/build/plugins) · [Codex Hooks](https://developers.openai.com/codex/hooks) · [AGY 插件](https://antigravity.google/docs/build-plugins/) · [AGY 规则](https://antigravity.google/docs/rules-workflows/)
 - **Antigravity MCP**。支持全局 `~/.gemini/config/mcp_config.json` 与插件内 `plugins/<name>/mcp_config.json`；Streamable HTTP 支持 `url`（推荐）和旧键 `serverUrl` 以及 `headers`，不支持旧版 HTTP+SSE（2024-11-05）；本地 `stdio` 支持 `command`/`args`/`env`。实测 `agy mcp list` 不识别独立工作区 `.agents/mcp_config.json`，工作区级 MCP 应通过 `.agents/plugins/<name>/mcp_config.json` 打包或全局配置接入。由于静态 `headers` 会将 bearer 写入 JSON 文件，生产阶段（Phase 1）按 [ADR-002](adr/002-transport.md) 与 [ADR-006](adr/006-security.md) 优先使用无状态 `mnemosyne mcp` `stdio` 薄桥从受保护凭据存储注入令牌，避免凭据落盘或进入项目文件。[Google MCP 指南](https://antigravity.google/docs/mcp/)
 - **ACP 与 Headless**。ACP v1 通过 `stdio` 连接编辑器与 runtime；协商 capabilities 后才能向会话传入 HTTP MCP，Google 文档说明相关编辑器路径需 `process-per-session`。取消请求后应等待对应 prompt 的终态。Headless 是单独的程序化路径，也受登录、权限、账户政策约束。当前条款第 6 节描述了受支持的原版 runtime 集成方式与限制，企业协议可能另有约定。未实测登录后的取消、配额、已有桌面会话接管或跨厂商派发；完整程序化调度仍安排在 Phase 4（[ADR-005](adr/005-adapters.md)）。[Google ACP](https://antigravity.google/docs/ide/extensions/acp/) · [Headless](https://antigravity.google/docs/cli/headless/) · [ACP 会话](https://agentclientprotocol.com/protocol/v1/session-setup) · [ACP 取消](https://agentclientprotocol.com/protocol/v1/prompt-turn) · [Google 条款](https://antigravity.google/terms/)
+
+## Phase 1D · 记忆业务工具（合成数据）
+
+| 平台 / 客户端 | 配置、握手与工具发现 | 模型、审批和重连 |
+|---|---|---|
+| Windows x86_64 · Codex CLI `0.173.0` | `supported`。隔离 TOML → 本地 stdio 薄桥 → 认证环回 MCP。App Server 直接发现并调用 `project_context`、`memory_write`、`memory_get`，跨项目被拒 | `supported`。`exec --ephemeral` 的应用层新会话执行写入、checkpoint 和另一轮修订。使用会话级官方单工具批准。重启后新会话从同一数据目录恢复。桌面审批单列 |
+| Windows x86_64 · Antigravity CLI `1.5.25` | `supported`。工作区原生插件静态 strict 检查，ACP v1 独立会话传入 stdio 配置。实际可用工具由模型调用确认。插件全称预算按发现的全部工具计算，最长 32/64 | `supported`。标准 ACP `allow_once`，真实模型完成项目上下文、检索、读取、写入、checkpoint。工作区插件自身的模型运行和 ACP 跨重启同一会话重连保持 `unknown` |
+| Windows x86_64 · Codex App `26.1201.5006.0`（已安装 Runtime 包 `26.1205.1369.0`） | `unknown` / NOT RUN。已准备独立项目 TOML | 配置识别、握手、发现、模型、UI 审批、取消和重连 NOT RUN |
+| Windows x86_64 · Antigravity App `2.38.0.0` | `unknown` / NOT RUN。已准备独立工作区插件，已核对签名。自动化找到窗口，但启动后无法激活到可操作界面 | 配置识别、握手、发现、模型、UI 审批、取消和重连 NOT RUN |
+| Linux x86_64 / macOS ARM64 · Codex CLI／App、Antigravity CLI／App | `unknown` / NOT RUN | 原生 CI 覆盖 Wire 和业务 stdio，官方客户端须另行实测 |
+
+取消、断连、写入对账及三平台 CI 的详细验证范围见 [Phase 1D](phase-1d.md)。
