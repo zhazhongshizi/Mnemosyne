@@ -295,8 +295,8 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 1B · Daemon & Transport | 已验收（可信本机基础设施） | [Daemon、PAL、认证、stdio 薄桥与 WSL2 Interop](docs/phase-1b.md) |
 | 1B.1 · Infrastructure Hardening | 已验收 | [实施与验收记录](docs/phase-1b-hardening.md)、[原始独立审查](docs/phase-1b-review.md)、[Astra 最终增量复核原文](docs/phase-1b-hardening-review.md)；最终基线 `5d0f8e8`，[CI Run 47652103014](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47652103014) 4/4 通过 |
 | 1C.1 · Identity & Authorization | 已验收 | [身份与授权验证](docs/phase-1c1.md)与[Astra 独立复核原文](docs/phase-1c1-review.md) |
-| 1C.2 · Memory Transactions | 已实施，待独立复核 | [事务契约与验证](docs/phase-1c2.md)。合成数据限定，进入 1C.3 须负责人批准 |
-| 1C.3 · Retrieval & Memory Lifecycle | 计划 | 项目隔离检索、证据可信边界、归档、软删除与管理级 Purge；负向测试与资源预算通过 |
+| 1C.2 · Memory Transactions | 已实施，负责人批准合并；独立审查原件待归档 | [事务契约、验证及归档状态](docs/phase-1c2.md)。合成数据限定；以合并提交的三平台原生 CI 和依赖审计作为收尾证据 |
+| 1C.3 · Retrieval & Memory Lifecycle | 仅 M-1/M-2 有限修复获批，待 1C.2 合并 CI；其余仍为计划 | 项目隔离检索、证据可信边界、归档、软删除与管理级 Purge；负向测试与资源预算通过 |
 | 1D · Dual-client Integration | 计划 | 两个官方客户端使用不同普通 Agent 凭据，在隔离合成项目中双向读写、手动 checkpoint、跨会话交接、重启恢复与取消验收 |
 | 1E · Security Acceptance & Self-hosting | 计划 | 独立安全与数据一致性复核、真实数据门禁审定、经负责人授权后以 Mnemosyne 辅助自身开发；门禁未通过只能使用合成数据 |
 
