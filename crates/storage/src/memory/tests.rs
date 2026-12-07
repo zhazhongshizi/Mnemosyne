@@ -25,9 +25,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(label: &str) -> Self {
+        Self::new_with_clock(label, crate::clock::SystemClock::new()).await
+    }
+
+    async fn new_with_clock(label: &str, clock: impl crate::clock::ClockSource) -> Self {
         let directory = IsolatedTempDir::new(label).unwrap();
         let config = StorageConfig::new(directory.path().join("memory.db"));
-        let (worker, _) = StorageWorker::open(config.clone()).unwrap();
+        let (worker, _) = StorageWorker::open_with_clock(config.clone(), (), clock).unwrap();
         let storage = worker.handle();
         storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
         let admin = storage.initialize_admin_principal().await.unwrap();
@@ -582,7 +586,9 @@ async fn expired_keys_can_be_reused_and_pages_have_project_scoped_cursors() {
 
 #[tokio::test]
 async fn committed_receipt_survives_response_timeout_cancellation_and_restart() {
-    let f = Fixture::new("memory-lost-response").await;
+    let clock = TestClock::new();
+    let start = clock.wall();
+    let f = Fixture::new_with_clock("memory-lost-response", clock.clone()).await;
     let initial = f
         .storage
         .create_memory(f.agent, create(f.project, "initial", "prior"))
@@ -599,13 +605,13 @@ async fn committed_receipt_survives_response_timeout_cancellation_and_restart() 
     let (committed, notice) = oneshot::channel();
     let (release, waiting) = std::sync::mpsc::channel();
     let agent = f.agent;
-    let mut request = Box::pin(f.storage.write_tx_with_post_commit_observer(
+    let mut request = Box::pin(f.storage.write_at_security_time(
         MEMORY_OPTIONS,
-        move |tx| apply_mutation(tx, agent, mutation, digest),
-        move || {
+        move |tx, now| apply_mutation(tx, agent, mutation, digest, now),
+        Some(Box::new(move || {
             committed.send(()).unwrap();
             waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-        },
+        })),
     ));
     tokio::select! {
         result = &mut request => panic!("received a response before the post-commit barrier: {result:?}"),
@@ -620,8 +626,28 @@ async fn committed_receipt_survives_response_timeout_cancellation_and_restart() 
     release.send(()).unwrap();
     f.worker.shutdown().await.unwrap();
 
-    let (worker, _) = StorageWorker::open(f.config).unwrap();
+    let (worker, _) = StorageWorker::open_with_clock(f.config, (), clock.clone()).unwrap();
     let storage = worker.handle();
+    clock.at(
+        start + crate::clock::RESTART_MAX_GAP + Duration::from_secs(1),
+        Duration::ZERO,
+    );
+    assert!(matches!(
+        storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    initial.memory_id,
+                    initial.revision,
+                    "lost",
+                    "committed"
+                )
+            )
+            .await,
+        Err(StorageError::ClockUnavailable)
+    ));
+    clock.at(start + Duration::from_secs(1), Duration::ZERO);
     let fresh = storage
         .authenticate_agent(f.credential, [9; 32])
         .await
@@ -718,7 +744,7 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4]);
+    assert_eq!(report.applied_versions, [4, 5]);
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -735,6 +761,445 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
                 )
                 .map_err(db)?;
             assert_eq!(boot, "v3-fixture");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    worker.shutdown().await.unwrap();
+}
+
+#[derive(Clone)]
+struct TestClock(std::sync::Arc<std::sync::Mutex<(std::time::SystemTime, Duration)>>);
+
+impl TestClock {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new((
+            std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            Duration::ZERO,
+        ))))
+    }
+
+    fn at(&self, wall: std::time::SystemTime, elapsed: Duration) {
+        *self.0.lock().unwrap() = (wall, elapsed);
+    }
+
+    fn wall(&self) -> std::time::SystemTime {
+        self.0.lock().unwrap().0
+    }
+}
+
+impl crate::clock::ClockSource for TestClock {
+    fn read(&self) -> (std::time::SystemTime, Duration) {
+        *self.0.lock().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn confirmed_expiry_survives_restart_and_untrusted_clock_cannot_change_business_state() {
+    let clock = TestClock::new();
+    let start = clock.wall();
+    let f = Fixture::new_with_clock("protected-time", clock.clone()).await;
+    let original = f
+        .storage
+        .create_memory(f.agent, create(f.project, "clock-key", "sample"))
+        .await
+        .unwrap();
+
+    // A stable process anchor does not keep accepting individually-small steps.
+    clock.at(start + Duration::from_secs(4), Duration::ZERO);
+    assert!(
+        f.storage
+            .authenticate_agent(f.credential, [9; 32])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    clock.at(start + Duration::from_secs(8), Duration::ZERO);
+    assert!(matches!(
+        f.storage.authenticate_agent(f.credential, [9; 32]).await,
+        Err(StorageError::ClockUnavailable)
+    ));
+
+    // A jumped or invalid fake clock does not permit a new write or cleanup.
+    clock.at(
+        start + Duration::from_secs(25 * 3600),
+        Duration::from_secs(1),
+    );
+    assert!(matches!(
+        f.storage
+            .create_memory(f.agent, create(f.project, "clock-key", "sample"))
+            .await,
+        Err(StorageError::ClockUnavailable)
+    ));
+    clock.at(
+        std::time::UNIX_EPOCH - Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    assert!(matches!(
+        f.storage.authenticate_agent(f.credential, [9; 32]).await,
+        Err(StorageError::ClockUnavailable)
+    ));
+    assert_eq!(f.counts().await, (1, 1, 1, 1));
+
+    // Monotonic progress confirms the expiry of the short-lived credential.
+    clock.at(start + Duration::from_secs(601), Duration::from_secs(601));
+    assert!(
+        f.storage
+            .authenticate_agent(f.credential, [9; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let replacement_id = issue(&f.storage, f.admin, f.principal, [7; 32]).await;
+    let replacement = f
+        .storage
+        .authenticate_agent(replacement_id, [7; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .create_memory(replacement, create(f.project, "clock-key", "sample"))
+            .await
+            .unwrap(),
+        original
+    );
+    f.worker.shutdown().await.unwrap();
+
+    let restarted = TestClock::new();
+    restarted.at(start + Duration::from_secs(300), Duration::ZERO);
+    let (worker, _) = StorageWorker::open_with_clock(f.config, (), restarted.clone()).unwrap();
+    let store = worker.handle();
+    assert!(matches!(
+        store.authenticate_agent(f.credential, [9; 32]).await,
+        Err(StorageError::ClockUnavailable)
+    ));
+    restarted.at(
+        start + crate::clock::RESTART_MAX_GAP + Duration::from_secs(1200),
+        Duration::ZERO,
+    );
+    assert!(matches!(
+        store.authenticate_agent(replacement_id, [7; 32]).await,
+        Err(StorageError::ClockUnavailable)
+    ));
+    restarted.at(start + Duration::from_secs(602), Duration::ZERO);
+    assert!(
+        store
+            .authenticate_agent(f.credential, [9; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let verified = store
+        .authenticate_agent(replacement_id, [7; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .create_memory(verified, create(f.project, "clock-key", "sample"))
+            .await
+            .unwrap(),
+        original
+    );
+    // Normal elapsed time exceeds the receipt policy window; a later accepted
+    // unrelated mutation may clean the expired receipt. A backward wall sample
+    // must not restore any time-sensitive admission, and revoke remains available.
+    let late = Duration::from_secs(24 * 3600 + 1);
+    restarted.at(start + late, late - Duration::from_secs(602));
+    let latest_id = issue(&store, f.admin, f.principal, [6; 32]).await;
+    let latest = store
+        .authenticate_agent(latest_id, [6; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .create_memory(latest, create(f.project, "unrelated", "sample"))
+        .await
+        .unwrap();
+    let live_receipts: i64 = store
+        .read(|conn| {
+            conn.query_row("SELECT count(*) FROM memory_write_receipts", [], |row| {
+                row.get(0)
+            })
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(live_receipts, 1);
+    restarted.at(
+        start + late - Duration::from_secs(1),
+        late - Duration::from_secs(602),
+    );
+    assert!(matches!(
+        store
+            .authorized_project(latest, f.project, Scope::Read)
+            .await,
+        Err(StorageError::ClockUnavailable)
+    ));
+    store
+        .revoke_agent_credential(f.admin, latest_id)
+        .await
+        .unwrap();
+    restarted.at(start + late, late - Duration::from_secs(602));
+    assert!(
+        store
+            .authenticate_agent(latest_id, [6; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn internal_erasure_fixture_retains_only_scoped_replay_block_and_minimal_tombstone() {
+    let clock = TestClock::new();
+    let start = clock.wall();
+    let f = Fixture::new_with_clock("erasure-fixture", clock.clone()).await;
+    let saved = f
+        .storage
+        .create_memory(f.agent, create(f.project, "reserved-key", "sample"))
+        .await
+        .unwrap();
+    let (project, principal, admin) = (f.project, f.principal, f.admin);
+    // Fixture-only data teardown. There is no production erasure command or route.
+    f.storage.write_at_security_time(MEMORY_OPTIONS, move |tx, now| {
+        let project = project.0.to_string();
+        let principal = principal.0.to_string();
+        let memory = saved.memory_id.0.to_string();
+        let key_mac = crate::replay_guard::fingerprint(tx, &project, &principal, "memory_write", "reserved-key")?;
+        tx.execute("INSERT INTO memory_replay_blocks VALUES (?1, ?2, 'memory_write', ?3, ?4)",
+            params![project, principal, key_mac.as_slice(), now + RECEIPT_TTL_MS]).map_err(db)?;
+        tx.execute("INSERT INTO memory_erasure_tombstones(project_id, memory_id, actor_id, occurred_at_ms)
+            VALUES (?1, ?2, ?3, ?4)", params![project, memory, admin.0.to_string(), now]).map_err(db)?;
+        tx.execute("DELETE FROM memory_write_receipts WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, memory]).map_err(db)?;
+        tx.execute("DELETE FROM memories WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, memory]).map_err(db)?;
+        Ok(())
+    }, None).await.unwrap_err();
+    // A failed clear commits neither protection rows nor partial destructive work.
+    assert_eq!(f.counts().await, (1, 1, 1, 1));
+
+    f.storage.write_at_security_time(MEMORY_OPTIONS, move |tx, now| {
+        let project = project.0.to_string();
+        let principal = principal.0.to_string();
+        let memory = saved.memory_id.0.to_string();
+        let key_mac = crate::replay_guard::fingerprint(tx, &project, &principal, "memory_write", "reserved-key")?;
+        tx.execute("INSERT INTO memory_replay_blocks VALUES (?1, ?2, 'memory_write', ?3, ?4)",
+            params![project, principal, key_mac.as_slice(), now + RECEIPT_TTL_MS]).map_err(db)?;
+        tx.execute("INSERT INTO memory_erasure_tombstones(project_id, memory_id, actor_id, occurred_at_ms)
+            VALUES (?1, ?2, ?3, ?4)", params![project, memory, admin.0.to_string(), now]).map_err(db)?;
+        tx.execute("DELETE FROM memory_write_receipts WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, memory]).map_err(db)?;
+        tx.execute("DELETE FROM memory_revisions WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, memory]).map_err(db)?;
+        tx.execute("DELETE FROM memories WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, memory]).map_err(db)?;
+        let retained: i64 = tx.query_row(
+            "SELECT count(*) FROM memory_audit_events WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, memory], |r| r.get(0)).map_err(db)?;
+        assert_eq!(retained, 1, "audit no longer blocks revision deletion");
+        tx.execute("DELETE FROM memory_audit_events WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, memory]).map_err(db)?;
+        Ok(())
+    }, None).await.unwrap();
+    assert!(matches!(
+        f.storage
+            .create_memory(f.agent, create(f.project, "reserved-key", "sample"))
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert_eq!(f.counts().await, (0, 0, 0, 0));
+    let tombstones: i64 = f
+        .storage
+        .read(|conn| {
+            conn.query_row("SELECT count(*) FROM memory_erasure_tombstones", [], |r| {
+                r.get(0)
+            })
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(tombstones, 1);
+
+    // Same caller-selected key does not reserve operations of another authorized project.
+    let other = f
+        .storage
+        .create_project(f.admin, "B".to_owned())
+        .await
+        .unwrap()
+        .project_id;
+    f.storage
+        .set_project_grant(f.admin, f.principal, other, Some(Scope::Write))
+        .await
+        .unwrap();
+    f.storage
+        .create_memory(f.agent, create(other, "reserved-key", "different project"))
+        .await
+        .unwrap();
+
+    let interval = Duration::from_secs(25 * 3600);
+    clock.at(start + interval, interval);
+    let fresh_id = issue(&f.storage, f.admin, f.principal, [8; 32]).await;
+    let fresh = f
+        .storage
+        .authenticate_agent(fresh_id, [8; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let reused = f
+        .storage
+        .create_memory(fresh, create(f.project, "reserved-key", "new sample"))
+        .await
+        .unwrap();
+    assert_ne!(saved.memory_id, reused.memory_id);
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn create_commit_failure_from_deferred_pointer_constraint_rolls_back() {
+    let f = Fixture::new("deferred-create-rollback").await;
+    f.storage.write_tx(|tx| tx.execute_batch(
+        "CREATE TEMP TRIGGER invalid_fixture_pointer AFTER INSERT ON memory_write_receipts BEGIN
+           UPDATE memories SET current_revision = 2 WHERE project_id = NEW.project_id AND memory_id = NEW.memory_id;
+         END;"
+    ).map_err(db)).await.unwrap();
+    assert!(matches!(
+        f.storage
+            .create_memory(f.agent, create(f.project, "pointer-check", "sample"))
+            .await,
+        Err(StorageError::ConstraintViolation(_))
+    ));
+    assert_eq!(f.counts().await, (0, 0, 0, 0));
+    f.storage
+        .write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER invalid_fixture_pointer")
+                .map_err(db)
+        })
+        .await
+        .unwrap();
+    let confirmed = f
+        .storage
+        .create_memory(f.agent, create(f.project, "pointer-check", "sample"))
+        .await
+        .unwrap();
+    assert_eq!(confirmed.revision, INITIAL_REVISION);
+    assert_eq!(f.counts().await, (1, 1, 1, 1));
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receipts() {
+    let dir = IsolatedTempDir::new("memory-v5-upgrade").unwrap();
+    let (worker, _) =
+        StorageWorker::open(StorageConfig::new(dir.path().join("upgrade.db"))).unwrap();
+    let store = worker.handle();
+    store
+        .migrate(&DAEMON_BOOTSTRAP_MIGRATIONS[..4])
+        .await
+        .unwrap();
+    let admin = store.initialize_admin_principal().await.unwrap();
+    let project = store
+        .create_project(admin, "legacy".to_owned())
+        .await
+        .unwrap()
+        .project_id;
+    let (principal, agent) = store.create_agent(admin).await.unwrap();
+    let session = store
+        .set_project_grant(admin, principal, project, Some(Scope::Write))
+        .await
+        .unwrap()
+        .unwrap();
+    let memory = Uuid::new_v4();
+    store.write_tx(move |tx| {
+        let project = project.0.to_string();
+        let principal = principal.0.to_string();
+        let memory = memory.to_string();
+        let agent = agent.0.to_string();
+        let session = session.0.to_string();
+        tx.execute("INSERT INTO memories(project_id, memory_id, kind, current_revision)
+            VALUES (?1, ?2, 'working', 1)", params![project, memory]).map_err(db)?;
+        tx.execute("INSERT INTO memory_revisions(project_id, memory_id, revision, title, body,
+            tags_json, principal_id, agent_id, session_id, source_kind, verification_status, committed_at_ms)
+            VALUES (?1, ?2, 1, 'legacy', 'sample', '[]', ?3, ?4, ?5, 'agent_report', 'unverified', 100)",
+            params![project, memory, principal, agent, session]).map_err(db)?;
+        tx.execute("INSERT INTO memory_audit_events VALUES (?1, ?2, 1, ?3, 'memory_write', 100)",
+            params![project, memory, principal]).map_err(db)?;
+        tx.execute("INSERT INTO memory_write_receipts VALUES (?1, ?2, 'memory_write', 'legacy-fixture',
+            zeroblob(32), ?3, 1, 100, 1000)", params![project, principal, memory]).map_err(db)?;
+        Ok(())
+    }).await.unwrap();
+
+    const BROKEN: &[Migration] = &[
+        DAEMON_BOOTSTRAP_MIGRATIONS[0],
+        DAEMON_BOOTSTRAP_MIGRATIONS[1],
+        DAEMON_BOOTSTRAP_MIGRATIONS[2],
+        DAEMON_BOOTSTRAP_MIGRATIONS[3],
+        Migration {
+            version: 5,
+            name: "add_memory_safety_state",
+            sql: concat!(
+                include_str!("../memory_safety_v5.sql"),
+                "INSERT INTO nonexistent_fixture VALUES (1);"
+            ),
+        },
+    ];
+    assert!(matches!(
+        store.migrate(BROKEN).await,
+        Err(StorageError::MigrationFailed { version: 5, .. })
+    ));
+    store
+        .read(|conn| {
+            let health = crate::inspect_health(conn)?;
+            assert_eq!(health.user_version, 4);
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE name = 'memory_erasure_tombstones'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db)?;
+            assert_eq!(count, 0);
+            let count: i64 = conn
+                .query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
+                .map_err(db)?;
+            assert_eq!(count, 4);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .migrate(DAEMON_BOOTSTRAP_MIGRATIONS)
+            .await
+            .unwrap()
+            .applied_versions,
+        [5]
+    );
+    store
+        .read(|conn| {
+            let health = crate::inspect_health(conn)?;
+            assert_eq!(health.user_version, 5);
+            let history: (i64, String, i64, i64) = conn
+                .query_row(
+                    "SELECT m.current_revision, r.body, e.occurred_at_ms, w.expires_at_ms
+             FROM memories m JOIN memory_revisions r USING(project_id, memory_id)
+             JOIN memory_audit_events e USING(project_id, memory_id, revision)
+             JOIN memory_write_receipts w USING(project_id, memory_id, revision)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(db)?;
+            assert_eq!(history, (1, "sample".to_owned(), 100, 1000));
+            let floor: i64 = conn
+                .query_row("SELECT last_accepted_ms FROM security_clock", [], |r| {
+                    r.get(0)
+                })
+                .map_err(db)?;
+            assert_eq!(floor, 100);
             Ok(())
         })
         .await

@@ -283,6 +283,7 @@ impl Drop for CancelOnDrop {
 /// Cloneable client handle submitting bounded requests to the dedicated SQLite worker thread.
 #[derive(Clone)]
 pub struct StorageHandle {
+    security_clock: Arc<crate::clock::SecurityClock>,
     admission: Arc<Admission>,
     db_path: PathBuf,
     canonical_path: PathBuf,
@@ -309,6 +310,14 @@ impl StorageWorker {
     pub fn open_with_guard(
         config: StorageConfig,
         lifetime_guard: impl Send + 'static,
+    ) -> Result<(Self, SqliteCapabilities), StorageError> {
+        Self::open_with_clock(config, lifetime_guard, crate::clock::SystemClock::new())
+    }
+
+    pub(crate) fn open_with_clock(
+        config: StorageConfig,
+        lifetime_guard: impl Send + 'static,
+        clock: impl crate::clock::ClockSource,
     ) -> Result<(Self, SqliteCapabilities), StorageError> {
         if config.queue_capacity == 0 || config.queue_capacity > Semaphore::MAX_PERMITS {
             return Err(StorageError::InvalidArgument(
@@ -420,6 +429,7 @@ impl StorageWorker {
         };
 
         let handle = StorageHandle {
+            security_clock: Arc::new(crate::clock::SecurityClock::new(clock)),
             admission,
             db_path: config.db_path,
             canonical_path,
@@ -589,6 +599,20 @@ impl StorageHandle {
         res
     }
 
+    pub(crate) async fn read_at_security_time<T, F>(
+        &self,
+        options: RequestOptions,
+        f: F,
+    ) -> Result<T, StorageError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection, i64) -> Result<T, StorageError> + Send + 'static,
+    {
+        let clock = self.security_clock.clone();
+        self.read_with_options(options, move |conn| f(conn, clock.observe(conn)?))
+            .await
+    }
+
     /// Executes an atomic `BEGIN IMMEDIATE` write transaction with default timeouts.
     pub async fn write_tx<T, F>(&self, f: F) -> Result<T, StorageError>
     where
@@ -630,6 +654,21 @@ impl StorageHandle {
             .await
     }
 
+    pub(crate) async fn write_at_security_time<T, F>(
+        &self,
+        options: RequestOptions,
+        f: F,
+        observer: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<T, StorageError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, i64) -> Result<T, StorageError> + Send + 'static,
+    {
+        let clock = self.security_clock.clone();
+        self.write_tx_after_preflight(options, move |conn| clock.observe(conn), f, observer)
+            .await
+    }
+
     async fn write_tx_internal<T, F>(
         &self,
         options: RequestOptions,
@@ -639,6 +678,22 @@ impl StorageHandle {
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T, StorageError> + Send + 'static,
+    {
+        self.write_tx_after_preflight(options, |_| Ok(()), move |tx, ()| f(tx), after_commit)
+            .await
+    }
+
+    async fn write_tx_after_preflight<T, F, P, C>(
+        &self,
+        options: RequestOptions,
+        preflight: P,
+        f: F,
+        after_commit: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<T, StorageError>
+    where
+        T: Send + 'static,
+        P: FnOnce(&Connection) -> Result<C, StorageError> + Send + 'static,
+        F: FnOnce(&Transaction<'_>, C) -> Result<T, StorageError> + Send + 'static,
     {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
@@ -673,6 +728,18 @@ impl StorageHandle {
                 let exec_deadline = Instant::now() + req_meta.execution_timeout;
                 gate.activate(Arc::clone(&req_meta.cancelled), exec_deadline);
 
+                let preflight = match preflight(conn) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        let _ = gate.deactivate();
+                        if let Some(reply) =
+                            reply_slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+                        {
+                            let _ = reply.send(Err(err));
+                        }
+                        return;
+                    }
+                };
                 let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
                     Ok(tx) => tx,
                     Err(err) => {
@@ -693,7 +760,7 @@ impl StorageHandle {
                     }
                 };
 
-                match f(&tx) {
+                match f(&tx, preflight) {
                     Ok(val) => match gate.try_enter_commit() {
                         Ok(()) => {
                             let commit_res = tx.commit();

@@ -4,11 +4,13 @@
 )]
 
 pub mod backup;
+mod clock;
 pub mod error;
 pub mod fts_eval;
 pub mod memory;
 pub mod migration;
 pub mod pragma;
+mod replay_guard;
 pub mod temp_dir;
 pub mod worker;
 

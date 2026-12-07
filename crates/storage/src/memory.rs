@@ -20,7 +20,6 @@ use uuid::Uuid;
 use crate::{
     RequestOptions, StorageError, StorageHandle,
     identity::{AuthenticatedAgent, ProjectAccess, id, project_access},
-    migration::now_unix_ms,
 };
 
 const MEMORY_OPTIONS: RequestOptions = RequestOptions {
@@ -172,8 +171,9 @@ fn authorize(
     agent: AuthenticatedAgent,
     project: ProjectId,
     scope: Scope,
+    now: i64,
 ) -> Result<AgentProject, StorageError> {
-    match project_access(conn, agent, project, scope)? {
+    match project_access(conn, agent, project, scope, now)? {
         ProjectAccess::Granted(grant) => Ok(grant),
         ProjectAccess::Unauthenticated => Err(StorageError::Unauthenticated),
         ProjectAccess::Forbidden => Err(StorageError::Forbidden),
@@ -251,14 +251,15 @@ fn apply_mutation(
     agent: AuthenticatedAgent,
     mutation: Mutation,
     digest: [u8; 32],
+    now: i64,
 ) -> Result<MemoryReceipt, StorageError> {
     let (project_id, operation, key) = mutation.key();
     // The authenticated transport identity is never a capability to write. This
     // check runs after BEGIN IMMEDIATE and precedes all resource and replay reads.
-    let grant = authorize(tx, agent, project_id, Scope::Write)?;
+    let grant = authorize(tx, agent, project_id, Scope::Write, now)?;
     let project = project_id.0.to_string();
     let principal = grant.principal_id.0.to_string();
-    let now = now_unix_ms();
+    crate::replay_guard::block_if_reserved(tx, &project, &principal, operation, key, now)?;
     let stored = tx.query_row(
         "SELECT request_digest, memory_id, revision, committed_at_ms FROM memory_write_receipts
          WHERE project_id = ?1 AND principal_id = ?2 AND operation = ?3 AND idempotency_key = ?4 AND expires_at_ms > ?5",
@@ -344,6 +345,11 @@ fn apply_mutation(
     };
     let revision = sqlite_revision(receipt.revision)?;
     tx.execute(
+        "DELETE FROM memory_replay_blocks WHERE rowid IN
+         (SELECT rowid FROM memory_replay_blocks WHERE expires_at_ms <= ?1 ORDER BY expires_at_ms LIMIT 32)",
+        [now],
+    ).map_err(db)?;
+    tx.execute(
         "INSERT INTO memory_audit_events(project_id, memory_id, revision, actor_id, operation, occurred_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![project, receipt.memory_id.0.to_string(), revision, principal, operation, now],
@@ -391,9 +397,11 @@ impl StorageHandle {
         mut mutation: Mutation,
     ) -> Result<MemoryReceipt, StorageError> {
         let digest = mutation.prepare()?;
-        self.write_tx_with_options(MEMORY_OPTIONS, move |tx| {
-            apply_mutation(tx, agent, mutation, digest)
-        })
+        self.write_at_security_time(
+            MEMORY_OPTIONS,
+            move |tx, now| apply_mutation(tx, agent, mutation, digest, now),
+            None,
+        )
         .await
     }
 
@@ -402,8 +410,8 @@ impl StorageHandle {
         agent: AuthenticatedAgent,
         request: GetMemory,
     ) -> Result<MemoryRecord, StorageError> {
-        self.read_with_options(MEMORY_OPTIONS, move |conn| {
-            authorize(conn, agent, request.project_id, Scope::Read)?;
+        self.read_at_security_time(MEMORY_OPTIONS, move |conn, now| {
+            authorize(conn, agent, request.project_id, Scope::Read, now)?;
             read_memory(conn, &request)
         })
         .await
@@ -415,8 +423,8 @@ impl StorageHandle {
         request: ListMemories,
     ) -> Result<MemoryPage, StorageError> {
         let limit = page_limit(request.limit)?;
-        self.read_with_options(MEMORY_OPTIONS, move |conn| {
-            authorize(conn, agent, request.project_id, Scope::Read)?;
+        self.read_at_security_time(MEMORY_OPTIONS, move |conn, now| {
+            authorize(conn, agent, request.project_id, Scope::Read, now)?;
             let mut stmt = conn.prepare_cached(
                 "SELECT m.memory_id, m.kind, r.title, m.status, r.revision, r.committed_at_ms
                  FROM memories m JOIN memory_revisions r ON
@@ -449,8 +457,8 @@ impl StorageHandle {
             .map(sqlite_revision)
             .transpose()?
             .unwrap_or(i64::MAX);
-        self.read_with_options(MEMORY_OPTIONS, move |conn| {
-            authorize(conn, agent, request.project_id, Scope::Read)?;
+        self.read_at_security_time(MEMORY_OPTIONS, move |conn, now| {
+            authorize(conn, agent, request.project_id, Scope::Read, now)?;
             let project = request.project_id.0.to_string();
             let memory = request.memory_id.0.to_string();
             conn.query_row(

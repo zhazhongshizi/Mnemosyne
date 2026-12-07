@@ -111,7 +111,7 @@ impl StorageHandle {
         after: Option<CredentialId>,
     ) -> Result<AgentCredentialPage, StorageError> {
         const PAGE_SIZE: u16 = 32;
-        self.read(move |conn| {
+        self.read_at_security_time(self.default_options(), move |conn, now| {
             let principal = principal_id.0.to_string();
             conn.query_row(
                 "SELECT 1 FROM identity_agents WHERE principal_id = ?1",
@@ -122,7 +122,6 @@ impl StorageHandle {
             .map_err(db)?
             .ok_or(StorageError::NotFound)?;
             let cursor = after.map(|id| id.0.to_string()).unwrap_or_default();
-            let now = now_unix_ms();
             let mut statement = conn
                 .prepare_cached(
                     "SELECT credential_id, backend, issued_at_ms, expires_at_ms, revoked_at_ms
@@ -331,9 +330,8 @@ impl StorageHandle {
                 ));
             }
         };
-        self.write_tx(move |tx| {
-            let issued = now_unix_ms();
-            let expires = issued + i64::from(ttl_seconds) * 1000;
+        self.write_at_security_time(self.default_options(), move |tx, issued| {
+            let expires = issued.checked_add(i64::from(ttl_seconds) * 1000).ok_or(StorageError::ClockUnavailable)?;
             require_record(tx.execute(
                 "INSERT INTO identity_agent_credentials(credential_id, principal_id, verifier, backend, issued_at_ms, expires_at_ms)
                  SELECT ?1, principal_id, ?3, ?4, ?5, ?6 FROM identity_agents WHERE principal_id = ?2",
@@ -341,7 +339,7 @@ impl StorageHandle {
             ).map_err(db)?)?;
             audit(tx, admin, "issue_credential", credential.0, None)?;
             Ok(expires)
-        }).await
+        }, None).await
     }
 
     pub async fn revoke_agent_credential(
@@ -420,12 +418,12 @@ impl StorageHandle {
         credential_id: CredentialId,
         verifier: [u8; 32],
     ) -> Result<Option<AuthenticatedAgent>, StorageError> {
-        self.read(move |conn| {
+        self.read_at_security_time(self.default_options(), move |conn, now| {
             let record = conn
                 .query_row(
                     "SELECT principal_id, verifier FROM identity_agent_credentials
                  WHERE credential_id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2",
-                    params![credential_id.0.to_string(), now_unix_ms()],
+                    params![credential_id.0.to_string(), now],
                     |row| Ok((PrincipalId(id(row, 0)?), row.get::<_, [u8; 32]>(1)?)),
                 )
                 .optional()
@@ -448,8 +446,10 @@ impl StorageHandle {
         project_id: ProjectId,
         required: Scope,
     ) -> Result<ProjectAccess, StorageError> {
-        self.read(move |conn| project_access(conn, agent, project_id, required))
-            .await
+        self.read_at_security_time(self.default_options(), move |conn, now| {
+            project_access(conn, agent, project_id, required, now)
+        })
+        .await
     }
 }
 
@@ -460,6 +460,7 @@ pub(crate) fn project_access(
     agent: AuthenticatedAgent,
     project_id: ProjectId,
     required: Scope,
+    now: i64,
 ) -> Result<ProjectAccess, StorageError> {
     let record = conn.query_row(
                 "SELECT p.name, a.agent_id, g.session_id, g.scope
@@ -468,7 +469,7 @@ pub(crate) fn project_access(
                     AND g.project_id = ?3 AND (?4 = 'read' OR g.scope = 'write')
                  LEFT JOIN identity_projects p ON p.project_id = g.project_id
                  WHERE c.credential_id = ?1 AND c.principal_id = ?2 AND c.revoked_at_ms IS NULL AND c.expires_at_ms > ?5",
-                params![agent.credential_id.0.to_string(), agent.principal_id.0.to_string(), project_id.0.to_string(), required.as_str(), now_unix_ms()],
+                params![agent.credential_id.0.to_string(), agent.principal_id.0.to_string(), project_id.0.to_string(), required.as_str(), now],
                 |row| {
                     let Some(name) = row.get::<_, Option<String>>(0)? else {
                         return Ok(ProjectAccess::Forbidden);

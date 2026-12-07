@@ -24,7 +24,7 @@ pub struct MigrationReport {
     pub applied_versions: Vec<u32>,
 }
 
-/// Daemon lifecycle and identity migrations. Memory tables are deferred.
+/// Daemon lifecycle, identity, and memory schema migrations.
 pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -53,6 +53,11 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "create_memory_transactions",
         sql: include_str!("memory_v4.sql"),
+    },
+    Migration {
+        version: 5,
+        name: "add_memory_safety_state",
+        sql: include_str!("memory_safety_v5.sql"),
     },
 ];
 
