@@ -167,6 +167,9 @@ async fn execute_admin(
                 "previous_floor_utc": candidate.previous_floor_utc,
                 "proposed_utc": candidate.proposed_utc,
                 "expires_in_seconds": 120,
+                "retained_receipts": candidate.retained_receipts,
+                "verification_budget_seconds": 15,
+                "if_reply_is_lost": "Use clock-recovery-status with this recovery_id before preparing another request.",
                 "impact": "Only confirm for a reviewed correct local clock. All existing Agent credentials will be revoked; issue fresh credentials. Pending old requests must be reconciled, never automatically replayed."
             });
             *pending = Some(ClockRecoveryPending {
@@ -193,11 +196,20 @@ async fn execute_admin(
                 .ok_or_else(|| StorageError::Conflict(
                     "no matching current clock recovery preview; use read-only status if outcome is unknown".to_owned()
                 ))?;
-            json!(
-                storage
-                    .confirm_clock_recovery(admin, recovery_id, candidate.candidate)
-                    .await?
-            )
+            let result = storage.confirm_clock_recovery(admin, recovery_id, candidate.candidate)
+                .await.map_err(|error| match error {
+                    StorageError::ExecutionTimeout { .. } | StorageError::QueueTimeout { .. }
+                    | StorageError::Cancelled | StorageError::WorkerClosed => AdminError::Rejected(
+                        StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Unavailable,
+                        "clock recovery timed out or did not confirm; use read-only status before any follow-up",
+                    ),
+                    StorageError::Conflict(_) => AdminError::Rejected(
+                        StatusCode::CONFLICT, ErrorCode::Conflict,
+                        "clock recovery preview is no longer valid; check status and review a fresh preview if needed",
+                    ),
+                    other => AdminError::Storage(other),
+                })?;
+            json!(result)
         }
         AdminIdentityRequest::ClockRecoveryStatus { recovery_id } => {
             let (write_generation, recovery) = storage.clock_recovery_status(recovery_id).await?;

@@ -13,9 +13,8 @@ const PREVIEW_LIFETIME: Duration = Duration::from_secs(120);
 const PREVIEW_DRIFT: Duration = Duration::from_secs(5);
 const PRESERVE_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_GENERATION: i64 = 9_007_199_254_740_991;
-// Recovery stays within the existing single-worker transaction budget; never
-// silently leave a partially protected set when the operation is too large.
-const MAX_RECEIPTS: u32 = 4096;
+// Maintenance has a separate bounded worker budget, with no partial commit.
+const RECOVERY_EXECUTION_BUDGET: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct ClockRecoveryCandidate {
@@ -25,6 +24,7 @@ pub struct ClockRecoveryCandidate {
     pub(crate) monotonic: Duration,
     pub previous_floor_utc: String,
     pub proposed_utc: String,
+    pub retained_receipts: i64,
 }
 
 pub(crate) fn check_generation(proposed: Option<i64>, current: i64) -> Result<(), StorageError> {
@@ -49,6 +49,11 @@ impl StorageHandle {
                 monotonic,
                 previous_floor_utc: date(conn, previous_floor_ms)?,
                 proposed_utc: date(conn, proposed_ms)?,
+                retained_receipts: conn
+                    .query_row("SELECT count(*) FROM memory_write_receipts", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(db)?,
             })
         })
         .await
@@ -78,7 +83,9 @@ impl StorageHandle {
         let after = clock.clone();
         let observed = Arc::new(Mutex::new(None));
         let committed_observation = Arc::clone(&observed);
-        self.write_tx_with_post_commit_observer(self.default_options(), move |tx| {
+        let mut options = self.default_options();
+        options.execution_timeout = RECOVERY_EXECUTION_BUDGET;
+        self.write_tx_with_post_commit_observer(options, move |tx| {
             let (floor, generation, wall, monotonic) = clock.blocked_forward_sample(tx)?;
             if floor != candidate.previous_floor_ms || generation != candidate.generation {
                 return Err(preview_changed());
@@ -99,25 +106,27 @@ impl StorageHandle {
                  WHERE expires_at_ms > ?2",
                 params![until, floor],
             ).map_err(db)?)?;
-            let receipts = {
+            {
+                // Read one old receipt at a time. Write only to the separate
+                // marker table while this cursor is open; the source receipts
+                // are not removed until the entire scan succeeds.
                 let mut statement = tx.prepare(
-                    "SELECT project_id, principal_id, operation, idempotency_key FROM memory_write_receipts LIMIT ?1",
+                    "SELECT project_id, principal_id, operation, idempotency_key FROM memory_write_receipts",
                 ).map_err(db)?;
-                statement.query_map([MAX_RECEIPTS + 1], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-                }).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
-            };
-            if receipts.len() > MAX_RECEIPTS as usize {
-                return Err(StorageError::Conflict("clock recovery receipt budget exceeded".to_owned()));
-            }
-            for (project, principal, operation, key) in &receipts {
-                let key_mac = fingerprint(tx, project, principal, operation, key)?;
-                tx.execute(
-                    "INSERT INTO memory_replay_blocks VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(project_id, principal_id, operation, key_mac)
-                     DO UPDATE SET expires_at_ms = max(expires_at_ms, excluded.expires_at_ms)",
-                    params![project, principal, operation, key_mac.as_slice(), until],
-                ).map_err(db)?;
+                let mut rows = statement.query([]).map_err(db)?;
+                while let Some(row) = rows.next().map_err(db)? {
+                    let project: String = row.get(0).map_err(db)?;
+                    let principal: String = row.get(1).map_err(db)?;
+                    let operation: String = row.get(2).map_err(db)?;
+                    let key: String = row.get(3).map_err(db)?;
+                    let key_mac = fingerprint(tx, &project, &principal, &operation, &key)?;
+                    tx.execute(
+                        "INSERT INTO memory_replay_blocks VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(project_id, principal_id, operation, key_mac)
+                         DO UPDATE SET expires_at_ms = max(expires_at_ms, excluded.expires_at_ms)",
+                        params![project, principal, operation, key_mac.as_slice(), until],
+                    ).map_err(db)?;
+                }
             }
             let quarantined_receipts = count(tx.execute("DELETE FROM memory_write_receipts", []).map_err(db)?)?;
             let revoked_agents = count(tx.execute(

@@ -1252,3 +1252,104 @@ async fn slow_http_header_timeout_and_tcp_connection_limit_enforced() {
     drop(held);
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clock_recovery_uses_existing_admin_control_and_is_readable_after_restart() {
+    let temp = TempDirGuard::new("clock-control-history");
+    let config = DaemonConfig {
+        data_dir: Some(temp.0.join("data")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        ..DaemonConfig::default()
+    };
+    let daemon = RunningDaemon::start(config.clone()).await.unwrap();
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    let (_, _, _, old_agent_token) = identity_agent(&control, &daemon, 600).await;
+    let fixture_db = daemon.paths().db_file.clone();
+    daemon.shutdown().await.unwrap();
+
+    // Prepare a historical, test-only database while the Daemon is stopped.
+    // This does not change the host wall clock or use an existing user's data.
+    let (fixture, _) =
+        mnemosyne_storage::StorageWorker::open(mnemosyne_storage::StorageConfig::new(fixture_db))
+            .unwrap();
+    fixture.handle().write_tx(|tx| {
+        tx.execute_batch(
+            "UPDATE security_clock SET last_accepted_ms = last_accepted_ms - 7776000000;
+             UPDATE identity_agent_credentials
+             SET issued_at_ms = issued_at_ms - 7776000000, expires_at_ms = expires_at_ms - 7776000000;",
+        ).map_err(|err| mnemosyne_storage::StorageError::Io(err.to_string()))
+    }).await.unwrap();
+    fixture.shutdown().await.unwrap();
+
+    let daemon = RunningDaemon::start(config.clone()).await.unwrap();
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    let preview = control
+        .identity(&Admin::ClockRecoveryPreview)
+        .await
+        .unwrap();
+    let id: Uuid = serde_json::from_value(preview["recovery_id"].clone()).unwrap();
+    assert_ne!(preview["previous_floor_utc"], preview["proposed_utc"]);
+    assert!(
+        control
+            .identity(&Admin::ClockRecoveryCommit {
+                recovery_id: id,
+                confirm: false
+            })
+            .await
+            .is_err()
+    );
+    let response = control
+        .identity(&Admin::ClockRecoveryCommit {
+            recovery_id: id,
+            confirm: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(response["write_generation"], 1);
+    assert_eq!(response["revoked_agents"], 1);
+    assert_eq!(
+        control
+            .identity(&Admin::ClockRecoveryStatus {
+                recovery_id: Some(id)
+            })
+            .await
+            .unwrap()["recovery"],
+        response
+    );
+    assert_eq!(
+        call_identity_mcp(&daemon, &old_agent_token, "daemon_health", json!({}))
+            .await
+            .0,
+        401
+    );
+    daemon.shutdown().await.unwrap();
+
+    let daemon = RunningDaemon::start(config).await.unwrap();
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    assert_eq!(
+        control
+            .identity(&Admin::ClockRecoveryStatus {
+                recovery_id: Some(id)
+            })
+            .await
+            .unwrap()["recovery"],
+        response
+    );
+    assert!(
+        control
+            .identity(&Admin::ClockRecoveryCommit {
+                recovery_id: id,
+                confirm: true
+            })
+            .await
+            .is_err()
+    );
+    let (_, _, _, fresh_token) = identity_agent(&control, &daemon, 600).await;
+    assert_eq!(
+        call_identity_mcp(&daemon, &fresh_token, "daemon_health", json!({}))
+            .await
+            .0,
+        200
+    );
+    daemon.shutdown().await.unwrap();
+}

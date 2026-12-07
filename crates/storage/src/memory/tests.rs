@@ -1879,3 +1879,46 @@ async fn reviewed_clock_recovery_preserves_invariants_after_months_and_lost_repl
     assert_ne!(committed.memory_id, original.memory_id);
     worker.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn clock_recovery_streams_more_than_4096_ordinary_committed_receipts() {
+    let clock = TestClock::new();
+    let start = clock.wall();
+    let f = Fixture::new_with_clock("large-ordinary-clock-recovery", clock).await;
+    let mut pointer = f
+        .storage
+        .create_memory(f.agent, create(f.project, "root-key", "first"))
+        .await
+        .unwrap();
+    for i in 1..4100 {
+        pointer = f
+            .storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    pointer.memory_id,
+                    pointer.revision,
+                    &format!("edit-{i}"),
+                    &format!("content-{i}"),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(f.counts().await, (1, 4100, 4100, 4100));
+    f.worker.shutdown().await.unwrap();
+    let resumed = TestClock::new();
+    resumed.at(start + Duration::from_secs(90 * 24 * 3600), Duration::ZERO);
+    let (worker, _) = StorageWorker::open_with_clock(f.config, (), resumed).unwrap();
+    let store = worker.handle();
+    let candidate = store.clock_recovery_preview().await.unwrap();
+    assert_eq!(candidate.retained_receipts, 4100);
+    let event = store
+        .confirm_clock_recovery(f.admin, Uuid::new_v4(), candidate)
+        .await
+        .unwrap();
+    assert_eq!(event.quarantined_receipts, 4100);
+    assert_eq!(erasure_fixture_counts(&store).await, (0, 4100));
+    worker.shutdown().await.unwrap();
+}
