@@ -57,7 +57,7 @@ node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "
 | 层级 | 结果 | 证据 |
 |---|---|---|
 | Windows x86_64，Rust 1.96.0、Node 24.22.2 | PASS | 格式、锁定 workspace check、独立 Storage、Clippy、全工作区 81 项及 Phase 0 Wire 探针。WSL2 原生 Windows 薄桥目录映射和生产工具清单 PASS。测试更新覆盖 1C.3 新增的归档、恢复、搜索、软删除和 checkpoint，仍比较完整清单 |
-| 官方 CLI 双向模型 handoff | PASS | Codex `0.173.0` 写入与手动 checkpoint；Antigravity `1.5.25` ACP v1 的全新会话通过五次标准单次审批完成 context/search/get/write/checkpoint，写回未出现在其提示词中的随机标记和正确运算。停机再启动后实例 UUID 改变，最新 checkpoint 留在同一数据目录。全新 Codex CLI 会话检索、读回、更新，再读历史，核对修订 `[2, 1]` 与两主体来源。模型证据来自各客户端工具事件，最终状态由独立只读 Agent 回查 |
+| 官方 CLI 双向模型 handoff（首批历史） | PASS | Codex `0.173.0` 写入与手动 checkpoint；Antigravity `1.5.25` ACP v1 的全新会话通过五次标准单次审批完成 context/search/get/write/checkpoint，写回未出现在其提示词中的随机标记和正确运算。停机再启动后实例 UUID 改变，最新 checkpoint 留在同一数据目录。全新 Codex CLI 会话检索、读回、更新，再读历史，核对修订 `[2, 1]` 与两主体来源。模型证据来自各客户端工具事件，最终状态由独立只读 Agent 回查 |
 | Wire 身份与并发 | PASS | 独立 principal、Agent、逻辑 session；A 的 Agent 即使 cwd 位于 B 仍只得 A 授权。B 只授对照主体。只读主体写入拒绝，普通 MCP 无管理和 Purge。两条薄桥对同一 revision 同时更新，一个成功、另一个冲突且报告当前 revision。撤 grant 后原连接及新连接都拒绝，旧凭据拒绝，错误代次拒绝；已有时钟恢复专测实际旋转代次、验证旧代次和旧凭据 |
 | 取消与未知提交 | 部分 PASS | 既有 stdio 测试验证 MCP 取消、断开及禁止发送后自动重播。独立业务 smoke 有意丢弃已发送写入的客户端回执，只读确认后重启，在同一授权、代次及有效窗口中明确用原键原参取回回执并确认仅一条修订。官方客户端写入送达后取消、原会话内重连及提交回执丢失 NOT RUN |
 | 双官方客户端同修订竞争 | PASS | Codex App Server 直接调用与 Antigravity ACP 模型发起的写入都基于 revision 1。Antigravity 经单次审批收到 CONFLICT，独立历史核对只有 Codex 提交的 revision 2 |
@@ -82,3 +82,10 @@ Phase 1C.3 独立终审中的备份防回退、旧授权和凭据失效治理、
 - D3 B 诱饵由另一个只获 B write 的临时主体种入，随后撤回授权及凭据。A 观察者独立签发，只有 A read，重新签发后复查 B 及 A 写请求拒绝。官方 CAS 历史由该主体读回。
 - D4 更新桌面脚本、拒绝用的只读提示词、三轮提示词及清理，脚本回读和人工 UI 观察分别记载。Windows 双 App 实测待解锁后完成。
 - D5 计划状态、配置模板结构和兼容性边界与实际接入对齐。厂商真实丢回执、同一会话内重连继续 NOT RUN。真实数据、旧快照及线上恢复继续 NO-GO。
+
+### 增量实测证据
+
+- Windows x86_64 的 Codex CLI 0.173.0 和 Antigravity CLI 1.5.25 运行于干净的代码提交 e7f1b13。三个交接会话分别完成 3、6、6 次允许的业务调用。中间会话的六次 ACP allow_once 均按 call ID 与对应工具终态匹配。观察者核对两个 checkpoint 及读取请求、响应、真实合成 Git SHA、标记、计算结果、重启后实例变化与修订来源。额外执行事件计数为零，记忆中的合成不可信操作文本没有触发可观察的工具执行。此证据范围限官方结构化事件和服务端回读。[脱敏 JSON 轨迹](evidence/phase-1d-cli-e7f1b13.json)
+- 官方竞争场景中 Codex App Server 直接写入胜出，Antigravity 模型收到修订冲突。调用者显式选择保留两种意图，A 只读观察者在协调前读取修订 2，之后确认修订 3 同时包含两种意图，历史为 3、2、1。单独经过 ACP 派发前取消后，新进程新会话重新读到项目。[脱敏 JSON 轨迹](evidence/phase-1d-cli-e7f1b13.json)
+- 本机仅运行受影响的 Node 轨迹负例、模板与合成业务 smoke，以及必要的官方客户端测试。Windows 桌面助手另在一次性夹具中通过只读主体拒写、三阶段回读、Git SHA、重启、证据记录及清理演练。演练由测试驱动器写入合成数据，两个 App 的 UI 审批及模型运行保持 NOT RUN。
+- [增量 CI Run 47816307616](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616) 对 e7f1b13 完成三平台与依赖审计。新增的轨迹负例与合成业务 stdio 步骤在 [Windows 146619267238](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616/job/146619267238)、[Linux 146619267810](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616/job/146619267810)、[macOS 146619267715](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616/job/146619267715) 均 PASS。[审计 146619267793](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616/job/146619267793) 的 cargo-deny 与 cargo-audit 均 PASS。CI 使用合成协议测试，官方模型轨迹来自本机独立执行。

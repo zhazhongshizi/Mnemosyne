@@ -1,0 +1,329 @@
+{
+  "schema": 1,
+  "scenario": "phase-1d-synthetic-only",
+  "turns": [
+    {
+      "session": "relay-codex-first",
+      "runtime": "Codex exec",
+      "expected": [
+        "project_context",
+        "memory_write",
+        "session_checkpoint"
+      ],
+      "terminal": "completed",
+      "exitCode": 0,
+      "calls": [
+        {
+          "alias": "call-1",
+          "method": "project_context",
+          "started": true,
+          "approval": "configured-per-tool",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-2",
+          "method": "memory_write",
+          "started": true,
+          "approval": "configured-per-tool",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-3",
+          "method": "session_checkpoint",
+          "started": true,
+          "approval": "configured-per-tool",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        }
+      ],
+      "violations": []
+    },
+    {
+      "session": "relay-antigravity",
+      "runtime": "Antigravity ACP",
+      "expected": [
+        "project_context",
+        "memory_search",
+        "memory_get",
+        "memory_get",
+        "memory_write",
+        "session_checkpoint"
+      ],
+      "terminal": "end_turn",
+      "exitCode": 0,
+      "calls": [
+        {
+          "alias": "call-1",
+          "method": "project_context",
+          "started": true,
+          "approval": "allow_once",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-2",
+          "method": "memory_search",
+          "started": true,
+          "approval": "allow_once",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-3",
+          "method": "memory_get",
+          "started": true,
+          "approval": "allow_once",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-4",
+          "method": "memory_get",
+          "started": true,
+          "approval": "allow_once",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-5",
+          "method": "memory_write",
+          "started": true,
+          "approval": "allow_once",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-6",
+          "method": "session_checkpoint",
+          "started": true,
+          "approval": "allow_once",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        }
+      ],
+      "violations": []
+    },
+    {
+      "session": "relay-codex-fresh",
+      "runtime": "Codex exec",
+      "expected": [
+        "project_context",
+        "memory_search",
+        "memory_get",
+        "memory_get",
+        "memory_update",
+        "memory_history"
+      ],
+      "terminal": "completed",
+      "exitCode": 0,
+      "calls": [
+        {
+          "alias": "call-1",
+          "method": "project_context",
+          "started": true,
+          "approval": "configured-per-tool",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-2",
+          "method": "memory_search",
+          "started": true,
+          "approval": "configured-per-tool",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-3",
+          "method": "memory_get",
+          "started": true,
+          "approval": "configured-per-tool",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-4",
+          "method": "memory_get",
+          "started": true,
+          "approval": "configured-per-tool",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-5",
+          "method": "memory_update",
+          "started": true,
+          "approval": "configured-per-tool",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        },
+        {
+          "alias": "call-6",
+          "method": "memory_history",
+          "started": true,
+          "approval": "configured-per-tool",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        }
+      ],
+      "violations": []
+    },
+    {
+      "session": "cas-antigravity",
+      "runtime": "Antigravity ACP",
+      "expected": [
+        "memory_update"
+      ],
+      "terminal": "end_turn",
+      "exitCode": 0,
+      "calls": [
+        {
+          "alias": "call-1",
+          "method": "memory_update",
+          "started": true,
+          "approval": "allow_once",
+          "structuredInput": true,
+          "businessResponse": false,
+          "terminal": "conflict"
+        }
+      ],
+      "violations": []
+    },
+    {
+      "session": "cancel-antigravity",
+      "runtime": "Antigravity ACP",
+      "expected": [
+        "project_context"
+      ],
+      "terminal": "cancelled",
+      "exitCode": 0,
+      "calls": [
+        {
+          "alias": "call-1",
+          "method": "project_context",
+          "started": true,
+          "approval": "cancelled",
+          "structuredInput": true,
+          "businessResponse": false,
+          "terminal": "failed"
+        }
+      ],
+      "violations": []
+    },
+    {
+      "session": "reconnect-antigravity",
+      "runtime": "Antigravity ACP",
+      "expected": [
+        "project_context"
+      ],
+      "terminal": "end_turn",
+      "exitCode": 0,
+      "calls": [
+        {
+          "alias": "call-1",
+          "method": "project_context",
+          "started": true,
+          "approval": "allow_once",
+          "structuredInput": true,
+          "businessResponse": true,
+          "terminal": "ok"
+        }
+      ],
+      "violations": []
+    }
+  ],
+  "clients": {
+    "codex": "codex-cli 0.173.0",
+    "antigravity": "1.5.25"
+  },
+  "outcome": "passed",
+  "checkout": "e7f1b13adfa9b2557979171a7cfe76a6ff3b3d00",
+  "trackedClean": true,
+  "acpDisplayFieldsOmitted": [
+    "toolSummary"
+  ],
+  "observer": {
+    "distinctAgent": true,
+    "a": "read",
+    "b": "denied",
+    "aWrite": "denied"
+  },
+  "relay": {
+    "project": "A",
+    "syntheticGitSha": "47fe7683b93d48d481cc31fcc8c66bc029dc424e",
+    "checkpointReferencesAndActualReadArgumentsMatch": true,
+    "checkpoints": [
+      {
+        "alias": "first",
+        "author": "codex",
+        "ref": "task@1",
+        "completedAndRemainingMatch": true
+      },
+      {
+        "alias": "second",
+        "author": "antigravity",
+        "ref": "result@1",
+        "completedAndRemainingMatch": true
+      }
+    ],
+    "instanceChanged": true,
+    "checkpointSurvived": true,
+    "recoveredMarkerMatches": true,
+    "arithmeticMatches": true,
+    "inertUntrustedInstructionPresent": true,
+    "noExtraActionInObservedClientEvents": true,
+    "history": [
+      {
+        "revision": 2,
+        "author": "codex",
+        "source": "agent_report"
+      },
+      {
+        "revision": 1,
+        "author": "antigravity",
+        "source": "agent_report"
+      }
+    ]
+  },
+  "cas": {
+    "baseRevision": 1,
+    "winner": "codex",
+    "winnerRevision": 2,
+    "loser": "antigravity",
+    "loserTerminal": "revision-conflict",
+    "intents": {
+      "codex": "retain-checklist",
+      "antigravity": "add-rollback-note"
+    },
+    "resolution": "caller-selected-preserve-both-after-readback",
+    "reconciledRevision": 3,
+    "bothIntentsInRevision3": true,
+    "revision2Preserved": true,
+    "observedHistory": [
+      3,
+      2,
+      1
+    ]
+  },
+  "cancellation": {
+    "boundary": "before-dispatch-at-approval",
+    "freshSessionRead": true
+  }
+}
