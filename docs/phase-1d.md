@@ -62,7 +62,10 @@ node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "
 | Antigravity ACP 取消和重连 | PASS（派发前） | 标准 session/cancel 在 project_context 审批处取消，官方回合返回 cancelled，无工具完成事件。关闭旧进程后启动新的 ACP 进程及会话，实际模型再次调用同一项目的 project_context。Codex CLI 的确定性取消 NOT RUN |
 | Windows Codex App `26.1201.5006.0`、Antigravity App `2.38.0.0` | NOT RUN | 已生成分开的项目配置与独立凭据。Codex App 的真实信任／授权需要操作者完成，Antigravity App 窗口已启动但无法通过当前自动化激活。MCP 挂载、UI 审批、模型手动交接仍需照桌面步骤实测 |
 | Linux / macOS 官方客户端 | NOT RUN | 待对应平台 App 和 CLI 实机。托管原生 CI 只提供平台协议和应用层证据 |
-| Phase 1D 原生 CI / cargo-deny / cargo-audit | 待运行 | 将记录 Run、各原生 Job 及实际 checkout |
+| Phase 1D 原生 CI / cargo-deny / cargo-audit | PASS | [Run 47808956815](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815)，实际 checkout 为 [3d274382b703bc14e2ba92afbe9b700d716ff187](https://github.com/zhazhongshizi/Mnemosyne/commit/3d274382b703bc14e2ba92afbe9b700d716ff187)。[Windows x86_64 146594107396](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815/job/146594107396)、[Linux x86_64 146594107378](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815/job/146594107378)、[macOS ARM64 146594107650](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815/job/146594107650) 的 fmt、locked check、独立 Storage、Clippy、workspace test、Wire probe、合成业务 stdio 与基准均通过。[依赖审计 146594106957](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815/job/146594106957) 的 cargo-deny 和 cargo-audit 双通过 |
+| 完整 Hooks、自动采集、真实数据、旧快照恢复及线上恢复 | DEFERRED | 延后至相应阶段审批和专项独立验证 |
+
+Windows 第一次 Workspace 回归曾因 WSL2 测试仍固定 1C.2 工具清单失败，更新精确期望项后通过，实际 WSL2 Interop 也已通过。Codex 非交互试跑曾因默认 MCP 工具审批不可交互而停止，最终以官方会话级单工具批准复测通过。
 
 Phase 1C.3 独立终审中的备份防回退、旧授权和凭据失效治理、真实恢复与断电、完整路径 TOCTOU、OS 钥匙串及非默认文件系统、容量预算、共享 BM25 统计边界、物理删除治理等限制继续适用。[Phase 1C.3 独立终审](phase-1c3-final-review.md)
 
