@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "scenario": "phase-1d-windows-desktop-synthetic-only",
+  "date_asia_shanghai": "2026-12-07",
+  "checkout_observed": "973268c4b0661cb6c2b4ba937d5ae2f20f37c1fe",
+  "synthetic_git_sha": "47fe7683b93d48d481cc31fcc8c66bc029dc424e",
+  "clients": {
+    "codex_app": "26.1201.5006.0",
+    "antigravity_app": "2.38.0.0"
+  },
+  "events": [
+    {
+      "step": "fixture-preflight",
+      "source": "readback",
+      "status": "PASS",
+      "observations": 1
+    },
+    {
+      "step": "codex-denial",
+      "source": "operator-ui",
+      "status": "PASS",
+      "observations": 1
+    },
+    {
+      "step": "antigravity-denial",
+      "source": "operator-ui",
+      "status": "PASS",
+      "observations": 1
+    },
+    {
+      "step": "seed",
+      "source": "readback",
+      "status": "PASS",
+      "observations": 1
+    },
+    {
+      "step": "result",
+      "source": "readback",
+      "status": "PASS",
+      "observations": 2
+    },
+    {
+      "step": "daemon-instance-changed-and-checkpoint-survived",
+      "source": "readback",
+      "status": "PASS",
+      "observations": 1
+    },
+    {
+      "step": "final",
+      "source": "readback",
+      "status": "PASS",
+      "observations": 1
+    },
+    {
+      "step": "grants-revoked-and-daemon-stopped",
+      "source": "readback",
+      "status": "PASS",
+      "observations": 1
+    }
+  ],
+  "revisions": [
+    {
+      "revision": 2,
+      "author": "codex",
+      "source": "agent_report"
+    },
+    {
+      "revision": 1,
+      "author": "antigravity",
+      "source": "agent_report"
+    }
+  ],
+  "manual_notes": [
+    "Codex initial read succeeded without a visible rejection; new local conversation produced an explicit user rejection on retest.",
+    "Antigravity initial tool discovery failed in the Codex folder. The dedicated Antigravity workspace loaded the plugin and the operator denied the read.",
+    "The Antigravity denial probe displayed an additional file-analysis event before the rejected MCP call."
+  ],
+  "not_run": [
+    "desktop-stop",
+    "vendor-lost-reply",
+    "same-session-reconnect",
+    "complete-structured-per-call-desktop-trace"
+  ]
+}

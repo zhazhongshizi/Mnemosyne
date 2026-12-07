@@ -12,7 +12,7 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 
 | 平台 | 目标 | 原生构建与协议测试 | 官方客户端/桌面 |
 |---|---|---|---|
-| Windows x86_64 | Tier 1，MSVC | PASS，本机 25H2 build 26200、`rustc 1.96.0`；托管 `windows-2022`（Phase 0 Run `47618082934`、Phase 1A 存储验证 Run `47620847208` 及 Phase 1B Daemon/PAL/薄桥验证 Run `47640416871` / Job `146053284917`，`x86_64-pc-windows-msvc`）PASS | Codex CLI `0.173.0` + AGY CLI `1.5.25` 本机探针实测 PASS；桌面 UI `unknown`（NOT RUN） |
+| Windows x86_64 | Tier 1，MSVC | PASS，本机 25H2 build 26200、`rustc 1.96.0`；托管 `windows-2022`（Phase 0 Run `47618082934`、Phase 1A 存储验证 Run `47620847208` 及 Phase 1B Daemon/PAL/薄桥验证 Run `47640416871` / Job `146053284917`，`x86_64-pc-windows-msvc`）PASS | Codex CLI `0.173.0` + AGY CLI `1.5.25` 本机探针实测 PASS；Windows 双 App 合成主流程见 Phase 1D |
 | Linux x86_64 | Tier 1，GNU | PASS，托管 `ubuntu-24.04`（Phase 0 Run `47618082934`、Phase 1A 存储验证 Run `47620847208` 及 Phase 1B Daemon/PAL/薄桥验证 Run `47640416871` / Job `146053284916`，`x86_64-unknown-linux-gnu`；`audit` Job `146053284674` PASS；发行包 glibc 基线另行解耦） | `unknown`（NOT RUN，真机客户端待测） |
 | macOS ARM64 | Tier 1，Apple Silicon | PASS，托管 `macos-15`（Phase 0 Run `47618082934`、Phase 1A 存储验证 Run `47620847208` 及 Phase 1B Daemon/PAL/薄桥验证 Run `47640416871` / Job `146053284834`，`macos-15-arm64` / `aarch64-apple-darwin`） | `unknown`（NOT RUN，真机客户端待测） |
 | Windows ARM64、Linux ARM64、macOS x86_64 | Tier 2 | NOT RUN（实验性） | `unknown`（NOT RUN） |
@@ -55,10 +55,10 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 |---|---|---|
 | Windows x86_64 · Codex CLI `0.173.0` | `supported`。隔离 TOML → 本地 stdio 薄桥 → 认证环回 MCP。App Server 直接发现并调用 `project_context`、`memory_write`、`memory_get`，跨项目被拒 | `supported`。`exec --ephemeral` 的应用层新会话执行写入、checkpoint 和另一轮修订。使用会话级官方单工具批准。重启后新会话从同一数据目录恢复。桌面审批单列 |
 | Windows x86_64 · Antigravity CLI `1.5.25` | `supported`。工作区原生插件静态 strict 检查，ACP v1 独立会话传入 stdio 配置。实际可用工具由模型调用确认。插件全称预算按发现的全部工具计算，最长 32/64 | `supported`。标准 ACP `allow_once`，真实模型完成项目上下文、检索、读取、写入、checkpoint。派发前 ACP 取消及断开后新会话读回 PASS。工作区插件自身的模型运行和同一 ACP 会话断后重连保持 `unknown` |
-| Windows x86_64 · Codex App `26.1201.5006.0`（已安装 Runtime 包 `26.1205.1369.0`） | `unknown` / NOT RUN。已准备独立项目 TOML | 配置识别、握手、发现、模型、UI 审批、取消和重连 NOT RUN |
-| Windows x86_64 · Antigravity App `2.38.0.0` | `unknown` / NOT RUN。已准备独立工作区插件，已核对签名。自动化找到窗口，但启动后无法激活到可操作界面 | 配置识别、握手、发现、模型、UI 审批、取消和重连 NOT RUN |
+| Windows x86_64 · Codex App `26.1201.5006.0` | `supported`。受信任合成项目的 .codex/config.toml，stdio 薄桥连接环回 MCP。工具发现和实际调用通过 | `supported`。本地会话首次读取成功，切到人工审批的新会话后成功拒绝。正式写入、手动 checkpoint 和重启后新会话修订通过。App Stop、同会话断后重连及丢回执保持 `unknown` |
+| Windows x86_64 · Antigravity App `2.38.0.0` | `supported`。合成工作区插件 .agents/plugins/mnem 加载 mnem_mem，经 stdio 薄桥访问同一环回 MCP | `supported`。人工拒绝只读调用，新会话通过真实模型恢复任务并写入结果及 checkpoint。App Stop、同会话断后重连及丢回执保持 `unknown` |
 | Linux x86_64 / macOS ARM64 · Codex CLI／App、Antigravity CLI／App | `unknown` / NOT RUN | 原生 CI 覆盖 Wire 和业务 stdio，官方客户端须另行实测 |
 
 取消、断连、写入对账及三平台 CI 的详细验证范围见 [Phase 1D](phase-1d.md)。
 
-第一批复核增量为 Windows CLI 增加按 call ID 的审批、次数、业务结果及调用参数核对。存档仅使用合成环境中的脱敏别名与验证结果。两款 Windows Desktop App 的挂载、审批和模型行为仍为 unknown。见[第一批独立复核](phase-1d-review.md)和[增量验收](phase-1d.md#第一批复核增量)。
+第一批复核增量为 Windows CLI 增加按 call ID 的审批、次数、业务结果及调用参数核对。存档仅使用合成环境中的脱敏别名与验证结果。Windows 双 App 的项目级挂载、人工拒绝及合成模型交接另有[桌面实测证据](phase-1d.md#windows-桌面实测证据)。见[第一批独立复核](phase-1d-review.md)和[增量验收](phase-1d.md#第一批复核增量)。

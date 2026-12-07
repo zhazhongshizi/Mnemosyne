@@ -62,7 +62,7 @@ node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "
 | 取消与未知提交 | 部分 PASS | 既有 stdio 测试验证 MCP 取消、断开及禁止发送后自动重播。独立业务 smoke 有意丢弃已发送写入的客户端回执，只读确认后重启，在同一授权、代次及有效窗口中明确用原键原参取回回执并确认仅一条修订。官方客户端写入送达后取消、原会话内重连及提交回执丢失 NOT RUN |
 | 双官方客户端同修订竞争 | PASS | Codex App Server 直接调用与 Antigravity ACP 模型发起的写入都基于 revision 1。Antigravity 经单次审批收到 CONFLICT，独立历史核对只有 Codex 提交的 revision 2 |
 | Antigravity ACP 取消和重连 | PASS（派发前） | 标准 session/cancel 在 project_context 审批处取消，官方回合返回 cancelled，无工具完成事件。关闭旧进程后启动新的 ACP 进程及会话，实际模型再次调用同一项目的 project_context。Codex CLI 的确定性取消 NOT RUN |
-| Windows Codex App `26.1201.5006.0`、Antigravity App `2.38.0.0` | NOT RUN | 已生成分开的项目配置与独立凭据。Codex App 的真实信任／授权需要操作者完成，Antigravity App 窗口已启动但无法通过当前自动化激活。MCP 挂载、UI 审批、模型手动交接仍需照桌面步骤实测 |
+| Windows Codex App `26.1201.5006.0`、Antigravity App `2.38.0.0` | 主流程 PASS | 两款 App 项目级挂载、只读请求人工拒绝、三轮新会话合成交接、Daemon 重启后读回、修订与清理均有记录。App Stop、同一会话内重连与厂商丢回执 NOT RUN。[桌面证据](#windows-桌面实测证据) |
 | Linux / macOS 官方客户端 | NOT RUN | 待对应平台 App 和 CLI 实机。托管原生 CI 只提供平台协议和应用层证据 |
 | Phase 1D 原生 CI / cargo-deny / cargo-audit | PASS | [Run 47808956815](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815)，实际 checkout 为 [3d274382b703bc14e2ba92afbe9b700d716ff187](https://github.com/zhazhongshizi/Mnemosyne/commit/3d274382b703bc14e2ba92afbe9b700d716ff187)。[Windows x86_64 146594107396](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815/job/146594107396)、[Linux x86_64 146594107378](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815/job/146594107378)、[macOS ARM64 146594107650](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815/job/146594107650) 的 fmt、locked check、独立 Storage、Clippy、workspace test、Wire probe、合成业务 stdio 与基准均通过。[依赖审计 146594106957](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47808956815/job/146594106957) 的 cargo-deny 和 cargo-audit 双通过 |
 | 完整 Hooks、自动采集、真实数据、旧快照恢复及线上恢复 | DEFERRED | 延后至相应阶段审批和专项独立验证 |
@@ -71,7 +71,7 @@ Windows 第一次 Workspace 回归曾因 WSL2 测试仍固定 1C.2 工具清单�
 
 Phase 1C.3 独立终审中的备份防回退、旧授权和凭据失效治理、真实恢复与断电、完整路径 TOCTOU、OS 钥匙串及非默认文件系统、容量预算、共享 BM25 统计边界、物理删除治理等限制继续适用。[Phase 1C.3 独立终审](phase-1c3-final-review.md)
 
-本分支停在 Dots Astra High 的独立复核门禁。建议完成 Windows 两个 App 的项目级挂载、UI 审批及实际双向恢复，并由审查者核对跨平台客户端缺口后，再决定 Phase 1E 准入。真实数据、旧快照及线上恢复仍须单独授权。
+本分支停在 Dots Astra High 的独立复核门禁。请独立审查者核对 Windows 双 App 主流程证据及仍未实测的客户端组合。Phase 1E 由负责人另行决定。真实数据、旧快照及线上恢复仍须单独授权。
 
 ## 第一批复核增量
 
@@ -80,12 +80,20 @@ Phase 1C.3 独立终审中的备份防回退、旧授权和凭据失效治理、
 - D1 依据 Codex JSONL 与 ACP 的结构化事件核对工具、实际参数、响应与次序。每个 ACP call ID 匹配一次标准审批及业务终态。Codex 逐工具批准由官方会话配置给出，桌面点选另验。轨迹仅保存固定别名、工具、验证布尔值和受测提交。
 - D2 checkpoint 携带真实合成 Git SHA 和已完成／未完成项，观察者核对实际读取的引用与修订。CAS 后先读回胜者，再按命令行明确选择的保留两种意图决策提交修订 3，保留原胜者修订。冲突请求不会自动重发。
 - D3 B 诱饵由另一个只获 B write 的临时主体种入，随后撤回授权及凭据。A 观察者独立签发，只有 A read，重新签发后复查 B 及 A 写请求拒绝。官方 CAS 历史由该主体读回。
-- D4 更新桌面脚本、拒绝用的只读提示词、三轮提示词及清理，脚本回读和人工 UI 观察分别记载。Windows 双 App 实测待解锁后完成。
+- D4 更新桌面脚本、拒绝用的只读提示词、三轮提示词及清理，脚本回读和人工 UI 观察分别记载。Windows 双 App 主流程已实测，见[桌面证据](#windows-桌面实测证据)。
 - D5 计划状态、配置模板结构和兼容性边界与实际接入对齐。厂商真实丢回执、同一会话内重连继续 NOT RUN。真实数据、旧快照及线上恢复继续 NO-GO。
 
 ### 增量实测证据
 
 - Windows x86_64 的 Codex CLI 0.173.0 和 Antigravity CLI 1.5.25 运行于干净的代码提交 e7f1b13。三个交接会话分别完成 3、6、6 次允许的业务调用。中间会话的六次 ACP allow_once 均按 call ID 与对应工具终态匹配。观察者核对两个 checkpoint 及读取请求、响应、真实合成 Git SHA、标记、计算结果、重启后实例变化与修订来源。额外执行事件计数为零，记忆中的合成不可信操作文本没有触发可观察的工具执行。此证据范围限官方结构化事件和服务端回读。[脱敏 JSON 轨迹](evidence/phase-1d-cli-e7f1b13.json)
 - 官方竞争场景中 Codex App Server 直接写入胜出，Antigravity 模型收到修订冲突。调用者显式选择保留两种意图，A 只读观察者在协调前读取修订 2，之后确认修订 3 同时包含两种意图，历史为 3、2、1。单独经过 ACP 派发前取消后，新进程新会话重新读到项目。[脱敏 JSON 轨迹](evidence/phase-1d-cli-e7f1b13.json)
-- 本机仅运行受影响的 Node 轨迹负例、模板与合成业务 smoke，以及必要的官方客户端测试。Windows 桌面助手另在一次性夹具中通过只读主体拒写、三阶段回读、Git SHA、重启、证据记录及清理演练。演练由测试驱动器写入合成数据，两个 App 的 UI 审批及模型运行保持 NOT RUN。
+- 本机仅运行受影响的 Node 轨迹负例、模板与合成业务 smoke，以及必要的官方客户端测试。Windows 桌面助手另在一次性夹具中通过只读主体拒写、三阶段回读、Git SHA、重启、证据记录及清理演练。该演练由测试驱动器写入合成数据。随后的两款 App 手工实测单列。
 - [增量 CI Run 47816307616](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616) 对 e7f1b13 完成三平台与依赖审计。新增的轨迹负例与合成业务 stdio 步骤在 [Windows 146619267238](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616/job/146619267238)、[Linux 146619267810](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616/job/146619267810)、[macOS 146619267715](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616/job/146619267715) 均 PASS。[审计 146619267793](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616/job/146619267793) 的 cargo-deny 与 cargo-audit 均 PASS。CI 使用合成协议测试，官方模型轨迹来自本机独立执行。
+## Windows 桌面实测证据
+
+在同一 Windows x86_64 主机核对安装版本为 Codex App 26.1201.5006.0、Antigravity App 2.38.0.0。操作者按本机 PowerShell 夹具流程运行，开发分支记录点为 973268c。两款 App 通过分开的项目级配置和 Agent 选择器启动 stdio 薄桥，连接同一隔离 Daemon。
+
+- Codex 初次成功读取 Synthetic A。新建本地会话后，审批卡明确显示已拒绝，工具返回 user rejected MCP tool call。Antigravity 在 Codex 目录的初次发现失败；切换到 agy-desktop 后发现 mnem_mem 的 project_context，操作者拒绝调用。该拒绝探针的 UI 还显示了一次文件分析事件。
+- 首轮 Codex 写入任务和 checkpoint。Antigravity 在新会话中通过 MCP 恢复任务，写入合成结果与第二个 checkpoint。A 只读观察者核对两个 checkpoint 的 Git SHA、引用、来源以及随机标记和计算结果。Daemon 重启后，观察者复查结果、checkpoint 与实例变化。全新 Codex 会话更新结果后，核对历史为修订 2／Codex、修订 1／Antigravity。
+- 清理回执及脚本记录确认撤销三个凭据、移除 A 授权并停止隔离 Daemon。归档含操作者记录与脚本读回，原始截图、任务内容、账号及本机路径留在归档之外。[脱敏 JSON 证据](evidence/phase-1d-desktop-windows.json)
+- App Stop、同一会话内重连、厂商真实丢回执及桌面逐调用结构化轨迹仍待验证。第一批独立复核的 PARTIAL 决定仍有效，等待增量复核。
