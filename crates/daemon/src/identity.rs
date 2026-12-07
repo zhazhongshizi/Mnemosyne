@@ -156,6 +156,47 @@ async fn execute_admin(
     let storage = &state.storage_handle;
     let admin = state.admin_principal;
     let response = match request {
+        AdminIdentityRequest::PurgeMemory {
+            project_id,
+            memory_id,
+            expected_revision,
+            write_generation,
+            confirm,
+            synthetic_data,
+        } => {
+            if !confirm || !synthetic_data {
+                return Err(AdminError::Rejected(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::InvalidArgument,
+                    "explicit confirmation of the soft-deleted target revision and synthetic-data use is required",
+                ));
+            }
+            let erased = storage
+                .purge_deleted_memory(
+                    admin,
+                    project_id,
+                    memory_id,
+                    expected_revision,
+                    write_generation,
+                )
+                .await?;
+            // This may fail independently after the logical transaction committed.
+            let checkpoint = storage.checkpoint_truncate().await;
+            let truncated = matches!(&checkpoint, Ok(stats) if stats.busy == 0 && stats.log_frames == 0 && stats.checkpointed_frames == 0);
+            json!({
+                "logical_state": "purged",
+                "tombstone": erased,
+                "wal": if truncated { "truncated" } else { "maintenance_pending" },
+                "external_backup_or_device_erasure": "not_guaranteed",
+            })
+        }
+        AdminIdentityRequest::MemoryPurgeStatus {
+            project_id,
+            memory_id,
+        } => {
+            let tombstone = storage.memory_purge_status(project_id, memory_id).await?;
+            json!({"tombstone": tombstone, "wal": "not_checked"})
+        }
         AdminIdentityRequest::ClockRecoveryPreview => {
             let mut pending = state.pending_clock_recovery.lock().await;
             *pending = None;

@@ -89,11 +89,7 @@ impl Query {
 }
 
 /// Update from the authoritative active pointer, in the caller's write transaction.
-pub(super) fn refresh(
-    tx: &Transaction<'_>,
-    project: &str,
-    memory: &str,
-) -> Result<(), StorageError> {
+fn refresh(tx: &Transaction<'_>, project: &str, memory: &str) -> Result<(), StorageError> {
     let index: i64 = tx
         .query_row(
             "INSERT INTO memory_search_rows(project_id, memory_id, revision)
@@ -122,6 +118,41 @@ pub(super) fn refresh(
         ));
     }
     Ok(())
+}
+
+pub(super) fn remove(
+    tx: &Transaction<'_>,
+    project: &str,
+    memory: &str,
+) -> Result<(), StorageError> {
+    let index: Option<i64> = tx.query_row(
+        "DELETE FROM memory_search_rows WHERE project_id = ?1 AND memory_id = ?2 RETURNING index_id",
+        params![project, memory], |row| row.get(0),
+    ).optional().map_err(db)?;
+    if let Some(index) = index {
+        tx.execute("DELETE FROM memory_fts WHERE rowid = ?1", [index])
+            .map_err(db)?;
+    }
+    Ok(())
+}
+
+pub(super) fn maintain(
+    tx: &Transaction<'_>,
+    project: &str,
+    memory: &str,
+) -> Result<(), StorageError> {
+    let status: String = tx
+        .query_row(
+            "SELECT status FROM memories WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, memory],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if status == "active" {
+        refresh(tx, project, memory)
+    } else {
+        remove(tx, project, memory)
+    }
 }
 
 fn page(conn: &Connection, request: SearchMemory) -> Result<MemorySearchPage, StorageError> {

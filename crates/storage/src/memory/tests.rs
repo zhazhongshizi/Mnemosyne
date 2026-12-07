@@ -751,7 +751,7 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4, 5, 6, 7]);
+    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8]);
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -1373,6 +1373,81 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         })
         .await
         .unwrap();
+
+    assert_eq!(
+        store
+            .migrate(&DAEMON_BOOTSTRAP_MIGRATIONS[..7])
+            .await
+            .unwrap()
+            .applied_versions,
+        [7]
+    );
+    const BROKEN_LIFECYCLE: &[Migration] = &[
+        DAEMON_BOOTSTRAP_MIGRATIONS[0],
+        DAEMON_BOOTSTRAP_MIGRATIONS[1],
+        DAEMON_BOOTSTRAP_MIGRATIONS[2],
+        DAEMON_BOOTSTRAP_MIGRATIONS[3],
+        DAEMON_BOOTSTRAP_MIGRATIONS[4],
+        DAEMON_BOOTSTRAP_MIGRATIONS[5],
+        DAEMON_BOOTSTRAP_MIGRATIONS[6],
+        Migration {
+            version: 8,
+            name: "add_memory_lifecycle",
+            sql: concat!(
+                include_str!("../memory_lifecycle_v8.sql"),
+                "INSERT INTO nonexistent_fixture VALUES (1);",
+            ),
+        },
+    ];
+    assert!(matches!(
+        store.migrate(BROKEN_LIFECYCLE).await,
+        Err(StorageError::MigrationFailed { version: 8, .. })
+    ));
+    store
+        .read(|conn| {
+            let health = crate::inspect_health(conn)?;
+            assert_eq!(health.user_version, 7);
+            assert_eq!(health.foreign_key_violations, 0);
+            let bodies: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM memory_revisions WHERE body = 'sample'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(db)?;
+            assert_eq!(bodies, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .migrate(DAEMON_BOOTSTRAP_MIGRATIONS)
+            .await
+            .unwrap()
+            .applied_versions,
+        [8]
+    );
+    store
+        .read(|conn| {
+            let health = crate::inspect_health(conn)?;
+            assert_eq!(health.user_version, 8);
+            assert_eq!(health.foreign_key_violations, 0);
+            let result: (i64, String, i64, i64) = conn
+                .query_row(
+                    "SELECT m.current_revision, r.lifecycle_status, e.event_id, w.expires_at_ms
+             FROM memories m JOIN memory_revisions r USING(project_id, memory_id)
+             JOIN memory_audit_events e USING(project_id, memory_id, revision)
+             JOIN memory_write_receipts w USING(project_id, memory_id, revision)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(db)?;
+            assert_eq!(result, (1, "active".to_owned(), 1, 1000));
+            Ok(())
+        })
+        .await
+        .unwrap();
     worker.shutdown().await.unwrap();
 }
 
@@ -1878,6 +1953,465 @@ async fn reviewed_clock_recovery_preserves_invariants_after_months_and_lost_repl
     let committed = store.create_memory(auth, new).await.unwrap();
     assert_ne!(committed.memory_id, original.memory_id);
     worker.shutdown().await.unwrap();
+}
+
+fn change(project_id: ProjectId, saved: &MemoryReceipt, key: &str) -> ChangeMemoryState {
+    ChangeMemoryState {
+        project_id,
+        memory_id: saved.memory_id,
+        expected_revision: saved.revision,
+        idempotency_key: key.to_owned(),
+        write_generation: None,
+        reason: "synthetic state decision".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_scope_cas_and_receipts_respect_current_state() {
+    let f = Fixture::new("lifecycle-state").await;
+    let initial = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(f.project, "original", "lifecycle synthetic state"),
+        )
+        .await
+        .unwrap();
+    let archive = f
+        .storage
+        .archive_memory(f.agent, change(f.project, &initial, "archive"))
+        .await
+        .unwrap();
+    assert_eq!(archive.revision.get(), 2);
+    assert_eq!(
+        f.storage
+            .archive_memory(f.agent, change(f.project, &initial, "archive"))
+            .await
+            .unwrap(),
+        archive
+    );
+    assert!(
+        f.storage
+            .search_memories(f.agent, search_for(f.project, "lifecycle", None))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let archive_read = f
+        .storage
+        .get_memory(
+            f.agent,
+            GetMemory {
+                project_id: f.project,
+                memory_id: initial.memory_id,
+                revision: Some(initial.revision),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(archive_read.status, "archived");
+    assert_eq!(archive_read.source.revision, initial.revision);
+    assert!(matches!(
+        f.storage
+            .create_memory(
+                f.agent,
+                create(f.project, "original", "lifecycle synthetic state")
+            )
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        f.storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    archive.memory_id,
+                    archive.revision,
+                    "edit-archived",
+                    "changed"
+                )
+            )
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    let read_only = f
+        .storage
+        .set_project_grant(f.admin, f.principal, f.project, Some(Scope::Read))
+        .await
+        .unwrap();
+    assert!(read_only.is_some());
+    assert_eq!(
+        f.storage
+            .reactivate_memory(f.agent, change(f.project, &archive, "reactivate"))
+            .await
+            .unwrap_err(),
+        StorageError::Forbidden
+    );
+    f.storage
+        .set_project_grant(f.admin, f.principal, f.project, Some(Scope::Write))
+        .await
+        .unwrap();
+    let active = f
+        .storage
+        .reactivate_memory(f.agent, change(f.project, &archive, "reactivate"))
+        .await
+        .unwrap();
+    assert_eq!(active.revision.get(), 3);
+    assert_eq!(
+        f.storage
+            .search_memories(f.agent, search_for(f.project, "lifecycle", None))
+            .await
+            .unwrap()
+            .items[0]
+            .source
+            .revision,
+        active.revision
+    );
+    assert!(
+        matches!(f.storage.delete_memory(f.agent, change(f.project, &archive, "wrong-cas"))
+        .await, Err(StorageError::RevisionConflict { current_revision }) if current_revision == active.revision)
+    );
+    let deleted = f
+        .storage
+        .delete_memory(f.agent, change(f.project, &active, "delete"))
+        .await
+        .unwrap();
+    assert_eq!(deleted.revision.get(), 4);
+    assert_eq!(
+        f.storage
+            .delete_memory(f.agent, change(f.project, &active, "delete"))
+            .await
+            .unwrap(),
+        deleted
+    );
+    let historical = f
+        .storage
+        .get_memory(
+            f.agent,
+            GetMemory {
+                project_id: f.project,
+                memory_id: initial.memory_id,
+                revision: Some(initial.revision),
+            },
+        )
+        .await;
+    assert_eq!(historical.unwrap_err(), StorageError::NotFound);
+    assert_eq!(
+        f.storage
+            .list_revisions(
+                f.agent,
+                ListRevisions {
+                    project_id: f.project,
+                    memory_id: initial.memory_id,
+                    before_revision: None,
+                    limit: None
+                }
+            )
+            .await
+            .unwrap_err(),
+        StorageError::NotFound
+    );
+    assert!(
+        f.storage
+            .search_memories(f.agent, search_for(f.project, "lifecycle", None))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(
+        f.storage
+            .list_memories(
+                f.agent,
+                ListMemories {
+                    project_id: f.project,
+                    after_memory_id: None,
+                    limit: None
+                }
+            )
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(matches!(
+        f.storage
+            .reactivate_memory(f.agent, change(f.project, &archive, "reactivate"))
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    let states: Vec<String> = f
+        .storage
+        .read(|conn| {
+            let mut sql = conn
+                .prepare("SELECT lifecycle_status FROM memory_revisions ORDER BY revision")
+                .map_err(db)?;
+            sql.query_map([], |row| row.get(0))
+                .map_err(db)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(states, ["active", "archived", "active", "deleted"]);
+    assert_eq!(f.counts().await, (1, 4, 4, 4));
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_index_audit_failure_recovers_old_fts_terms_and_active_pointer() {
+    let f = Fixture::new("search-post-refresh-rollback").await;
+    let first = f
+        .storage
+        .create_memory(f.agent, create(f.project, "old", "rollback-visible-marker"))
+        .await
+        .unwrap();
+    f.storage
+        .write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TEMP TRIGGER refuse_post_index_audit BEFORE INSERT ON memory_audit_events
+         BEGIN SELECT RAISE(ABORT, 'synthetic audit failure after index mutation'); END;",
+            )
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    first.memory_id,
+                    first.revision,
+                    "new",
+                    "rollback-never-visible"
+                )
+            )
+            .await,
+        Err(StorageError::ConstraintViolation(_))
+    ));
+    assert!(matches!(
+        f.storage
+            .archive_memory(f.agent, change(f.project, &first, "archive"))
+            .await,
+        Err(StorageError::ConstraintViolation(_))
+    ));
+    assert_eq!(f.counts().await, (1, 1, 1, 1));
+    assert_eq!(
+        f.storage
+            .search_memories(
+                f.agent,
+                search_for(f.project, "rollback-visible-marker", None)
+            )
+            .await
+            .unwrap()
+            .items[0]
+            .source
+            .revision,
+        first.revision
+    );
+    assert!(
+        f.storage
+            .search_memories(
+                f.agent,
+                search_for(f.project, "rollback-never-visible", None)
+            )
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn synthetic_purge_clears_scoped_revisions_index_and_file_bytes_without_losing_guard() {
+    let clock = TestClock::new();
+    let start = clock.wall();
+    let f = Fixture::new_with_clock("authenticated-purge-proof", clock.clone()).await;
+    const OLD: &str = "zqvUniqueBodyMarkerV8A5NTT84";
+    const NEW: &str = "zqxSecondBodyMarkerV8B2GQ58";
+    let initial = f
+        .storage
+        .create_memory(f.agent, create(f.project, "purge-original", OLD))
+        .await
+        .unwrap();
+    let updated = f
+        .storage
+        .update_memory(
+            f.agent,
+            edit(
+                f.project,
+                initial.memory_id,
+                initial.revision,
+                "purge-edited",
+                NEW,
+            ),
+        )
+        .await
+        .unwrap();
+    let vocab_count = |conn: &Connection| {
+        conn.query_row(
+            "SELECT count(*) FROM temp.purge_test_vocab WHERE term IN ('zqv', 'zqx')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(db)
+    };
+    f.storage.read(move |conn| {
+        conn.execute_batch("CREATE VIRTUAL TABLE temp.purge_test_vocab USING fts5vocab(main, memory_fts, 'row')")
+            .map_err(db)?;
+        assert_eq!(vocab_count(conn)?, 1);
+        Ok(())
+    }).await.unwrap();
+    let pre = f.storage.checkpoint_truncate().await.unwrap();
+    assert_eq!(
+        (pre.busy, pre.log_frames, pre.checkpointed_frames),
+        (0, 0, 0)
+    );
+    let db_file = f.storage.db_path();
+    let initial_bytes = std::fs::read(db_file).unwrap();
+    assert!(
+        initial_bytes
+            .windows(OLD.len())
+            .any(|w| w == OLD.as_bytes())
+    );
+    assert!(
+        initial_bytes
+            .windows(NEW.len())
+            .any(|w| w == NEW.as_bytes())
+    );
+
+    assert!(matches!(
+        f.storage
+            .purge_deleted_memory(f.admin, f.project, initial.memory_id, updated.revision, 0)
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    let deleted = f
+        .storage
+        .delete_memory(f.agent, change(f.project, &updated, "purge-deleted"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(f.storage.purge_deleted_memory(f.admin, f.project, initial.memory_id, updated.revision, 0)
+        .await, Err(StorageError::RevisionConflict { current_revision }) if current_revision == deleted.revision)
+    );
+
+    // Fail the final audit/tombstone insert after all preceding changes; no partial clear is committed.
+    f.storage
+        .write_tx(|tx| {
+            tx.execute_batch(
+        "CREATE TEMP TRIGGER refuse_last_purge_step BEFORE INSERT ON memory_erasure_tombstones
+         BEGIN SELECT RAISE(ABORT, 'synthetic Purge bookkeeping failure'); END;"
+    ).map_err(db)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.storage
+            .purge_deleted_memory(f.admin, f.project, initial.memory_id, deleted.revision, 0)
+            .await,
+        Err(StorageError::ConstraintViolation(_))
+    ));
+    assert_eq!(f.counts().await, (1, 3, 3, 3));
+    assert_eq!(erasure_fixture_counts(&f.storage).await, (0, 0));
+    f.storage
+        .write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER refuse_last_purge_step")
+                .map_err(db)
+        })
+        .await
+        .unwrap();
+
+    let tombstone = f
+        .storage
+        .purge_deleted_memory(f.admin, f.project, initial.memory_id, deleted.revision, 0)
+        .await
+        .unwrap();
+    assert_eq!(tombstone.actor_id, f.admin);
+    assert_eq!(
+        f.storage
+            .memory_purge_status(f.project, initial.memory_id)
+            .await
+            .unwrap(),
+        Some(tombstone)
+    );
+    assert_eq!(f.counts().await, (0, 0, 1, 0));
+    assert_eq!(erasure_fixture_counts(&f.storage).await, (1, 3));
+    assert_eq!(f.storage.read(vocab_count).await.unwrap(), 0);
+    let checkpoint = f.storage.checkpoint_truncate().await.unwrap();
+    assert_eq!(
+        (
+            checkpoint.busy,
+            checkpoint.log_frames,
+            checkpoint.checkpointed_frames
+        ),
+        (0, 0, 0)
+    );
+    let clean = std::fs::read(db_file).unwrap();
+    for secret in [OLD, NEW] {
+        assert!(!clean.windows(secret.len()).any(|w| w == secret.as_bytes()));
+    }
+    let mut wal_file = db_file.as_os_str().to_os_string();
+    wal_file.push("-wal");
+    match std::fs::metadata(wal_file) {
+        Ok(meta) => assert_eq!(meta.len(), 0),
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+    }
+
+    assert!(matches!(
+        f.storage
+            .create_memory(f.agent, create(f.project, "purge-original", OLD))
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        f.storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    initial.memory_id,
+                    initial.revision,
+                    "purge-edited",
+                    NEW
+                )
+            )
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        f.storage
+            .delete_memory(f.agent, change(f.project, &updated, "purge-deleted"))
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    let separate = f
+        .storage
+        .create_memory(f.agent, create(f.project, "fresh-explicit", OLD))
+        .await
+        .unwrap();
+    assert_ne!(separate.memory_id, initial.memory_id);
+    let after = Duration::from_secs(25 * 3600);
+    clock.at(start + after, after);
+    let fresh_credential = issue(&f.storage, f.admin, f.principal, [7; 32]).await;
+    let fresh = f
+        .storage
+        .authenticate_agent(fresh_credential, [7; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let reused = f
+        .storage
+        .create_memory(fresh, create(f.project, "purge-original", OLD))
+        .await
+        .unwrap();
+    assert_ne!(reused.memory_id, initial.memory_id);
+    f.worker.shutdown().await.unwrap();
 }
 
 #[tokio::test]

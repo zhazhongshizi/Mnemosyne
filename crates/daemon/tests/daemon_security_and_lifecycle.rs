@@ -1254,6 +1254,92 @@ async fn slow_http_header_timeout_and_tcp_connection_limit_enforced() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synthetic_admin_purge_requires_confirmation_and_reports_logical_commit() {
+    let temp = TempDirGuard::new("purge-control-fixture");
+    let config = DaemonConfig {
+        data_dir: Some(temp.0.join("data")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        ..DaemonConfig::default()
+    };
+    let daemon = RunningDaemon::start(config).await.unwrap();
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    let project = control
+        .identity(&Admin::CreateProject {
+            name: "synthetic purge".to_owned(),
+        })
+        .await
+        .unwrap();
+    let project_id: ProjectId = serde_json::from_value(project["project_id"].clone()).unwrap();
+    let (principal_id, _, _, agent) = identity_agent(&control, &daemon, 600).await;
+    control
+        .identity(&Admin::SetGrant {
+            principal_id,
+            project_id,
+            scope: Some(Scope::Write),
+        })
+        .await
+        .unwrap();
+    let (status, created) = call_identity_mcp(
+        &daemon,
+        &agent,
+        "memory_write",
+        json!({"project_id":project_id, "idempotency_key":"create-fixture", "kind":"working",
+            "content":{"title":"Temp marker","body":"synthetic route fixture"}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let created = tool_value(&created);
+    let memory_id = serde_json::from_value(created["memory_id"].clone()).unwrap();
+    let (status, deleted) = call_identity_mcp(
+        &daemon,
+        &agent,
+        "memory_soft_delete",
+        json!({"project_id":project_id, "memory_id":memory_id, "expected_revision":1,
+            "idempotency_key":"delete-fixture", "reason":"synthetic cleanup"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let revision = serde_json::from_value(tool_value(&deleted)["revision"].clone()).unwrap();
+    let purge = |confirm, synthetic_data| Admin::PurgeMemory {
+        project_id,
+        memory_id,
+        expected_revision: revision,
+        write_generation: 0,
+        confirm,
+        synthetic_data,
+    };
+    assert_eq!(
+        identity_http(
+            &daemon,
+            &agent,
+            "/control/v1/identity",
+            json!(purge(true, true))
+        )
+        .await
+        .status,
+        403
+    );
+    assert!(control.identity(&purge(false, true)).await.is_err());
+    assert!(control.identity(&purge(true, false)).await.is_err());
+    let lookup = Admin::MemoryPurgeStatus {
+        project_id,
+        memory_id,
+    };
+    assert!(control.identity(&lookup).await.unwrap()["tombstone"].is_null());
+    let erased = control.identity(&purge(true, true)).await.unwrap();
+    assert_eq!(erased["logical_state"], "purged");
+    assert_eq!(erased["wal"], "truncated");
+    assert_eq!(
+        erased["external_backup_or_device_erasure"],
+        "not_guaranteed"
+    );
+    let looked_up = control.identity(&lookup).await.unwrap();
+    assert_eq!(looked_up["tombstone"], erased["tombstone"]);
+    assert_eq!(looked_up["wal"], "not_checked");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clock_recovery_uses_existing_admin_control_and_is_readable_after_restart() {
     let temp = TempDirGuard::new("clock-control-history");
     let config = DaemonConfig {

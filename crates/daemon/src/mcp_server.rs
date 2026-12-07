@@ -4,8 +4,8 @@ use axum::http::{StatusCode, request::Parts};
 use mnemosyne_protocol::{
     identity::{ProjectId, Scope},
     memory::{
-        CreateMemory, GetMemory, ListMemories, ListRevisions, MAX_RESULT_JSON_BYTES, SearchMemory,
-        UpdateMemory,
+        ChangeMemoryState, CreateMemory, GetMemory, ListMemories, ListRevisions,
+        MAX_RESULT_JSON_BYTES, SearchMemory, UpdateMemory,
     },
 };
 use mnemosyne_storage::{
@@ -100,6 +100,60 @@ impl DaemonMcpHandler {
             self.state
                 .storage_handle
                 .create_memory(memory_agent(auth)?, request)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Archive an active memory by revision, removing it from default search and list. Requires project write scope and original write_generation."
+    )]
+    async fn memory_archive(
+        &self,
+        Parameters(request): Parameters<ChangeMemoryState>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<String, ErrorData> {
+        let auth = auth(&ctx)?;
+        memory_response(
+            auth,
+            self.state
+                .storage_handle
+                .archive_memory(memory_agent(auth)?, request)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Soft-delete an active or archived memory by revision, hiding ordinary reads. Requires project write scope and original write_generation."
+    )]
+    async fn memory_soft_delete(
+        &self,
+        Parameters(request): Parameters<ChangeMemoryState>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<String, ErrorData> {
+        let auth = auth(&ctx)?;
+        memory_response(
+            auth,
+            self.state
+                .storage_handle
+                .delete_memory(memory_agent(auth)?, request)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Reactivate an archived memory by revision; does not act on deleted memory. Requires project write scope and original write_generation."
+    )]
+    async fn memory_reactivate(
+        &self,
+        Parameters(request): Parameters<ChangeMemoryState>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<String, ErrorData> {
+        let auth = auth(&ctx)?;
+        memory_response(
+            auth,
+            self.state
+                .storage_handle
+                .reactivate_memory(memory_agent(auth)?, request)
                 .await,
         )
     }

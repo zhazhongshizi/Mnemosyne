@@ -84,3 +84,13 @@ v7 不改写旧迁移。既有管理员通过 `mnemosyne identity clock-recovery
 ### 独立增量复核跟进
 
 `351cc2f9f874bec24ea042ec5638cf0b0e1d2a5c` 的 [CI 47786872516 审计](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47786872516/job/146519141117) 报告 [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)、锁定版 `serde_json 1.0.154`，要求 `>=1.0.157`。本增量只更新 `serde_json` 至 `1.0.157` 和对应校验和，未更改忽略规则；旧审计失败记录保留。实测不复现漏洞。正常写入形成 4,100 条回执后，审查过的恢复全部逐条生成拒绝标记；既有管理员实测 HTTP 控制路由执行预览、明确确认、只读状态和重启核对，使用历史合成数据库夹具而不改变主机时间。Dot 云原生 Linux 的 fmt、Clippy、Storage 单包检查和离线锁依赖工作区 71 项均通过；本补丁实际三平台与审计以它自己的 CI 为准。
+
+## 合成开发增量：生命周期与受控 Purge
+
+v8 在外键开启时重建原互引表，保留 STRICT、延迟复合指针 FK、历史版本、回执和既有事件。审计独立事件主键，生命周期只按修订推进，不以墙钟裁决顺序。授权项目的 write scope、明确预期修订、代次、当前状态、幂等标识、索引和审计同事务；归档默认不进检索和列表，已知 ID 的授权读取／历史仍可查，普通更新拒绝；显式取消归档才恢复检索。软删退出普通读取、历史、列举及检索并不可取消；保存业务历史供受控清除。旧回执不会覆盖当前状态检查。
+
+Purge 仅限已有本机管理员控制通道。先软删，经核对项目、目标、修订和当前代次，显式确认且声明数据库仅含合成数据：`mnemosyne identity purge-memory <project-id> <memory-id> <expected-revision> --write-generation <generation> --confirm --synthetic-data`。不是 MCP 工具，不为普通 Agent 增加权限。逻辑提交删除正文/修订/索引/旧回执与旧事件，转化目标所有仍保留的作用域回执键为 HMAC 拒绝标记至少 24 小时，仅剩最小管理墓碑、对应脱敏事件及有界标记。清除前已经不再保留的回执键无法推导。原键在窗内明确冲突；不同新键同内容不代表同一请求；到期后不承诺永久去重。未知结果用 `identity memory-purge-status <project-id> <memory-id>` 只读核对。
+
+事务提交与之后 TRUNCATE 分开：BUSY／错误不冒充硬件擦除或成功 checkpoint，而返回 `maintenance_pending`。在隔离原生 Linux 夹具中，实际检查已落入文件的两个随机合成标记、索引词、数据库字节、WAL 长度、故障回滚与保留标记。旧迁移回填与失败回滚另验。仅证明受控 SQLite/FTS 数据库文件；从历史旧库留下的空闲页、另外复制的文件、旧快照、离线备份、OS/SSD 杂存均不能据此宣称清净。真实恢复需另经备份防回退、独立清除账本、重新签发 Agent 凭据及专项验收，不在此批次启用。
+
+原生 Linux 锁依赖、独立目标缓存执行工作区 75 项 PASS；既有管理员 HTTP 路由实测证据和 §6.1 的“索引已替换或移除后审计故障同事务回滚”均实际覆盖。对应三平台 CI 等本提交验证，来源证明与手动 checkpoint 另行增量。

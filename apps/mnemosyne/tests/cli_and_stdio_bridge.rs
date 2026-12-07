@@ -959,10 +959,13 @@ async fn stdio_thin_bridge_protocol_integrity_token_rotation_daemon_restart_and_
         tool_names,
         vec![
             "daemon_health",
+            "memory_archive",
             "memory_get",
             "memory_history",
             "memory_list",
+            "memory_reactivate",
             "memory_search",
+            "memory_soft_delete",
             "memory_update",
             "memory_write",
             "project_check_write",

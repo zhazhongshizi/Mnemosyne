@@ -1,7 +1,7 @@
 use clap::{Args, Subcommand, ValueEnum};
 use mnemosyne_protocol::identity::{
-    AdminIdentityRequest, CredentialId, PrincipalId, ProjectId, Scope, WorkspaceId,
-    WorkspaceLocation, WslMount,
+    AdminIdentityRequest, CredentialId, MemoryId, PrincipalId, ProjectId, Revision, Scope,
+    WorkspaceId, WorkspaceLocation, WslMount,
 };
 use uuid::Uuid;
 
@@ -53,6 +53,23 @@ pub enum IdentityAction {
     },
     UnbindWorkspace {
         workspace_id: Uuid,
+    },
+    /// Clear one confirmed, soft-deleted target in an isolated synthetic test database.
+    PurgeMemory {
+        project_id: Uuid,
+        memory_id: Uuid,
+        expected_revision: Revision,
+        #[arg(long)]
+        write_generation: i64,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long)]
+        synthetic_data: bool,
+    },
+    /// Read the committed logical tombstone without retrying deletion.
+    MemoryPurgeStatus {
+        project_id: Uuid,
+        memory_id: Uuid,
     },
     CreateAgent,
     /// Preview the server-observed UTC and credential impact. Read it before confirming.
@@ -112,6 +129,28 @@ impl From<IdentityAction> for AdminIdentityRequest {
             },
             IdentityAction::UnbindWorkspace { workspace_id } => Self::UnbindWorkspace {
                 workspace_id: WorkspaceId(workspace_id),
+            },
+            IdentityAction::PurgeMemory {
+                project_id,
+                memory_id,
+                expected_revision,
+                write_generation,
+                confirm,
+                synthetic_data,
+            } => Self::PurgeMemory {
+                project_id: ProjectId(project_id),
+                memory_id: MemoryId(memory_id),
+                expected_revision,
+                write_generation,
+                confirm,
+                synthetic_data,
+            },
+            IdentityAction::MemoryPurgeStatus {
+                project_id,
+                memory_id,
+            } => Self::MemoryPurgeStatus {
+                project_id: ProjectId(project_id),
+                memory_id: MemoryId(memory_id),
             },
             IdentityAction::CreateAgent => Self::CreateAgent,
             IdentityAction::ClockRecoveryPreview => Self::ClockRecoveryPreview,

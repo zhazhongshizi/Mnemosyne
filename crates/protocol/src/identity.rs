@@ -72,6 +72,19 @@ pub enum AdminIdentityRequest {
         workspace_id: WorkspaceId,
     },
     CreateAgent,
+    PurgeMemory {
+        project_id: ProjectId,
+        memory_id: MemoryId,
+        expected_revision: Revision,
+        write_generation: i64,
+        confirm: bool,
+        #[serde(default)]
+        synthetic_data: bool,
+    },
+    MemoryPurgeStatus {
+        project_id: ProjectId,
+        memory_id: MemoryId,
+    },
     ClockRecoveryPreview,
     ClockRecoveryCommit {
         recovery_id: Uuid,
@@ -157,4 +170,12 @@ pub struct ClockRecoveryReceipt {
     pub revoked_agents: i64,
     pub quarantined_receipts: i64,
     pub extended_blocks: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPurgeTombstone {
+    pub project_id: ProjectId,
+    pub memory_id: MemoryId,
+    pub actor_id: PrincipalId,
+    pub occurred_at_ms: i64,
 }

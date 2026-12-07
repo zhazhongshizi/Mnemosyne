@@ -214,3 +214,18 @@ pub struct MemorySearchPage {
     pub items: Vec<MemorySearchHit>,
     pub next_cursor: Option<String>,
 }
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeMemoryState {
+    #[schemars(with = "String")]
+    pub project_id: ProjectId,
+    #[schemars(with = "String")]
+    pub memory_id: MemoryId,
+    pub expected_revision: Revision,
+    pub idempotency_key: String,
+    /// Bind the value discovered before sending; required after clock recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_generation: Option<i64>,
+    pub reason: String,
+}

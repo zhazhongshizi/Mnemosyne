@@ -5,10 +5,10 @@ use mnemosyne_protocol::{
         AgentId, AgentProject, MemoryId, PrincipalId, ProjectId, Revision, Scope, SessionId,
     },
     memory::{
-        CreateMemory, GetMemory, ListMemories, ListRevisions, MAX_BODY_BYTES, MAX_EVIDENCE_BYTES,
-        MAX_KEY_BYTES, MAX_PAGE_SIZE, MAX_REASON_BYTES, MAX_TAG_BYTES, MAX_TAGS, MAX_TITLE_BYTES,
-        MemoryContent, MemoryKind, MemoryPage, MemoryReceipt, MemoryRecord, MemorySummary,
-        RevisionPage, RevisionSummary, UpdateMemory,
+        ChangeMemoryState, CreateMemory, GetMemory, ListMemories, ListRevisions, MAX_BODY_BYTES,
+        MAX_EVIDENCE_BYTES, MAX_KEY_BYTES, MAX_PAGE_SIZE, MAX_REASON_BYTES, MAX_TAG_BYTES,
+        MAX_TAGS, MAX_TITLE_BYTES, MemoryContent, MemoryKind, MemoryPage, MemoryReceipt,
+        MemoryRecord, MemorySummary, RevisionPage, RevisionSummary, UpdateMemory,
     },
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -31,15 +31,51 @@ const RECEIPT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const INITIAL_REVISION: Revision = Revision::MIN;
 
+mod purge;
 mod search;
 
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy, Serialize)]
+enum Transition {
+    Archive,
+    Delete,
+    Reactivate,
+}
+
+impl Transition {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Archive => "memory_archive",
+            Self::Delete => "memory_delete",
+            Self::Reactivate => "memory_reactivate",
+        }
+    }
+
+    fn target(self) -> &'static str {
+        match self {
+            Self::Archive => "archived",
+            Self::Delete => "deleted",
+            Self::Reactivate => "active",
+        }
+    }
+
+    fn allows(self, status: &str) -> bool {
+        matches!(
+            (self, status),
+            (Self::Archive, "active")
+                | (Self::Delete, "active" | "archived")
+                | (Self::Reactivate, "archived")
+        )
+    }
+}
+
 #[derive(Serialize)]
 enum Mutation {
     Create(CreateMemory),
     Update(UpdateMemory),
+    Transition(Transition, ChangeMemoryState),
 }
 
 impl Mutation {
@@ -51,6 +87,11 @@ impl Mutation {
                 "memory_update",
                 &request.idempotency_key,
             ),
+            Self::Transition(action, request) => (
+                request.project_id,
+                action.operation(),
+                &request.idempotency_key,
+            ),
         }
     }
 
@@ -58,6 +99,7 @@ impl Mutation {
         match self {
             Self::Create(request) => request.write_generation,
             Self::Update(request) => request.write_generation,
+            Self::Transition(_, request) => request.write_generation,
         }
     }
 
@@ -69,6 +111,9 @@ impl Mutation {
                 request.write_generation = None
             }
             Self::Update(request) if request.write_generation == Some(0) => {
+                request.write_generation = None
+            }
+            Self::Transition(_, request) if request.write_generation == Some(0) => {
                 request.write_generation = None
             }
             _ => {}
@@ -105,6 +150,10 @@ impl Mutation {
                 if let Some(evidence) = &patch.evidence_ref {
                     check_evidence(evidence.as_deref())?;
                 }
+            }
+            Self::Transition(_, request) => {
+                check_revision(request.expected_revision)?;
+                check_text(&request.reason, MAX_REASON_BYTES, false)?;
             }
         }
         let mut hash = Sha256::new();
@@ -230,7 +279,7 @@ fn read_memory(conn: &Connection, request: &GetMemory) -> Result<MemoryRecord, S
             r.title, r.body, r.tags_json, r.evidence_ref, r.reason
          FROM memories m JOIN memory_revisions r ON (r.project_id, r.memory_id) = (m.project_id, m.memory_id)
          AND r.revision = coalesce(?3, m.current_revision)
-         WHERE m.project_id = ?1 AND m.memory_id = ?2 AND m.status = 'active'",
+         WHERE m.project_id = ?1 AND m.memory_id = ?2 AND m.status IN ('active','archived')",
         params![request.project_id.0.to_string(), request.memory_id.0.to_string(), request.revision.map(sqlite_revision).transpose()?],
         |row| {
             let tags: String = row.get(12)?;
@@ -253,15 +302,16 @@ fn write_revision(
     receipt: &MemoryReceipt,
     content: MemoryContent,
     reason: Option<String>,
+    lifecycle_status: &str,
 ) -> Result<(), StorageError> {
     let tags = serde_json::to_string(&content.tags).map_err(|_| invalid("invalid memory tags"))?;
     tx.execute(
         "INSERT INTO memory_revisions(project_id, memory_id, revision, title, body, tags_json, evidence_ref,
-             reason, principal_id, agent_id, session_id, source_kind, verification_status, committed_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'agent_report', 'unverified', ?12)",
+             reason, principal_id, agent_id, session_id, source_kind, verification_status, committed_at_ms, lifecycle_status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'agent_report', 'unverified', ?12, ?13)",
         params![grant.project.project_id.0.to_string(), receipt.memory_id.0.to_string(), sqlite_revision(receipt.revision)?,
             content.title, content.body, tags, content.evidence_ref, reason, grant.principal_id.0.to_string(),
-            grant.agent_id.0.to_string(), grant.session_id.0.to_string(), receipt.committed_at_ms],
+            grant.agent_id.0.to_string(), grant.session_id.0.to_string(), receipt.committed_at_ms, lifecycle_status],
     ).map_err(db)?;
     Ok(())
 }
@@ -295,6 +345,20 @@ fn apply_mutation(
                 "idempotency key already used for a different request".to_owned(),
             ));
         }
+        let required_state = match &mutation {
+            Mutation::Transition(action, _) => action.target(),
+            _ => "active",
+        };
+        let valid_state: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE project_id = ?1 AND memory_id = ?2 AND status = ?3)",
+            params![project, receipt.memory_id.0.to_string(), required_state],
+            |row| row.get(0),
+        ).map_err(db)?;
+        if !valid_state {
+            return Err(StorageError::Conflict(
+                "memory is not in the receipt's applicable state".to_owned(),
+            ));
+        }
         return Ok(receipt);
     }
     let key = key.to_owned();
@@ -309,7 +373,7 @@ fn apply_mutation(
                 "INSERT INTO memories(project_id, memory_id, kind, current_revision) VALUES (?1, ?2, ?3, ?4)",
                 params![project, receipt.memory_id.0.to_string(), request.kind.as_str(), sqlite_revision(receipt.revision)?],
             ).map_err(db)?;
-            write_revision(tx, &grant, &receipt, request.content, None)?;
+            write_revision(tx, &grant, &receipt, request.content, None, "active")?;
             receipt
         }
         Mutation::Update(request) => {
@@ -321,6 +385,11 @@ fn apply_mutation(
                     revision: None,
                 },
             )?;
+            if record.status != "active" {
+                return Err(StorageError::Conflict(
+                    "only active memory may be updated".to_owned(),
+                ));
+            }
             if record.current_revision != request.expected_revision {
                 return Err(StorageError::RevisionConflict {
                     current_revision: record.current_revision,
@@ -353,7 +422,14 @@ fn apply_mutation(
                 revision,
                 committed_at_ms: now,
             };
-            write_revision(tx, &grant, &receipt, content, Some(request.reason))?;
+            write_revision(
+                tx,
+                &grant,
+                &receipt,
+                content,
+                Some(request.reason),
+                "active",
+            )?;
             let changed = tx.execute(
                 "UPDATE memories SET current_revision = ?3 WHERE project_id = ?1 AND memory_id = ?2 AND current_revision = ?4",
                 params![project, receipt.memory_id.0.to_string(), sqlite_revision(receipt.revision)?, sqlite_revision(request.expected_revision)?],
@@ -363,9 +439,59 @@ fn apply_mutation(
             }
             receipt
         }
+        Mutation::Transition(action, request) => {
+            let record = read_memory(
+                tx,
+                &GetMemory {
+                    project_id,
+                    memory_id: request.memory_id,
+                    revision: None,
+                },
+            )?;
+            if !action.allows(&record.status) {
+                return Err(StorageError::Conflict(
+                    "memory is not in the required source state".to_owned(),
+                ));
+            }
+            if record.current_revision != request.expected_revision {
+                return Err(StorageError::RevisionConflict {
+                    current_revision: record.current_revision,
+                });
+            }
+            let revision = record
+                .current_revision
+                .checked_add(1)
+                .filter(|revision| revision.get() <= MAX_REVISION)
+                .ok_or_else(|| StorageError::Conflict("revision sequence exhausted".to_owned()))?;
+            let receipt = MemoryReceipt {
+                memory_id: request.memory_id,
+                revision,
+                committed_at_ms: now,
+            };
+            write_revision(
+                tx,
+                &grant,
+                &receipt,
+                record.content,
+                Some(request.reason),
+                action.target(),
+            )?;
+            let changed = tx.execute(
+                "UPDATE memories SET status = ?3, current_revision = ?4
+                 WHERE project_id = ?1 AND memory_id = ?2 AND status = ?5 AND current_revision = ?6",
+                params![project, receipt.memory_id.0.to_string(), action.target(),
+                    sqlite_revision(revision)?, record.status, sqlite_revision(request.expected_revision)?],
+            ).map_err(db)?;
+            if changed != 1 {
+                return Err(StorageError::Conflict(
+                    "memory changed during state transition".to_owned(),
+                ));
+            }
+            receipt
+        }
     };
     let revision = sqlite_revision(receipt.revision)?;
-    search::refresh(tx, &project, &receipt.memory_id.0.to_string())?;
+    search::maintain(tx, &project, &receipt.memory_id.0.to_string())?;
     tx.execute(
         "DELETE FROM memory_replay_blocks WHERE rowid IN
          (SELECT rowid FROM memory_replay_blocks WHERE expires_at_ms <= ?1 ORDER BY expires_at_ms LIMIT 32)",
@@ -411,6 +537,33 @@ impl StorageHandle {
         request: UpdateMemory,
     ) -> Result<MemoryReceipt, StorageError> {
         self.mutate_memory(agent, Mutation::Update(request)).await
+    }
+
+    pub async fn archive_memory(
+        &self,
+        agent: AuthenticatedAgent,
+        request: ChangeMemoryState,
+    ) -> Result<MemoryReceipt, StorageError> {
+        self.mutate_memory(agent, Mutation::Transition(Transition::Archive, request))
+            .await
+    }
+
+    pub async fn delete_memory(
+        &self,
+        agent: AuthenticatedAgent,
+        request: ChangeMemoryState,
+    ) -> Result<MemoryReceipt, StorageError> {
+        self.mutate_memory(agent, Mutation::Transition(Transition::Delete, request))
+            .await
+    }
+
+    pub async fn reactivate_memory(
+        &self,
+        agent: AuthenticatedAgent,
+        request: ChangeMemoryState,
+    ) -> Result<MemoryReceipt, StorageError> {
+        self.mutate_memory(agent, Mutation::Transition(Transition::Reactivate, request))
+            .await
     }
 
     async fn mutate_memory(
@@ -484,7 +637,7 @@ impl StorageHandle {
             let project = request.project_id.0.to_string();
             let memory = request.memory_id.0.to_string();
             conn.query_row(
-                "SELECT 1 FROM memories WHERE project_id = ?1 AND memory_id = ?2 AND status = 'active'",
+                "SELECT 1 FROM memories WHERE project_id = ?1 AND memory_id = ?2 AND status IN ('active','archived')",
                 params![project, memory], |_| Ok(()),
             ).optional().map_err(db)?.ok_or(StorageError::NotFound)?;
             let mut stmt = conn.prepare_cached(
