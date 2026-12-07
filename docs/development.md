@@ -74,4 +74,4 @@ cargo run --locked -p mnemosyne-probe
 
 ## Phase 1D 双客户端合成联调
 
-[Phase 1D 验收及运维](phase-1d.md)记录隔离目录、普通 Agent 凭据、桌面 App 挂载和卸载。Windows、Linux、macOS CI 执行 `node plugins/phase-1d-smoke.mjs --mnemosyne "<absolute binary>"`。加 `--codex`、`--agy` 可用指定的官方客户端执行直接调用和配置校验。加 `--models` 会用已登录的官方 CLI 执行有界的纯合成模型交接。用 `--prepare-desktop` 可生成待手工启动的桌面验收夹具。
+[Phase 1D 验收及运维](phase-1d.md)记录隔离目录、普通 Agent 凭据、桌面 App 挂载和卸载。Windows、Linux、macOS CI 执行 `node plugins/phase-1d-smoke.mjs --mnemosyne "<absolute binary>"`。加 `--codex`、`--agy` 可用指定的官方客户端执行直接调用和配置校验。加 `--models` 会用已登录的官方 CLI 执行有界的纯合成模型交接，须提供新建的绝对 --evidence 路径。CAS 扩展使用 --official-edges --reconcile preserve-both，明确选择合成协调决策。用 `--prepare-desktop` 可生成待手工启动的桌面验收夹具。

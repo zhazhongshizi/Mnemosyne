@@ -60,3 +60,5 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 | Linux x86_64 / macOS ARM64 · Codex CLI／App、Antigravity CLI／App | `unknown` / NOT RUN | 原生 CI 覆盖 Wire 和业务 stdio，官方客户端须另行实测 |
 
 取消、断连、写入对账及三平台 CI 的详细验证范围见 [Phase 1D](phase-1d.md)。
+
+第一批复核增量为 Windows CLI 增加按 call ID 的审批、次数、业务结果及调用参数核对。存档仅使用合成环境中的脱敏别名与验证结果。两款 Windows Desktop App 的挂载、审批和模型行为仍为 unknown。见[第一批独立复核](phase-1d-review.md)和[增量验收](phase-1d.md#第一批复核增量)。

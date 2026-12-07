@@ -52,6 +52,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: node tests/probe.mjs
+      - run: node --test plugins/phase-1d-tool-trace.test.mjs
       - name: Verify the synthetic memory workflow through the stdio bridge
         shell: pwsh
         run: |

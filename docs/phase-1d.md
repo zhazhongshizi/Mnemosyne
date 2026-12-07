@@ -22,15 +22,17 @@
 
 ## Windows 桌面验收步骤
 
-`node plugins/phase-1d-smoke.mjs --mnemosyne "<absolute binary>" --prepare-desktop` 会创建新的隔离测试目录、两份项目级配置和 `operator.json`。该文件列出本地命令参数、工作区、项目 ID 及非秘密选择器。默认测试凭据有效四小时，准备结束时主动停止 Daemon。测试前用文件里的命令及前置参数运行 `start`；若凭据过期，重新准备一份隔离夹具即可。无须修改用户全局 MCP。
+使用本机用户专用临时目录以及 Daemon 验证过的受保护文件后端。准备器生成两个独立 Git 工作区，HEAD 为同一真实合成提交，写入 operator.json 的 git_sha。脚本核对两个 HEAD、三个独立主体、作用域、过期时间和 data/runtime ACL。operator.json 只保存路径和选择器，文件 mode 本身不作为 Windows ACL 证明。
 
-- 使用合成项目 A 的两个独立 Git 工作区。Codex App 打开 Codex 工作区中的 `.codex/config.toml` 配置，使用 App 自己的受信任项目流程。在本地新会话里从 MCP 列表确认 `mnem`。交互验收保留 `default_tools_approval_mode = "prompt"`。如当前构建只认全局配置，记录项目级失败并停在需要选择的配置变更处。
-- Antigravity App 打开 Antigravity 工作区。使用项目中准备的插件，在 Customizations → Installed → MCP Servers 核对 `mnem_mem` 和工具。若只认全局 MCP，不创建全局条目，先记录差异。保留正常 App 权限提示，只对指定的 Mnemosyne 工具进行该次批准。
-- Codex App 新会话提示词：在项目 A 只调用 Mnemosyne。取项目上下文。写入标题为 `Desktop relay task` 的 working 记忆，正文填写操作者选定的临时随机标记、两个小整数与下一步“求和并另存结果”。用 `session_checkpoint` 关联该条记忆的实际 ID 与 revision，填写 completed、remaining，使用新幂等键、当前代次，`git_sha` 和 `evidence_ref` 设为 null。记录 App 中实际工具终态。
-- Antigravity App 全新会话提示词：在项目 A 用 `project_context`、`memory_search`（搜索 `Desktop relay task`）和 `memory_get` 恢复 checkpoint，报告项目、revision 和来源。完成从原记忆恢复的任务，写入 `Desktop relay result` 并记录新 checkpoint，关联结果修订，写明下一步为确认结果。不要向此会话提供随机标记、整数、答案或先前对话。
-- 用同一前导参数执行 `stop`、`start`。Codex App 再开全新本地会话，通过工具重新读取最新 checkpoint 和 `Desktop relay result`，确认标记和计算结果。按当前 revision 只调用一次 `memory_update`，随后用 `memory_history` 核对保留修订 1、新增修订 2、两种来源。
-- 保留两侧 App 版本、配置作用域、连接状态、工具完成、是否显示权限卡、拒绝操作和重启后的历史核对记录。截图和日志只保留合成证据，不公开账号信息。若需要测试取消，可在独立的只读回合使用 App 的停止按钮，再进行新读请求，分别记录断连和恢复。未知写入先只读对账。
-- 退出两个测试会话、撤销测试选择器并停服务。若曾在 App 中建立仅测试用的项目条目，可通过 App 的正常移除项目操作清理该条目。原有项目和账户继续使用各自设置。
+使用本机已准备的套件或[仓库 PowerShell 脚本](../plugins/desktop/Run-Desktop.ps1)。首次或换夹具执行 New，再执行 Start。New 生成四小时凭据并停止新 Daemon。过期夹具也要执行 Cleanup -Operator <旧 operator.json>。两边都保留官方项目级信任和审批；若只认全局配置，记录失败并停在该组合。
+
+1. Start 打印两款 App 的独立工作区，复制 Codex 只读审批提示词。只信任该合成工作区，核对 mnem 的连接和工具发现。新会话发出提示词，拒绝一次 project_context，确认没有成功工具结果。
+2. 执行 DenyAgy -ConfirmDenial，记录 Codex 拒绝并复制对应的 Antigravity 提示词。打开 Antigravity 合成工作区，核对 mnem_mem，在新会话中同样拒绝一次 project_context。
+3. 执行 First -ConfirmDenial，粘贴到全新 Codex 会话。只批准指定工具，写入随机任务和带合成 Git SHA 的 checkpoint。随机标记与运算数此时才产生。
+4. 执行 Second。脚本用 A 只读主体核对首轮，然后将新提示词粘贴到全新 Antigravity 会话。第二轮从 checkpoint 恢复任务，保存结果和带同一 Git SHA 的 checkpoint。
+5. 执行 Third。脚本先核对第二轮结果，再 stop/start 核对实例变化及 checkpoint 持久化。把第三轮提示词粘贴到另一个全新 Codex 会话。执行 Verify 核对修订与来源。
+6. 用 Record -Step <步骤> -Result <PASS|FAIL|NOT RUN> 保存人工观察，步骤可用 codex-setup、antigravity-setup、codex-first、antigravity-result、codex-final、codex-stop、antigravity-stop。记录两款 App 的精确版本与脱敏审批／工具终态。desktop-evidence.jsonl 区分人工观察和脚本回读。App Stop 在独立只读回合测试。写入结果未知时先只读对账。
+7. 退出测试会话后执行 Cleanup，撤销三个选择器、移除 A grants 并验证停机。项目级配置保留供复核，随后可移除两款 App 中的测试项目入口和经确认的隔离目录。
 
 [Codex MCP 项目配置与 App 指引](https://developers.openai.com/codex/mcp) · [Antigravity App MCP 管理](https://antigravity.google/docs/mcp/) · [Antigravity 官方 ACP](https://antigravity.google/docs/cli/acp/)
 
@@ -42,8 +44,8 @@ Node.js 24，使用绝对可执行文件路径。以不带官方客户端参数�
 cargo build --locked -p mnemosyne-cli
 node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>"
 node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "<agy>"
-node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "<agy>" --models
-node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "<agy>" --official-edges
+node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "<agy>" --models --evidence "<new absolute report.json>"
+node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "<agy>" --official-edges --reconcile preserve-both --evidence "<new absolute report.json>"
 ```
 
 `--models` 使用官方客户端已有的登录，仅发送一次有界的合成交接流程，不指定模型和订阅档位。Codex CLI 使用 `--ignore-user-config` 与 ephemeral 会话，批准范围限定为当回合指定的 Mnemosyne 工具，并限制 shell 为只读、拒绝 shell 升权。Antigravity 通过标准 ACP 只批准当前会话、预先列明的工具、`allow_once`。运行中断或失败需要先对账。每次重新运行创建全新的合成环境，绝不重播先前环境的写请求。
@@ -70,3 +72,13 @@ Windows 第一次 Workspace 回归曾因 WSL2 测试仍固定 1C.2 工具清单�
 Phase 1C.3 独立终审中的备份防回退、旧授权和凭据失效治理、真实恢复与断电、完整路径 TOCTOU、OS 钥匙串及非默认文件系统、容量预算、共享 BM25 统计边界、物理删除治理等限制继续适用。[Phase 1C.3 独立终审](phase-1c3-final-review.md)
 
 本分支停在 Dots Astra High 的独立复核门禁。建议完成 Windows 两个 App 的项目级挂载、UI 审批及实际双向恢复，并由审查者核对跨平台客户端缺口后，再决定 Phase 1E 准入。真实数据、旧快照及线上恢复仍须单独授权。
+
+## 第一批复核增量
+
+起点为 [cd4c85a 的独立复核](phase-1d-review.md)。本节记录开发增量，不变更 PARTIAL 决定。
+
+- D1 依据 Codex JSONL 与 ACP 的结构化事件核对工具、实际参数、响应与次序。每个 ACP call ID 匹配一次标准审批及业务终态。Codex 逐工具批准由官方会话配置给出，桌面点选另验。轨迹仅保存固定别名、工具、验证布尔值和受测提交。
+- D2 checkpoint 携带真实合成 Git SHA 和已完成／未完成项，观察者核对实际读取的引用与修订。CAS 后先读回胜者，再按命令行明确选择的保留两种意图决策提交修订 3，保留原胜者修订。冲突请求不会自动重发。
+- D3 B 诱饵由另一个只获 B write 的临时主体种入，随后撤回授权及凭据。A 观察者独立签发，只有 A read，重新签发后复查 B 及 A 写请求拒绝。官方 CAS 历史由该主体读回。
+- D4 更新桌面脚本、拒绝用的只读提示词、三轮提示词及清理，脚本回读和人工 UI 观察分别记载。Windows 双 App 实测待解锁后完成。
+- D5 计划状态、配置模板结构和兼容性边界与实际接入对齐。厂商真实丢回执、同一会话内重连继续 NOT RUN。真实数据、旧快照及线上恢复继续 NO-GO。
