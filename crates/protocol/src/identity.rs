@@ -76,6 +76,10 @@ pub enum AdminIdentityRequest {
         principal_id: PrincipalId,
         ttl_seconds: u32,
     },
+    ListAgentCredentials {
+        principal_id: PrincipalId,
+        after_credential_id: Option<CredentialId>,
+    },
     RevokeCredential {
         credential_id: CredentialId,
     },
@@ -107,4 +111,29 @@ pub struct AgentProject {
     pub agent_id: AgentId,
     pub session_id: SessionId,
     pub scope: Scope,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialStatus {
+    Active,
+    Expired,
+    Revoked,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentCredentialInfo {
+    pub credential_id: CredentialId,
+    pub principal_id: PrincipalId,
+    pub credential_backend: crate::CredentialBackendKind,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+    pub status: CredentialStatus,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentCredentialPage {
+    pub items: Vec<AgentCredentialInfo>,
+    pub next_after_credential_id: Option<CredentialId>,
 }

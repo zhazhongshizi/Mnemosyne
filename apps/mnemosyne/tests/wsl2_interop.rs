@@ -252,7 +252,16 @@ print(json.dumps({
         assert_eq!(report["protocol_version"], "2025-11-25");
         assert_eq!(
             report["tools"],
-            serde_json::json!(["daemon_health", "project_check_write", "project_context"])
+            serde_json::json!([
+                "daemon_health",
+                "memory_get",
+                "memory_history",
+                "memory_list",
+                "memory_update",
+                "memory_write",
+                "project_check_write",
+                "project_context"
+            ])
         );
         assert_eq!(
             report["daemon_instance_id"].as_str(),

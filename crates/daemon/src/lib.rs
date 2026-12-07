@@ -166,6 +166,7 @@ impl SharedDaemonState {
                 stdio_bridge: true,
                 credential_rotation: backend != CredentialBackendKind::EnvOverride,
                 project_memory_crud: false,
+                memory_transactions: true,
             },
         })
     }

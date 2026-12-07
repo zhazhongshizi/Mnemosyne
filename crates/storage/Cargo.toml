@@ -11,6 +11,7 @@ mnemosyne-protocol = { version = "0.1.0", path = "../protocol" }
 rusqlite = { version = "0.43.0", default-features = false, features = ["cache", "bundled", "backup", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 subtle = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }

@@ -246,6 +246,14 @@ async fn execute_admin(
             }
             json!({"credential_id": credential_id, "status": "revoked"})
         }
+        AdminIdentityRequest::ListAgentCredentials {
+            principal_id,
+            after_credential_id,
+        } => json!(
+            storage
+                .list_agent_credentials(principal_id, after_credential_id)
+                .await?
+        ),
         AdminIdentityRequest::SetGrant {
             principal_id,
             project_id,

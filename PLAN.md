@@ -200,11 +200,12 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 |---|---|---|
 | project_context | 1 | project_id；有效项目摘要、最新检查点引用 |
 | memory_search | 1 | project_id, query, kind?, limit?；返回有出处的命中 |
-| memory_get | 1 | project_id, memory_id, revision?；取详情 |
-| memory_write | 1 | project_id, kind, title, content, evidence?, idempotency_key；新增 |
-| memory_update | 1 | project_id, memory_id, expected_revision, patch, reason；生成修订 |
+| memory_get | 1C.2 | project_id, memory_id, revision?；读取当前或历史快照 |
+| memory_write | 1C.2 | project_id, kind, content, idempotency_key；新增并返回提交回执 |
+| memory_update | 1C.2 | project_id, memory_id, expected_revision, patch, reason, idempotency_key；生成修订 |
 | session_checkpoint | 1 | project_id, session/task_ref, completed, remaining, blockers, evidence, git_sha?；检查点 |
-| memory_list / memory_archive | 1C.3 | 列举或归档；删除由授权入口处理，导出与自动清理策略在 Phase 2 完善 |
+| memory_list / memory_history | 1C.2 | 列出授权项目的记忆或修订摘要，按游标分页 |
+| memory_archive | 1C.3 | 归档；删除由授权入口处理，导出与自动清理策略在 Phase 2 完善 |
 | task_create | 4 | project_id, objective, acceptance, target_capabilities, idempotency_key |
 | task_claim / task_heartbeat | 4 | task_id, revision/lease_token；领取与续租 |
 | task_complete / task_fail | 4 | task_id, lease_token, evidence/artifacts 或 reason |
@@ -294,7 +295,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 1B · Daemon & Transport | 已验收（可信本机基础设施） | [Daemon、PAL、认证、stdio 薄桥与 WSL2 Interop](docs/phase-1b.md) |
 | 1B.1 · Infrastructure Hardening | 已验收 | [实施与验收记录](docs/phase-1b-hardening.md)、[原始独立审查](docs/phase-1b-review.md)、[Astra 最终增量复核原文](docs/phase-1b-hardening-review.md)；最终基线 `5d0f8e8`，[CI Run 47652103014](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47652103014) 4/4 通过 |
 | 1C.1 · Identity & Authorization | 已验收 | [身份与授权验证](docs/phase-1c1.md)与[Astra 独立复核原文](docs/phase-1c1-review.md) |
-| 1C.2 · Memory Transactions | 已批准使用合成数据 | 记忆写入和读取、修订、CAS、幂等、事务及审计。并发、故障与重启一致性验证后进行独立复核 |
+| 1C.2 · Memory Transactions | 已实施，待独立复核 | [事务契约与验证](docs/phase-1c2.md)。合成数据限定，进入 1C.3 须负责人批准 |
 | 1C.3 · Retrieval & Memory Lifecycle | 计划 | 项目隔离检索、证据可信边界、归档、软删除与管理级 Purge；负向测试与资源预算通过 |
 | 1D · Dual-client Integration | 计划 | 两个官方客户端使用不同普通 Agent 凭据，在隔离合成项目中双向读写、手动 checkpoint、跨会话交接、重启恢复与取消验收 |
 | 1E · Security Acceptance & Self-hosting | 计划 | 独立安全与数据一致性复核、真实数据门禁审定、经负责人授权后以 Mnemosyne 辅助自身开发；门禁未通过只能使用合成数据 |

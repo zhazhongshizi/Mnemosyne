@@ -1,5 +1,6 @@
 use std::{error::Error, fmt, path::PathBuf, time::Duration};
 
+use mnemosyne_protocol::identity::Revision;
 use rusqlite::ErrorCode;
 
 /// Canonical error categories for the Phase 1A storage validation layer.
@@ -10,6 +11,11 @@ use rusqlite::ErrorCode;
 pub enum StorageError {
     InvalidArgument(String),
     NotFound,
+    Unauthenticated,
+    Forbidden,
+    RevisionConflict {
+        current_revision: Revision,
+    },
     DatabaseAlreadyOwned(PathBuf),
     Backpressure {
         queue_capacity: usize,
@@ -53,6 +59,9 @@ impl StorageError {
         match self {
             Self::InvalidArgument(_) => "INVALID_ARGUMENT",
             Self::NotFound => "NOT_FOUND",
+            Self::Unauthenticated => "UNAUTHENTICATED",
+            Self::Forbidden => "FORBIDDEN",
+            Self::RevisionConflict { .. } => "CONFLICT",
             Self::DatabaseAlreadyOwned(_) | Self::ConstraintViolation(_) | Self::Conflict(_) => {
                 "CONFLICT"
             }
@@ -105,6 +114,11 @@ impl fmt::Display for StorageError {
         match self {
             Self::InvalidArgument(msg) => write!(f, "invalid storage argument: {msg}"),
             Self::NotFound => write!(f, "storage record does not exist"),
+            Self::Unauthenticated => write!(f, "agent credential is no longer active"),
+            Self::Forbidden => write!(f, "project scope denied"),
+            Self::RevisionConflict { current_revision } => {
+                write!(f, "revision conflict (current revision {current_revision})")
+            }
             Self::DatabaseAlreadyOwned(path) => {
                 write!(
                     f,

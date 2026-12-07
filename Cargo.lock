@@ -1163,6 +1163,7 @@ dependencies = [
 name = "mnemosyne-protocol"
 version = "0.1.0"
 dependencies = [
+ "schemars",
  "serde",
  "serde_json",
  "uuid",
@@ -1176,6 +1177,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "tokio",
  "uuid",

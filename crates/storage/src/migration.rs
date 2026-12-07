@@ -49,6 +49,11 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
         name: "create_identity_and_authorization",
         sql: include_str!("identity_v3.sql"),
     },
+    Migration {
+        version: 4,
+        name: "create_memory_transactions",
+        sql: include_str!("memory_v4.sql"),
+    },
 ];
 
 /// Minimal Phase 1A validation schema exercising foreign keys, revisions, idempotency, and FTS5.

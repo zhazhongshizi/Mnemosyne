@@ -63,6 +63,11 @@ pub enum IdentityAction {
     RevokeCredential {
         credential_id: Uuid,
     },
+    ListAgentCredentials {
+        principal_id: Uuid,
+        #[arg(long)]
+        after_credential_id: Option<Uuid>,
+    },
     Grant {
         principal_id: Uuid,
         project_id: Uuid,
@@ -105,6 +110,13 @@ impl From<IdentityAction> for AdminIdentityRequest {
             },
             IdentityAction::RevokeCredential { credential_id } => Self::RevokeCredential {
                 credential_id: CredentialId(credential_id),
+            },
+            IdentityAction::ListAgentCredentials {
+                principal_id,
+                after_credential_id,
+            } => Self::ListAgentCredentials {
+                principal_id: PrincipalId(principal_id),
+                after_credential_id: after_credential_id.map(CredentialId),
             },
             IdentityAction::Grant {
                 principal_id,

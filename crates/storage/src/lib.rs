@@ -6,6 +6,7 @@
 pub mod backup;
 pub mod error;
 pub mod fts_eval;
+pub mod memory;
 pub mod migration;
 pub mod pragma;
 pub mod temp_dir;
