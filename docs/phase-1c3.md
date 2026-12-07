@@ -138,3 +138,19 @@ v10 本地证据：Dot 云原生 Linux x86_64 / Rust 1.96.0，独立构建目录
 - Windows x86_64 Job `146533786438`：81 项；Linux x86_64 Job `146533786175`：80 项；macOS ARM64 Job `146533786285`：80 项。各平台 Storage 单包检查通过，核实了长停、证据、checkpoint、索引故障回滚、跨主体 Purge 与 WAL BUSY 的实际用例。依赖 Job `146533785907`：cargo-deny 与 cargo-audit 均通过。
 - v7 初版 [Run 47786872516](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47786872516) 依赖审计曾失败；`ce7cf83` 修补锁定版本并通过[复测](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47787960748)，不抹去原失败。
 - 本追加仅文档，不重新测试或冒用代码证据。验收仅覆盖可信本机的合成库和约定的验收范围；仍不放行合并、Phase 1D、真实数据或线上／旧快照恢复。
+
+## 主线合并收尾
+
+负责人另行批准仅合并 Phase 1C.3。[PR #2](https://github.com/zhazhongshizi/Mnemosyne/pull/2) 将已审查的 `62e2dcf385930db6641a3e34ea1bb50369f448c8` 保留历史合并到 `main`；合并提交 `54ba55126a73c3df6ff5c68bcffc695ffeffc4c3` 与该分支头的文件树完全一致。[独立终审](phase-1c3-final-review.md)、[Claude 原文](phase-1c2-review.md)、开发记录和原始测试证据均保留。未增加审查轮次，也未重跑本地测试。
+
+主线 [CI 47793686192](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47793686192) 的实际 push HEAD 是上述合并提交。Windows x86_64 Job `146541997792`（81 项）、Linux x86_64 Job `146541997591`（80 项）、macOS ARM64 Job `146541997698`（80 项）均 PASS，Storage 单包检查通过；核对了长停、证据、checkpoint、索引故障回滚、跨主体 Purge 及 WAL BUSY 的实际日志。依赖 Job `146541997236` 的 cargo-deny 和 cargo-audit 均 PASS。收尾提交仅作文档更新，不另跑 CI，不把合并的测试证据冒充为文档提交自己的运行。
+
+### 后续验收清单（不因合并关闭）
+
+- [ ] 真实数据、旧快照及线上恢复仍 **NO-GO**：后续须验证独立清除账本、旧数据和权限防回退、凭据统一失效与重签、未决写入对账及受控恢复。
+- [ ] 官方客户端取消、超时、未知结果恢复，以及本机 Windows、Arch WSL2、Agent OS 钥匙串、非默认文件系统组合的专项验证。
+- [ ] 完整路径 TOCTOU（M1b）、目录移动后的重绑；真实断电和 OS 崩溃下的 WAL 一致性。
+- [ ] 真实负载的查询与维护预算、配额和磁盘耗尽；共享 BM25 排名统计与时序侧信号不等同于统计隔离。
+- [ ] 长停恢复的本机时间信任边界、与同 OS 用户控制及旧快照回退的区别；Purge 的合成 SQLite／WAL 验证不代表清除文件系统旧痕迹、SSD 或外部备份。未知结果仍先查询，不自动重做。
+
+Phase 1D 尚未开始；停止开发，等待负责人安排。
