@@ -181,3 +181,30 @@ pub struct RevisionPage {
     pub items: Vec<RevisionSummary>,
     pub next_before_revision: Option<Revision>,
 }
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchMemory {
+    #[schemars(with = "String")]
+    pub project_id: ProjectId,
+    /// One to eight literal terms, separated by whitespace, at most 128 UTF-8 bytes.
+    pub query: String,
+    /// Opaque next cursor for this project and query. Pages are not a long-lived snapshot.
+    pub cursor: Option<String>,
+    /// Defaults to eight and allows up to sixteen.
+    pub limit: Option<u16>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MemorySearchHit {
+    pub memory_id: MemoryId,
+    pub kind: MemoryKind,
+    pub title: String,
+    pub source: RevisionSummary,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MemorySearchPage {
+    pub items: Vec<MemorySearchHit>,
+    pub next_cursor: Option<String>,
+}

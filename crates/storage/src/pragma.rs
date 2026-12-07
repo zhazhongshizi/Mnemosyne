@@ -117,6 +117,8 @@ pub fn configure_connection(
         .map_err(StorageError::from_rusqlite)?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(StorageError::from_rusqlite)?;
+    conn.pragma_update(None, "secure_delete", "ON")
+        .map_err(StorageError::from_rusqlite)?;
     conn.pragma_update(None, "temp_store", "MEMORY")
         .map_err(StorageError::from_rusqlite)?;
     conn.pragma_update(None, "wal_autocheckpoint", wal_autocheckpoint_pages)

@@ -506,6 +506,29 @@ async fn memory_http_rechecks_accepted_writes_and_bounds_results() {
     assert_eq!(record["content"]["body"], max_body);
     assert_eq!(record["source"]["agent_id"], alice_info["agent_id"]);
     assert_eq!(record["source"]["verification_status"], "unverified");
+    for query in ["合成", "[%_]"] {
+        let (status, result) = call_identity_mcp(
+            &daemon,
+            &bob_token,
+            "memory_search",
+            json!({"project_id":a,"query":query,"limit":1}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(tool_value(&result)["items"][0]["memory_id"], *id);
+    }
+    assert_eq!(
+        call_identity_mcp(
+            &daemon,
+            &no_grant,
+            "memory_search",
+            json!({"project_id":a,"query":"合成"})
+        )
+        .await
+        .0,
+        403
+    );
+
     assert_eq!(
         call_identity_mcp(&daemon, &bob_token, "memory_write", request.clone())
             .await

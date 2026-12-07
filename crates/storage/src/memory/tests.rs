@@ -749,7 +749,7 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4, 5]);
+    assert_eq!(report.applied_versions, [4, 5, 6]);
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -1300,16 +1300,50 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
 
     assert_eq!(
         store
-            .migrate(DAEMON_BOOTSTRAP_MIGRATIONS)
+            .migrate(&DAEMON_BOOTSTRAP_MIGRATIONS[..5])
             .await
             .unwrap()
             .applied_versions,
         [5]
     );
+    const BROKEN_SEARCH: &[Migration] = &[
+        DAEMON_BOOTSTRAP_MIGRATIONS[0],
+        DAEMON_BOOTSTRAP_MIGRATIONS[1],
+        DAEMON_BOOTSTRAP_MIGRATIONS[2],
+        DAEMON_BOOTSTRAP_MIGRATIONS[3],
+        DAEMON_BOOTSTRAP_MIGRATIONS[4],
+        Migration {
+            version: 6,
+            name: "create_project_memory_search",
+            sql: concat!(
+                include_str!("../memory_search_v6.sql"),
+                "INSERT INTO nonexistent_fixture VALUES (1);",
+            ),
+        },
+    ];
+    assert!(matches!(
+        store.migrate(BROKEN_SEARCH).await,
+        Err(StorageError::MigrationFailed { version: 6, .. })
+    ));
+    store.read(|conn| {
+        assert_eq!(crate::inspect_health(conn)?.user_version, 5);
+        let count: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('memory_search_rows', 'memory_fts')",
+            [], |row| row.get(0)).map_err(db)?;
+        assert_eq!(count, 0);
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(
+        store
+            .migrate(DAEMON_BOOTSTRAP_MIGRATIONS)
+            .await
+            .unwrap()
+            .applied_versions,
+        [6]
+    );
     store
         .read(|conn| {
             let health = crate::inspect_health(conn)?;
-            assert_eq!(health.user_version, 5);
+            assert_eq!(health.user_version, 6);
             let history: (i64, String, i64, i64) = conn
                 .query_row(
                     "SELECT m.current_revision, r.body, e.occurred_at_ms, w.expires_at_ms
@@ -1321,6 +1355,12 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
                 )
                 .map_err(db)?;
             assert_eq!(history, (1, "sample".to_owned(), 100, 1000));
+            let backfilled: (i64, i64) = conn.query_row(
+                "SELECT count(*), max(revision) FROM memory_fts JOIN memory_search_rows
+                 ON memory_fts.rowid = memory_search_rows.index_id WHERE memory_fts MATCH '{title body} : \"sample\"'",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(db)?;
+            assert_eq!(backfilled, (1, 1));
             let floor: i64 = conn
                 .query_row("SELECT last_accepted_ms FROM security_clock", [], |r| {
                     r.get(0)
@@ -1332,4 +1372,292 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         .await
         .unwrap();
     worker.shutdown().await.unwrap();
+}
+
+fn search_for(
+    project_id: ProjectId,
+    query: &str,
+    cursor: Option<String>,
+) -> mnemosyne_protocol::memory::SearchMemory {
+    mnemosyne_protocol::memory::SearchMemory {
+        project_id,
+        query: query.to_owned(),
+        cursor,
+        limit: Some(1),
+    }
+}
+
+#[tokio::test]
+async fn search_filters_project_candidates_and_scopes_cursor_before_rank_and_limit() {
+    let f = Fixture::new("search-project-scope").await;
+    let first = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(f.project, "a-first", "合成索引 中文档 !% rust::main"),
+        )
+        .await
+        .unwrap();
+    let second = f
+        .storage
+        .create_memory(f.agent, create(f.project, "a-second", "另一个 中文档 !%"))
+        .await
+        .unwrap();
+    let b = f
+        .storage
+        .create_project(f.admin, "B".to_owned())
+        .await
+        .unwrap()
+        .project_id;
+    let (bp, _) = f.storage.create_agent(f.admin).await.unwrap();
+    f.storage
+        .set_project_grant(f.admin, bp, b, Some(Scope::Write))
+        .await
+        .unwrap();
+    let bc = issue(&f.storage, f.admin, bp, [8; 32]).await;
+    let ba = f
+        .storage
+        .authenticate_agent(bc, [8; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    for i in 0..18 {
+        f.storage
+            .create_memory(
+                ba,
+                create(
+                    b,
+                    &format!("decoy-{i}"),
+                    "中文档 中文档 中文档 中文档 !% !%",
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    for phrase in ["中文档", "!%", "中文档 !%"] {
+        let page = f
+            .storage
+            .search_memories(f.agent, search_for(f.project, phrase, None))
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].source.source_kind, "agent_report");
+        let cursor = page.next_cursor.clone().unwrap();
+        let next = f
+            .storage
+            .search_memories(f.agent, search_for(f.project, phrase, Some(cursor.clone())))
+            .await
+            .unwrap();
+        let mut ids = vec![page.items[0].memory_id.0, next.items[0].memory_id.0];
+        ids.sort();
+        let mut expected = vec![first.memory_id.0, second.memory_id.0];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert!(next.next_cursor.is_none());
+        assert!(matches!(
+            f.storage
+                .search_memories(f.agent, search_for(f.project, "合成索引", Some(cursor)))
+                .await,
+            Err(StorageError::InvalidArgument(_))
+        ));
+    }
+    for project in [b, ProjectId(Uuid::new_v4())] {
+        assert_eq!(
+            f.storage
+                .search_memories(f.agent, search_for(project, "中文档", None))
+                .await
+                .unwrap_err(),
+            StorageError::Forbidden
+        );
+    }
+    f.storage
+        .set_project_grant(f.admin, f.principal, b, Some(Scope::Read))
+        .await
+        .unwrap();
+    let cursor = f
+        .storage
+        .search_memories(f.agent, search_for(f.project, "中文档", None))
+        .await
+        .unwrap()
+        .next_cursor
+        .unwrap();
+    assert!(matches!(
+        f.storage
+            .search_memories(f.agent, search_for(b, "中文档", Some(cursor)))
+            .await,
+        Err(StorageError::InvalidArgument(_))
+    ));
+    for term in ["_%", "rust::main", "中文", "\""] {
+        let page = f
+            .storage
+            .search_memories(f.agent, search_for(f.project, term, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            page.items.len(),
+            usize::from(matches!(term, "rust::main" | "中文"))
+        );
+    }
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn current_search_index_and_memory_state_commit_or_rollback_together() {
+    let f = Fixture::new("search-rollback").await;
+    let initial = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(f.project, "initial-index", "previous-token"),
+        )
+        .await
+        .unwrap();
+    f.storage
+        .write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TEMP TRIGGER refuse_index_update BEFORE UPDATE ON memory_search_rows
+            BEGIN SELECT RAISE(ABORT, 'synthetic index failure'); END;",
+            )
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    initial.memory_id,
+                    initial.revision,
+                    "index-update",
+                    "updated-token"
+                )
+            )
+            .await,
+        Err(StorageError::ConstraintViolation(_))
+    ));
+    assert_eq!(f.counts().await, (1, 1, 1, 1));
+    let old = f
+        .storage
+        .search_memories(f.agent, search_for(f.project, "previous-token", None))
+        .await
+        .unwrap();
+    assert_eq!(old.items[0].source.revision, initial.revision);
+    assert!(
+        f.storage
+            .search_memories(f.agent, search_for(f.project, "updated-token", None))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    f.storage
+        .write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER refuse_index_update")
+                .map_err(db)
+        })
+        .await
+        .unwrap();
+    let updated = f
+        .storage
+        .update_memory(
+            f.agent,
+            edit(
+                f.project,
+                initial.memory_id,
+                initial.revision,
+                "index-update",
+                "updated-token",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.counts().await, (1, 2, 2, 2));
+    let fresh = f
+        .storage
+        .search_memories(f.agent, search_for(f.project, "updated-token", None))
+        .await
+        .unwrap();
+    assert_eq!(fresh.items[0].source.revision, updated.revision);
+    assert!(
+        f.storage
+            .search_memories(f.agent, search_for(f.project, "previous-token", None))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let counts = f
+        .storage
+        .read(|conn| {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM memories WHERE status = 'active'),
+                (SELECT count(*) FROM memory_search_rows),
+                (SELECT count(*) FROM memory_fts),
+                (SELECT secure_delete FROM pragma_secure_delete)",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(counts, (1, 1, 1, 1));
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn production_search_accepts_literal_terms_in_six_synthetic_corpora() {
+    let f = Fixture::new("search-six-corpora").await;
+    for (i, (body, query)) in [
+        (
+            "Architecture decisions keep the worker small",
+            "Architecture",
+        ),
+        ("中文测试：查阅存储线程", "存储线程"),
+        ("fn allocate_buffer(input: &[u8])", "allocate_buffer"),
+        ("src/components/path-handling.rs", "components/path"),
+        ("项目缓存 uses transactions", "缓存 transactions"),
+        ("one literal !_ marker and \"quoted\" text", "!_ \"quoted\""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = f
+            .storage
+            .create_memory(f.agent, create(f.project, &format!("corpus-{i}"), body))
+            .await
+            .unwrap();
+        let page = f
+            .storage
+            .search_memories(f.agent, search_for(f.project, query, None))
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].memory_id, expected.memory_id);
+    }
+    for invalid_query in ["", "  ", "one two three four five six seven eight nine"] {
+        assert!(matches!(
+            f.storage
+                .search_memories(f.agent, search_for(f.project, invalid_query, None))
+                .await,
+            Err(StorageError::InvalidArgument(_))
+        ));
+    }
+    let long = "字".repeat(43);
+    assert!(matches!(
+        f.storage
+            .search_memories(f.agent, search_for(f.project, &long, None))
+            .await,
+        Err(StorageError::InvalidArgument(_))
+    ));
+    f.worker.shutdown().await.unwrap();
 }

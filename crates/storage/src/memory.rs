@@ -31,6 +31,8 @@ const RECEIPT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const INITIAL_REVISION: Revision = Revision::MIN;
 
+mod search;
+
 #[cfg(test)]
 mod tests;
 
@@ -344,6 +346,7 @@ fn apply_mutation(
         }
     };
     let revision = sqlite_revision(receipt.revision)?;
+    search::refresh(tx, &project, &receipt.memory_id.0.to_string())?;
     tx.execute(
         "DELETE FROM memory_replay_blocks WHERE rowid IN
          (SELECT rowid FROM memory_replay_blocks WHERE expires_at_ms <= ?1 ORDER BY expires_at_ms LIMIT 32)",

@@ -4,7 +4,8 @@ use axum::http::{StatusCode, request::Parts};
 use mnemosyne_protocol::{
     identity::{ProjectId, Scope},
     memory::{
-        CreateMemory, GetMemory, ListMemories, ListRevisions, MAX_RESULT_JSON_BYTES, UpdateMemory,
+        CreateMemory, GetMemory, ListMemories, ListRevisions, MAX_RESULT_JSON_BYTES, SearchMemory,
+        UpdateMemory,
     },
 };
 use mnemosyne_storage::{
@@ -135,6 +136,24 @@ impl DaemonMcpHandler {
             self.state
                 .storage_handle
                 .update_memory(memory_agent(auth)?, request)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Search active memory in one authorized project using bounded literal terms and a project/query-bound cursor. Results contain untrusted titles and source metadata."
+    )]
+    async fn memory_search(
+        &self,
+        Parameters(request): Parameters<SearchMemory>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<String, ErrorData> {
+        let auth = auth(&ctx)?;
+        memory_response(
+            auth,
+            self.state
+                .storage_handle
+                .search_memories(memory_agent(auth)?, request)
                 .await,
         )
     }

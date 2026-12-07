@@ -59,6 +59,11 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
         name: "add_memory_safety_state",
         sql: include_str!("memory_safety_v5.sql"),
     },
+    Migration {
+        version: 6,
+        name: "create_project_memory_search",
+        sql: include_str!("memory_search_v6.sql"),
+    },
 ];
 
 /// Minimal Phase 1A validation schema exercising foreign keys, revisions, idempotency, and FTS5.
