@@ -7,7 +7,7 @@
 - 1C.2 最终合并基线 `8c84aef5580e410f02bce74b8ac02af21f3f2ae0`。由已审查实现 `e645d0edc9ffc832ba737f496b05238debed38c4` 加文档变更组成，没有夹带生产代码。
 - [主线基线 CI 47766295741](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47766295741)：Windows x86_64 Job `146452124026`、Linux x86_64 `146452124205`、macOS ARM64 `146452124052`、cargo-deny / cargo-audit `146452123694` 四个作业 PASS；三平台 Storage 单包检查通过。这些不是本批次构建或测试证据。
 - 开发分支 `codex/phase-1c3-retrieval-lifecycle` 建自上述已验收 main。Dot 云端 Debian 13/Linux x86_64，Rust/Cargo `1.96.0`、宿主 `x86_64-unknown-linux-gnu`；89 个基线 Git blob 与远端逐个核对。在隔离工作副本开发，未使用负责人电脑或现成认证客户端。
-- Claude 原始 `docs/phase-1c2-review.md` 仍未归档；未生成替代原文或 SHA-256。**原报告第 6 节八项完整追踪矩阵仍阻塞**，不以摘要推定任一原始条款已通过。
+- Claude Opus 5.5 [原始 1C.2 审查](phase-1c2-review.md) 已逐字节归档（25,632 字节，SHA-256 `ed249a033a7274f788ba5b22d8b9754e14c83896021526855a96917585b4675a`）。[独立 1C.3 限批复核](phase-1c3-hardening-review.md) 逐项追踪原件第 6 节；归档和追踪不等于八项均已满足。
 - 本批次被测代码提交 `d1c4ea0fce94291186e89dd7255b6c4bf032cf1a`，[分支 push CI 47768228881](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47768228881) **PASS**。本次证据补录仅改本文档，不触发新 CI；下述结果精确对应被测代码提交。未复用 1C.2 CI，且不代表通过独立审查或完整阶段验收。
 
 ## M-1：审计及防重放
@@ -53,10 +53,10 @@ StorageWorker 在同一个调度项内形成一个可信 UTC 毫秒样本。进�
 - `populated_v4_migration_rolls_back_and_then_preserves_history_and_receipts`
 - `committed_receipt_survives_response_timeout_cancellation_and_restart`
 
-协调者另外在原生 Linux x86_64 上执行 `cargo test --locked --offline -p mnemosyne-storage --lib memory::tests:: -- --test-threads=1`，10 项通过。限批到此停止；无 1C.3 合并、无开放生命周期接口。待负责人提供 Claude 原始 Markdown 后再核查原件和八项条件；任何扩大范围仍需负责人批准。
+协调者另外在原生 Linux x86_64 上执行 `cargo test --locked --offline -p mnemosyne-storage --lib memory::tests:: -- --test-threads=1`，10 项通过。限批到此停止；无 1C.3 合并、无开放生命周期接口。原件及八项追踪见独立复核；任何扩大范围仍需负责人批准。
 
 ## 独立审查后的限定跟进（第 1 轮）
 
 以审查基线分支头 `5e2d825a8ae479e2a3920db4508f1ba2c85aebd1` 为起点。项目工具仅纠正时钟异常的 MCP 分类，`memory_update` 描述明确“先确认可信时间及原窗口仍开放，再显式用原键原参核对；否则先对账”，不改变自动重试、认证或期限。合成夹具覆盖两条历史修订的固定状态清理、按项目/主体/操作区分的标记、明示新键与正常到期后复用、失败事务无部分数据。补了普通创建与既有记忆当前指针更新失败断言，不新增正式清除接口。审查提出的独立事件主键暂留后续正式生命周期设计；七天策略仅补充运行限制，没有更改判定或引入恢复入口。
 
-Dot 云 Linux x86_64 / Rust 1.96.0：格式检查、锁依赖 Clippy 和 Storage 单包检查 PASS；`cargo test --workspace --locked --offline` 65 项 PASS，包括新增 MCP 纯映射与普通创建回归。本轮对应三平台作业证据待该修复提交运行后独立核实，不沿用上表作为本轮证据。
+Dot 云 Linux x86_64 / Rust 1.96.0：格式检查、锁依赖 Clippy 和 Storage 单包检查 PASS；`cargo test --workspace --locked --offline` 65 项 PASS，包括新增 MCP 纯映射与普通创建回归。本轮被测提交 `969df1ab6153750eca6a2f62ed9acaa26ec7e3c1` 的 [CI 47781510842](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47781510842) 四项通过。Windows x86_64 `146501342982`（66 项）、Linux x86_64 `146501342681`（65 项）、macOS ARM64 `146501343085`（65 项）；三平台 Storage 单包及新增与加强的四个用例均在实际日志中核对，cargo-deny / cargo-audit `146501343181` 通过。未借用原有限批次证据。报告归档提交仅改文档和原件的 Git 行尾规则，未重跑 CI。
