@@ -2,7 +2,7 @@ use mnemosyne_protocol::identity::MemoryPurgeTombstone;
 
 use super::*;
 
-const MAX_PURGE_RECEIPTS: u32 = 4096;
+const PURGE_EXECUTION_BUDGET: Duration = Duration::from_secs(15);
 
 impl StorageHandle {
     /// Clear a scoped, reviewed soft-deleted revision via the local admin path.
@@ -16,7 +16,9 @@ impl StorageHandle {
         write_generation: i64,
     ) -> Result<MemoryPurgeTombstone, StorageError> {
         let expected = sqlite_revision(expected_revision)?;
-        self.write_at_security_time(MEMORY_OPTIONS, move |tx, now| {
+        let mut options = MEMORY_OPTIONS;
+        options.execution_timeout = PURGE_EXECUTION_BUDGET;
+        self.write_at_security_time(options, move |tx, now| {
             let project = project_id.0.to_string();
             let memory = memory_id.0.to_string();
             let generation: i64 = tx.query_row(
@@ -43,27 +45,27 @@ impl StorageHandle {
             if !safe {
                 return Err(StorageError::IntegrityFailure("SQLite or index secure deletion is disabled".to_owned()));
             }
-            let retained = {
+            let until = now.checked_add(RECEIPT_TTL_MS).ok_or(StorageError::ClockUnavailable)?;
+            {
+                // The target index bounds selection to this memory. Stream
+                // one tuple at a time; a timeout rolls back every reservation.
                 let mut statement = tx.prepare(
                     "SELECT principal_id, operation, idempotency_key FROM memory_write_receipts
-                     WHERE project_id = ?1 AND memory_id = ?2 LIMIT ?3",
+                     WHERE project_id = ?1 AND memory_id = ?2",
                 ).map_err(db)?;
-                statement.query_map(params![project, memory, MAX_PURGE_RECEIPTS + 1], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-                }).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
-            };
-            if retained.len() > MAX_PURGE_RECEIPTS as usize {
-                return Err(StorageError::Conflict("Purge retention budget exceeded".to_owned()));
-            }
-            let until = now.checked_add(RECEIPT_TTL_MS).ok_or(StorageError::ClockUnavailable)?;
-            for (principal, operation, key) in retained {
-                let key_mac = crate::replay_guard::fingerprint(tx, &project, &principal, &operation, &key)?;
-                tx.execute(
-                    "INSERT INTO memory_replay_blocks VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(project_id, principal_id, operation, key_mac)
-                     DO UPDATE SET expires_at_ms = max(expires_at_ms, excluded.expires_at_ms)",
-                    params![project, principal, operation, key_mac.as_slice(), until],
-                ).map_err(db)?;
+                let mut rows = statement.query(params![project, memory]).map_err(db)?;
+                while let Some(row) = rows.next().map_err(db)? {
+                    let principal: String = row.get(0).map_err(db)?;
+                    let operation: String = row.get(1).map_err(db)?;
+                    let key: String = row.get(2).map_err(db)?;
+                    let key_mac = crate::replay_guard::fingerprint(tx, &project, &principal, &operation, &key)?;
+                    tx.execute(
+                        "INSERT INTO memory_replay_blocks VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(project_id, principal_id, operation, key_mac)
+                         DO UPDATE SET expires_at_ms = max(expires_at_ms, excluded.expires_at_ms)",
+                        params![project, principal, operation, key_mac.as_slice(), until],
+                    ).map_err(db)?;
+                }
             }
             search::remove(tx, &project, &memory)?;
             tx.execute("DELETE FROM memory_write_receipts WHERE project_id = ?1 AND memory_id = ?2",

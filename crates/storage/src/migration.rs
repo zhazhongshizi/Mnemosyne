@@ -79,6 +79,11 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
         name: "add_manual_checkpoints_and_evidence_reviews",
         sql: include_str!("memory_evidence_checkpoint_v9.sql"),
     },
+    Migration {
+        version: 10,
+        name: "preserve_audit_event_sequence",
+        sql: include_str!("memory_audit_sequence_v10.sql"),
+    },
 ];
 
 /// Minimal Phase 1A validation schema exercising foreign keys, revisions, idempotency, and FTS5.

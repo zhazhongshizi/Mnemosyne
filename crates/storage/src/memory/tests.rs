@@ -751,7 +751,7 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9]);
+    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9, 10]);
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -1453,12 +1453,94 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         .unwrap();
     assert_eq!(
         store
-            .migrate(DAEMON_BOOTSTRAP_MIGRATIONS)
+            .migrate(&DAEMON_BOOTSTRAP_MIGRATIONS[..9])
             .await
             .unwrap()
             .applied_versions,
         [9]
     );
+    let evidence = store
+        .review_memory_evidence(
+            admin,
+            mnemosyne_protocol::identity::ReviewMemoryEvidence {
+                project_id: project,
+                memory_id: MemoryId(memory),
+                expected_revision: INITIAL_REVISION,
+                expected_review_event: None,
+                review_id: Uuid::new_v4(),
+                verification_status: mnemosyne_protocol::identity::EvidenceVerification::Verified,
+                evidence_ref: "opaque:legacy-fixture".to_owned(),
+                write_generation: 0,
+                confirm: true,
+            },
+        )
+        .await
+        .unwrap();
+    const BROKEN_AUDIT_SEQUENCE: &[Migration] = &[
+        DAEMON_BOOTSTRAP_MIGRATIONS[0],
+        DAEMON_BOOTSTRAP_MIGRATIONS[1],
+        DAEMON_BOOTSTRAP_MIGRATIONS[2],
+        DAEMON_BOOTSTRAP_MIGRATIONS[3],
+        DAEMON_BOOTSTRAP_MIGRATIONS[4],
+        DAEMON_BOOTSTRAP_MIGRATIONS[5],
+        DAEMON_BOOTSTRAP_MIGRATIONS[6],
+        DAEMON_BOOTSTRAP_MIGRATIONS[7],
+        DAEMON_BOOTSTRAP_MIGRATIONS[8],
+        Migration {
+            version: 10,
+            name: "preserve_audit_event_sequence",
+            sql: concat!(
+                include_str!("../memory_audit_sequence_v10.sql"),
+                "INSERT INTO nonexistent_fixture VALUES (1);"
+            ),
+        },
+    ];
+    assert!(matches!(
+        store.migrate(BROKEN_AUDIT_SEQUENCE).await,
+        Err(StorageError::MigrationFailed { version: 10, .. })
+    ));
+    assert_eq!(store.health_check().await.unwrap().user_version, 9);
+    assert_eq!(
+        store
+            .memory_evidence_status(project, MemoryId(memory), INITIAL_REVISION)
+            .await
+            .unwrap(),
+        Some(evidence.clone())
+    );
+    assert_eq!(
+        store
+            .migrate(DAEMON_BOOTSTRAP_MIGRATIONS)
+            .await
+            .unwrap()
+            .applied_versions,
+        [10]
+    );
+    assert_eq!(
+        store
+            .memory_evidence_status(project, MemoryId(memory), INITIAL_REVISION)
+            .await
+            .unwrap(),
+        Some(evidence)
+    );
+    store
+        .read(|conn| {
+            let health = crate::inspect_health(conn)?;
+            assert_eq!(health.user_version, 10);
+            assert_eq!(health.foreign_key_violations, 0);
+            let preserved: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM memory_audit_events),
+                (SELECT count(*) FROM memory_evidence_reviews),
+                (SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'sample')",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(db)?;
+            assert_eq!(preserved, (2, 1, 1));
+            Ok(())
+        })
+        .await
+        .unwrap();
     let checkpoint = store.checkpoint_truncate().await.unwrap();
     assert_eq!(
         (
@@ -1468,9 +1550,9 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         ),
         (0, 0, 0)
     );
-    let db = store.db_path();
+    let db_path = store.db_path();
     assert!(
-        std::fs::read(db)
+        std::fs::read(db_path)
             .unwrap()
             .windows(LEGACY.len())
             .any(|bytes| bytes == LEGACY.as_bytes())
@@ -1493,6 +1575,15 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         )
         .await
         .unwrap();
+    let max_old_event: i64 = store
+        .read(|conn| {
+            conn.query_row("SELECT max(event_id) FROM memory_audit_events", [], |r| {
+                r.get(0)
+            })
+            .map_err(db)
+        })
+        .await
+        .unwrap();
     store
         .purge_deleted_memory(
             admin,
@@ -1503,6 +1594,25 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         )
         .await
         .unwrap();
+    let new_event: i64 = store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT event_id FROM memory_audit_events WHERE operation = 'memory_purge'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert!(new_event > max_old_event);
+    assert!(
+        store
+            .memory_evidence_status(project, legacy_receipt.memory_id, INITIAL_REVISION)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let checkpoint = store.checkpoint_truncate().await.unwrap();
     assert_eq!(
         (
@@ -1513,7 +1623,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         (0, 0, 0)
     );
     assert!(
-        !std::fs::read(db)
+        !std::fs::read(db_path)
             .unwrap()
             .windows(LEGACY.len())
             .any(|bytes| bytes == LEGACY.as_bytes())
@@ -2893,4 +3003,159 @@ async fn explicit_evidence_review_changes_projection_not_origin_and_purge_clears
         .unwrap();
     assert_eq!(evidence_rows, 0);
     f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn synthetic_purge_streams_a_large_target_history_and_reserves_each_writers_keys() {
+    let clock = TestClock::new();
+    let f = Fixture::new_with_clock("large-target-purge", clock).await;
+    let first = f
+        .storage
+        .create_memory(f.agent, create(f.project, "large-first", "initial"))
+        .await
+        .unwrap();
+    let mut head = first.revision;
+    for i in 1..4100 {
+        let next = f
+            .storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    first.memory_id,
+                    head,
+                    &format!("large-{i}"),
+                    &format!("sample {i}"),
+                ),
+            )
+            .await
+            .unwrap();
+        head = next.revision;
+    }
+    let (other, _) = f.storage.create_agent(f.admin).await.unwrap();
+    f.storage
+        .set_project_grant(f.admin, other, f.project, Some(Scope::Write))
+        .await
+        .unwrap();
+    let selector = issue(&f.storage, f.admin, other, [8; 32]).await;
+    let another = f
+        .storage
+        .authenticate_agent(selector, [8; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let last = f
+        .storage
+        .update_memory(
+            another,
+            edit(
+                f.project,
+                first.memory_id,
+                head,
+                "other-writer",
+                "final synthetic",
+            ),
+        )
+        .await
+        .unwrap();
+    let deleted = f
+        .storage
+        .delete_memory(f.agent, change(f.project, &last, "large-delete"))
+        .await
+        .unwrap();
+    assert_eq!(f.counts().await, (1, 4102, 4102, 4102));
+    f.storage
+        .purge_deleted_memory(f.admin, f.project, first.memory_id, deleted.revision, 0)
+        .await
+        .unwrap();
+    assert_eq!(erasure_fixture_counts(&f.storage).await, (1, 4102));
+    assert_eq!(f.counts().await, (0, 0, 1, 0));
+    assert!(matches!(
+        f.storage
+            .create_memory(f.agent, create(f.project, "large-first", "initial"))
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        f.storage
+            .update_memory(
+                another,
+                edit(
+                    f.project,
+                    first.memory_id,
+                    head,
+                    "other-writer",
+                    "final synthetic"
+                )
+            )
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert_ne!(
+        f.storage
+            .create_memory(another, create(f.project, "large-first", "different actor"))
+            .await
+            .unwrap()
+            .memory_id,
+        first.memory_id
+    );
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_reader_delays_purge_checkpoint_without_undoing_logical_commit() {
+    let f = Fixture::new("purge-busy-checkpoint").await;
+    let first = f
+        .storage
+        .create_memory(f.agent, create(f.project, "busy-first", "sample"))
+        .await
+        .unwrap();
+    let deleted = f
+        .storage
+        .delete_memory(f.agent, change(f.project, &first, "busy-delete"))
+        .await
+        .unwrap();
+    assert_eq!(f.storage.checkpoint_truncate().await.unwrap().busy, 0);
+    f.storage
+        .read(|conn| conn.busy_timeout(Duration::from_millis(25)).map_err(db))
+        .await
+        .unwrap();
+    let read_session = Connection::open(f.storage.db_path()).unwrap();
+    read_session.execute_batch("BEGIN DEFERRED;").unwrap();
+    let held: i64 = read_session
+        .query_row("SELECT count(*) FROM memories", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(held, 1);
+    let receipt = f
+        .storage
+        .purge_deleted_memory(f.admin, f.project, first.memory_id, deleted.revision, 0)
+        .await
+        .unwrap();
+    let pending = f.storage.checkpoint_truncate().await.unwrap();
+    assert_ne!(pending.busy, 0);
+    assert_eq!(
+        f.storage
+            .memory_purge_status(f.project, first.memory_id)
+            .await
+            .unwrap(),
+        Some(receipt.clone())
+    );
+    read_session.execute_batch("COMMIT;").unwrap();
+    drop(read_session);
+    f.worker.shutdown().await.unwrap();
+    let (worker, _) = StorageWorker::open(f.config).unwrap();
+    let store = worker.handle();
+    assert_eq!(
+        store
+            .memory_purge_status(f.project, first.memory_id)
+            .await
+            .unwrap(),
+        Some(receipt)
+    );
+    let after = store.checkpoint_truncate().await.unwrap();
+    assert_eq!(
+        (after.busy, after.log_frames, after.checkpointed_frames),
+        (0, 0, 0)
+    );
+    worker.shutdown().await.unwrap();
 }
