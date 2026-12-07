@@ -54,7 +54,7 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 | 平台 / 客户端 | 配置、握手与工具发现 | 模型、审批和重连 |
 |---|---|---|
 | Windows x86_64 · Codex CLI `0.173.0` | `supported`。隔离 TOML → 本地 stdio 薄桥 → 认证环回 MCP。App Server 直接发现并调用 `project_context`、`memory_write`、`memory_get`，跨项目被拒 | `supported`。`exec --ephemeral` 的应用层新会话执行写入、checkpoint 和另一轮修订。使用会话级官方单工具批准。重启后新会话从同一数据目录恢复。桌面审批单列 |
-| Windows x86_64 · Antigravity CLI `1.5.25` | `supported`。工作区原生插件静态 strict 检查，ACP v1 独立会话传入 stdio 配置。实际可用工具由模型调用确认。插件全称预算按发现的全部工具计算，最长 32/64 | `supported`。标准 ACP `allow_once`，真实模型完成项目上下文、检索、读取、写入、checkpoint。工作区插件自身的模型运行和 ACP 跨重启同一会话重连保持 `unknown` |
+| Windows x86_64 · Antigravity CLI `1.5.25` | `supported`。工作区原生插件静态 strict 检查，ACP v1 独立会话传入 stdio 配置。实际可用工具由模型调用确认。插件全称预算按发现的全部工具计算，最长 32/64 | `supported`。标准 ACP `allow_once`，真实模型完成项目上下文、检索、读取、写入、checkpoint。派发前 ACP 取消及断开后新会话读回 PASS。工作区插件自身的模型运行和同一 ACP 会话断后重连保持 `unknown` |
 | Windows x86_64 · Codex App `26.1201.5006.0`（已安装 Runtime 包 `26.1205.1369.0`） | `unknown` / NOT RUN。已准备独立项目 TOML | 配置识别、握手、发现、模型、UI 审批、取消和重连 NOT RUN |
 | Windows x86_64 · Antigravity App `2.38.0.0` | `unknown` / NOT RUN。已准备独立工作区插件，已核对签名。自动化找到窗口，但启动后无法激活到可操作界面 | 配置识别、握手、发现、模型、UI 审批、取消和重连 NOT RUN |
 | Linux x86_64 / macOS ARM64 · Codex CLI／App、Antigravity CLI／App | `unknown` / NOT RUN | 原生 CI 覆盖 Wire 和业务 stdio，官方客户端须另行实测 |

@@ -43,9 +43,12 @@ cargo build --locked -p mnemosyne-cli
 node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>"
 node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "<agy>"
 node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "<agy>" --models
+node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "<agy>" --official-edges
 ```
 
 `--models` 使用官方客户端已有的登录，仅发送一次有界的合成交接流程，不指定模型和订阅档位。Codex CLI 使用 `--ignore-user-config` 与 ephemeral 会话，批准范围限定为当回合指定的 Mnemosyne 工具，并限制 shell 为只读、拒绝 shell 升权。Antigravity 通过标准 ACP 只批准当前会话、预先列明的工具、`allow_once`。运行中断或失败需要先对账。每次重新运行创建全新的合成环境，绝不重播先前环境的写请求。
+
+`--official-edges` 使用合成数据再做一次双官方客户端同修订竞争和 ACP 取消。收到 Antigravity 对 memory_update 的正式权限请求时，发出 Codex App Server 直接更新并同时批准 Antigravity 单次调用。ACP 取消使用只读工具的审批屏障，发送 session/cancel 后回复 cancelled，核验模型回合终态，最后由独立 ACP 进程与新会话再次读取。
 
 ## 验证与独立审查
 
@@ -54,11 +57,13 @@ node plugins/phase-1d-smoke.mjs --mnemosyne "<binary>" --codex "<codex>" --agy "
 | Windows x86_64，Rust 1.96.0、Node 24.22.2 | PASS | 格式、锁定 workspace check、独立 Storage、Clippy、全工作区 81 项及 Phase 0 Wire 探针。WSL2 原生 Windows 薄桥目录映射和生产工具清单 PASS。测试更新覆盖 1C.3 新增的归档、恢复、搜索、软删除和 checkpoint，仍比较完整清单 |
 | 官方 CLI 双向模型 handoff | PASS | Codex `0.173.0` 写入与手动 checkpoint；Antigravity `1.5.25` ACP v1 的全新会话通过五次标准单次审批完成 context/search/get/write/checkpoint，写回未出现在其提示词中的随机标记和正确运算。停机再启动后实例 UUID 改变，最新 checkpoint 留在同一数据目录。全新 Codex CLI 会话检索、读回、更新，再读历史，核对修订 `[2, 1]` 与两主体来源。模型证据来自各客户端工具事件，最终状态由独立只读 Agent 回查 |
 | Wire 身份与并发 | PASS | 独立 principal、Agent、逻辑 session；A 的 Agent 即使 cwd 位于 B 仍只得 A 授权。B 只授对照主体。只读主体写入拒绝，普通 MCP 无管理和 Purge。两条薄桥对同一 revision 同时更新，一个成功、另一个冲突且报告当前 revision。撤 grant 后原连接及新连接都拒绝，旧凭据拒绝，错误代次拒绝；已有时钟恢复专测实际旋转代次、验证旧代次和旧凭据 |
-| 取消与未知提交 | 部分 PASS | 既有 stdio 测试验证 MCP 取消、断开及禁止发送后自动重播。独立业务 smoke 有意丢弃已发送写入的客户端回执，只读确认后重启，在同一授权、代次及有效窗口中明确用原键原参取回回执并确认仅一条修订。官方客户端确定性取消、写回执丢失及双官方客户端同一 revision 竞争另行记录 |
+| 取消与未知提交 | 部分 PASS | 既有 stdio 测试验证 MCP 取消、断开及禁止发送后自动重播。独立业务 smoke 有意丢弃已发送写入的客户端回执，只读确认后重启，在同一授权、代次及有效窗口中明确用原键原参取回回执并确认仅一条修订。官方客户端写入送达后取消、原会话内重连及提交回执丢失 NOT RUN |
+| 双官方客户端同修订竞争 | PASS | Codex App Server 直接调用与 Antigravity ACP 模型发起的写入都基于 revision 1。Antigravity 经单次审批收到 CONFLICT，独立历史核对只有 Codex 提交的 revision 2 |
+| Antigravity ACP 取消和重连 | PASS（派发前） | 标准 session/cancel 在 project_context 审批处取消，官方回合返回 cancelled，无工具完成事件。关闭旧进程后启动新的 ACP 进程及会话，实际模型再次调用同一项目的 project_context。Codex CLI 的确定性取消 NOT RUN |
 | Windows Codex App `26.1201.5006.0`、Antigravity App `2.38.0.0` | NOT RUN | 已生成分开的项目配置与独立凭据。Codex App 的真实信任／授权需要操作者完成，Antigravity App 窗口已启动但无法通过当前自动化激活。MCP 挂载、UI 审批、模型手动交接仍需照桌面步骤实测 |
 | Linux / macOS 官方客户端 | NOT RUN | 待对应平台 App 和 CLI 实机。托管原生 CI 只提供平台协议和应用层证据 |
 | Phase 1D 原生 CI / cargo-deny / cargo-audit | 待运行 | 将记录 Run、各原生 Job 及实际 checkout |
 
 Phase 1C.3 独立终审中的备份防回退、旧授权和凭据失效治理、真实恢复与断电、完整路径 TOCTOU、OS 钥匙串及非默认文件系统、容量预算、共享 BM25 统计边界、物理删除治理等限制继续适用。[Phase 1C.3 独立终审](phase-1c3-final-review.md)
 
-本分支停在 Dots Astra High 的独立复核门禁。Phase 1E 及真实数据仍需后续明确授权。
+本分支停在 Dots Astra High 的独立复核门禁。建议完成 Windows 两个 App 的项目级挂载、UI 审批及实际双向恢复，并由审查者核对跨平台客户端缺口后，再决定 Phase 1E 准入。真实数据、旧快照及线上恢复仍须单独授权。

@@ -10,15 +10,16 @@ import { parseArgs } from 'node:util';
 
 const { values: options } = parseArgs({ options: {
   mnemosyne: { type: 'string' }, codex: { type: 'string' }, agy: { type: 'string' },
-  models: { type: 'boolean' }, 'prepare-desktop': { type: 'boolean' },
+  models: { type: 'boolean' }, 'official-edges': { type: 'boolean' }, 'prepare-desktop': { type: 'boolean' },
 } });
 assert.ok(options.mnemosyne && isAbsolute(options.mnemosyne), 'Pass --mnemosyne <absolute binary>');
-assert.ok(!options.models || (isAbsolute(options.codex ?? '') && isAbsolute(options.agy ?? '')),
-  'Pass both official executable paths with --models');
+assert.ok(!(options.models || options['official-edges']) ||
+  (isAbsolute(options.codex ?? '') && isAbsolute(options.agy ?? '')),
+  'Pass both official executable paths with --models or --official-edges');
 for (const key of ['codex', 'agy']) {
   if (options[key]) assert.ok(isAbsolute(options[key]), 'Pass an absolute path for --' + key);
 }
-assert.ok(!options['prepare-desktop'] || !(options.models || options.codex || options.agy),
+assert.ok(!options['prepare-desktop'] || !(options.models || options['official-edges'] || options.codex || options.agy),
   'Use --prepare-desktop on its own with --mnemosyne');
 const bin = options.mnemosyne;
 const fixture = await mkdtemp(join(tmpdir(), 'mnemosyne-1d-'));
@@ -262,9 +263,8 @@ function codexConfig(agent, interactive = false) {
     (interactive ? 'default_tools_approval_mode = "prompt"\n' : '');
 }
 
-async function codexDirect(a, b, agent) {
-  const home = join(fixture, 'codex');
-  await mkdir(home);
+async function openCodexDirect(agent) {
+  const home = await mkdtemp(join(fixture, 'codex-'));
   await writeFile(join(home, 'config.toml'), codexConfig(agent), { flag: 'wx' });
   const child = open(options.codex, ['app-server', '--stdio'], {
     cwd: projectA, env: { ...process.env, CODEX_HOME: home },
@@ -279,6 +279,11 @@ async function codexDirect(a, b, agent) {
   const tool = async (name, args) => jsonResult(await client.call('mcpServer/tool/call', {
     threadId: thread.id, server: 'mnem', tool: name, arguments: args,
   }));
+  return { child, tool };
+}
+
+async function codexDirect(a, b, agent) {
+  const { child, tool } = await openCodexDirect(agent);
   const scope = { project_id: a };
   const context = await tool('project_context', scope);
   assert.equal(context.principal_id, agent.principal_id);
@@ -380,19 +385,19 @@ async function codexTurn(agent, prompt, expected, usedThreads) {
   console.log('PASS Codex model tools in a new ephemeral session: ' + [...seen].join(', '));
 }
 
-async function agyTurn(agent, prompt, expected) {
-  const workspace = join(fixture, 'agy-acp');
-  await mkdir(workspace);
+async function agyTurn(agent, prompt, expected, { onApproval, cancel = false, expectConflict = false } = {}) {
+  const workspace = await mkdtemp(join(fixture, 'agy-acp-'));
   run('git', ['init', '--quiet'], { cwd: workspace });
   const child = open(options.agy, ['acp', '--stdio', '--process-per-session', '--sandbox',
     '--disable-telemetry', '--include-default-customizations=false',
-    '--log-file', join(fixture, 'agy-acp.log')], { env: officialEnvironment(), cwd: workspace });
+    '--log-file', join(workspace, 'agy-acp.log')], { env: officialEnvironment(), cwd: workspace });
   const prefix = 'mcp_mem_';
   const toolNames = new Map(relayTools.map(name => [prefix + name, name]));
   const observed = new Map();
   const completed = new Set();
   const permissions = new Set();
-  let sessionId;
+  const conflicts = new Set();
+  let sessionId, cancelSent = false;
   function nameFor(tool) {
     for (const field of [tool?.name, tool?.toolName, tool?.title]) {
       if (typeof field !== 'string') continue;
@@ -407,6 +412,13 @@ async function agyTurn(agent, prompt, expected) {
       const name = nameFor(toolCall) ?? observed.get(toolCall?.toolCallId);
       const approved = requested === sessionId && expected.includes(name)
         && options.find(option => option.kind === 'allow_once');
+      if (approved && cancel) {
+        if (!cancelSent) write({ method: 'session/cancel', params: { sessionId } });
+        cancelSent = true;
+        write({ id: message.id, result: { outcome: { outcome: 'cancelled' } } });
+        return;
+      }
+      if (approved && !permissions.has(name)) onApproval?.(name);
       const option = approved || options.find(option => option.kind === 'reject_once');
       if (approved) permissions.add(name);
       write({ id: message.id, result: { outcome: option
@@ -419,7 +431,11 @@ async function agyTurn(agent, prompt, expected) {
       const name = nameFor(update) ?? observed.get(update.toolCallId);
       if (name && update.toolCallId) {
         observed.set(update.toolCallId, name);
-        if (update.status === 'completed') completed.add(name);
+        if (update.status === 'completed' || update.status === 'failed') {
+          const output = JSON.stringify([update.rawOutput, update.content]);
+          if (/CONFLICT: memory revision changed/.test(output)) conflicts.add(name);
+          else if (update.status === 'completed') completed.add(name);
+        }
       }
     }
   } });
@@ -431,14 +447,23 @@ async function agyTurn(agent, prompt, expected) {
   const result = await client.call('session/prompt', {
     sessionId, prompt: [{ type: 'text', text: prompt }],
   }, 120000);
+  await close(child);
+  if (cancel) {
+    assert.ok(cancelSent, 'Antigravity did not reach the cancellation permission barrier');
+    assert.equal(result.stopReason, 'cancelled');
+    assert.equal(completed.size, 0);
+    console.log('PASS Antigravity ACP session/cancel at the tool approval barrier before dispatch');
+    return { sessionId };
+  }
   assert.equal(result.stopReason, 'end_turn', 'Antigravity did not finish the synthetic turn');
   for (const name of expected) {
-    assert.ok(completed.has(name), 'Antigravity did not complete model tool ' + name +
-      ' (seen ' + [...observed.values()].join(', ') + ')');
+    assert.ok(completed.has(name) || (expectConflict && conflicts.has(name)),
+      'Antigravity did not complete model tool ' + name + ' (seen ' + [...observed.values()].join(', ') + ')');
   }
-  await close(child);
   console.log('PASS Antigravity model tools: ' + [...completed].join(', ') +
+    '; revision conflicts: ' + [...conflicts].join(', ') +
     '; ACP allow_once: ' + ([...permissions].join(', ') || 'no approval prompts emitted'));
+  return { sessionId, conflicts };
 }
 
 async function modelRelay(a, codex, agy, reader) {
@@ -510,6 +535,44 @@ async function modelRelay(a, codex, agy, reader) {
   console.log('PASS bidirectional model handoff, unknown-to-reader token and computation, persisted checkpoint after restart, revision history [2, 1]');
 }
 
+async function officialEdges(a, codex, agy) {
+  const { child, tool } = await openCodexDirect(codex);
+  const scope = { project_id: a };
+  const { write_generation: generation } = await tool('project_context', scope);
+  const seed = await tool('memory_write', writeArgs(a, generation, 'Official client race', 'Synthetic seed'));
+  const target = { ...scope, memory_id: seed.memory_id };
+  const codexRequest = updateArgs(a, generation, seed.memory_id, 1, 'Official Codex result');
+  const agyRequest = updateArgs(a, generation, seed.memory_id, 1, 'Official Antigravity result');
+  let direct;
+  const agyRace = await agyTurn(agy,
+    'Run exactly one Mnemosyne memory_update with these synthetic arguments ' + JSON.stringify(agyRequest) +
+    '. Do not call any other tool, retry, or change arguments after a conflict. Report the tool outcome.',
+    ['memory_update'], { expectConflict: true, onApproval() {
+      direct = tool('memory_update', codexRequest).then(
+        receipt => ({ receipt }), error => ({ error }));
+    } });
+  assert.ok(direct, 'Race did not reach simultaneous dispatch through both official clients');
+  const codexRace = await direct;
+  const history = await tool('memory_history', target);
+  assert.deepEqual(history.items.map(item => item.revision), [2, 1]);
+  if (codexRace.receipt) {
+    assert.equal(codexRace.receipt.revision, 2);
+    assert.ok(agyRace.conflicts.has('memory_update'), 'Antigravity must report the concurrent revision conflict');
+    assert.equal(history.items[0].principal_id, codex.principal_id);
+  } else {
+    assert.match(codexRace.error.message, /CONFLICT: memory revision changed/);
+    assert.equal(history.items[0].principal_id, agy.principal_id);
+  }
+  await close(child);
+  console.log('PASS same-revision race through official Codex App Server direct call and Antigravity ACP model call');
+
+  const prompt = 'Only use Mnemosyne project_context for synthetic project ' + a + '. Do not write data.';
+  const cancelled = await agyTurn(agy, prompt, ['project_context'], { cancel: true });
+  const next = await agyTurn(agy, prompt, ['project_context']);
+  assert.notEqual(next.sessionId, cancelled.sessionId);
+  console.log('PASS a new official Antigravity ACP process and session read after cancellation and disconnect');
+}
+
 async function prepareDesktop(a, b, codex, agy, reader) {
   const agyWorkspace = join(fixture, 'agy-desktop');
   await mkdir(agyWorkspace);
@@ -578,6 +641,7 @@ async function smoke(a, b, codex, agy, reader) {
     issue(reader);
     await modelRelay(a, codex, agy, reader);
   }
+  if (options['official-edges']) await officialEdges(a, codex, agy);
 }
 
 async function cleanup() {
