@@ -49,7 +49,7 @@ Agent 的普通 MCP 配置使用 `mnemosyne mcp --agent-credential <credential-i
 
 Daemon schema v3 使用原有 `StorageWorker`、WAL 与版本化迁移。保留应用标识 `0x4d4e454d`、v1/v2 迁移账本及旧启动记录。项目、工作区、主体、Agent、凭据、项目 grant 与管理审计使用 STRICT 表及外键。单管理员、每主体单 Agent、凭据选择器和验证值、每主体项目 grant、会话及环境内路径和对象映射有唯一性约束。跨环境的同一目录归属检查在注册事务内执行。管理事件与业务变更共同提交。事件记录时间、管理员 ID、操作类型、目标 ID 与项目 ID。记忆正文、令牌和本机路径不进入审计事件。
 
-v3 检查继续使用已验收的应用身份、版本、账本、schema、完整性与外键预检。v2 活库按迁移升级。v2 备份直接恢复至 v3 被拒绝。v3 备份可能包含早期凭据状态，恢复旧快照可能恢复此前的资格，因此线上恢复和真实数据恢复仍受独立门禁。此阶段的备份验证限内部合成夹具。
+v3 检查继续使用已验收的应用身份、版本、账本、schema、完整性与外键预检。v2 活库按迁移升级。v2 备份直接恢复至 v3 被拒绝。v3 备份可能包含早期凭据状态，恢复旧快照可能恢复此前的资格，因此线上恢复和真实数据恢复仍受独立门禁。此阶段的备份验证限内部合成夹具。Storage 直接引用内部协议类型和已锁定的 `subtle 2.6.1`（BSD-3-Clause）作恒时比较，锁文件中的外部版本保持原样。
 
 ## 验证
 
@@ -61,12 +61,25 @@ v3 检查继续使用已验收的应用身份、版本、账本、schema、完�
 | HTTP 权限、过期与在途变更 | **PASS** · `project_scope_uses_authenticated_subject_and_revocation_survives_restart` 覆盖跨项目和跨主体、无 grant、读写、伪造、阻止普通 Agent 管理、到期、撤销和重启。100 Continue 确认请求已受理后再降级或撤销 |
 | CLI / stdio 拒绝、重连和凭据槽替换 | **PASS** · `agent_stdio_pins_credential_across_reconnect_revocation_and_slot_replacement`。已绑定项目 B 的 cwd 不授予 A 访问 B。用 B 的秘密替换 A 的槽位仍无法绕过 401 |
 | 工作区与 Git Worktree | **PASS** · Windows 实际 Git Worktree、同名目录、路径拼写/大小写别名、WSL 挂载映射重复与冲突、解绑 |
-| 原有 WSL2 Interop | **PASS** · Arch Linux 跨 WSL2 的 Phase 1B 管理诊断桥到同一 Windows 实例，协商 `2025-11-25`，NAT 隔离，stdout 仅协议，EOF 退出 0。普通 Agent 跨 WSL2 的实际客户端配置 **NOT RUN** |
+| WSL2 Interop | **PASS** · 本机 Arch Linux WSL2 的 Phase 1B 管理诊断桥通过。另用 `wslpath -u` 得到真实挂载路径，注册和查询返回同一映射。合成 Agent 经宿主 `mnemosyne.exe mcp --agent-credential` 连到同一实例，读取 A、拒绝 B，EOF 退出 0。两次均使用本机测试进程 |
 | SQLite 迁移、原子审计和恢复预检 | **PASS** · `daemon_v2_upgrade_preserves_ledger_and_identity_writes_are_atomic`，覆盖升级、外键触发整笔回滚、授权状态、旧备份拒绝、v3 合成备份和重启 |
 | Phase 1B.1 窄边界 | **PASS** · 在修复前加入 `99.0` 加损坏 `instance_id` 的夹具，Daemon 继续运行，等待拒绝退出的回归失败。修复后返回不兼容错误并原样保留文件。普通损坏继续隔离，独立邻居保持可用 |
-| 三平台 CI、Storage 独立构建和审计 | **NOT RUN** · 等待本阶段首次私有分支 CI，基线结果见本页开头 |
+| 三平台 CI、Storage 独立构建和审计 | **PASS** · 四个作业均通过，见下表 |
 | OS 钥匙串 Agent 专项、非默认文件系统、完整路径 M1b TOCTOU、真实客户端取消、断电恢复、真实记忆 | **NOT RUN / DEFERRED** |
 
 提交前曾遇到沙箱临时目录的 Windows Win32 路径及 DACL 检查失败。改用仓库内隔离临时目录并在原生权限下运行后，取得上表运行证据。无需调整产品权限规则或网络配置。
+
+### 三平台原生 CI
+
+被测提交为 `3cfa43091cf90875bf56a30c0d0196fe1d600fd7`，私有分支 `codex/phase-1c1-identity` 推送触发 [Run 47751488656](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47751488656)。该提交的原生作业均通过 fmt、workspace check、Storage 独立 check、Clippy、workspace tests、Phase 0 Wire 探针和 Phase 1A 基准。托管 WSL2 缺少对应运行环境时使用原有跳过逻辑，WSL2 实跑单列于上表。
+
+| 平台或审计 | Job ID | 结果 |
+|---|---|---|
+| Windows x86_64 · `windows-2022` | [146405092053](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47751488656/job/146405092053) | **PASS** |
+| Linux x86_64 · `ubuntu-24.04` | [146405092099](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47751488656/job/146405092099) | **PASS** |
+| macOS ARM64 · `macos-15` | [146405091612](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47751488656/job/146405091612) | **PASS** |
+| 依赖审计 · `ubuntu-24.04` | [146405092123](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47751488656/job/146405092123) | **PASS** · `cargo deny check` 与 `cargo audit` 均通过，扫描 227 个锁定依赖 |
+
+本机未安装 `cargo-deny` 和 `cargo-audit`，本机单独运行记为 **NOT RUN**。审计结论来自上表的 CI 作业。
 
 Phase 1C.2 准入以本阶段的原生 CI、独立权限复核与负责人批准为条件。复核应关注凭据验证与变更排序、跨项目拒绝、受保护的交付与薄桥选择器绑定，并确认后续记忆写事务将授权检查纳入提交边界。完整路径 M1b、实际断电、官方客户端取消和真实数据门禁保持开放。
