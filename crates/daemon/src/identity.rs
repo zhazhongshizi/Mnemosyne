@@ -156,6 +156,16 @@ async fn execute_admin(
     let storage = &state.storage_handle;
     let admin = state.admin_principal;
     let response = match request {
+        AdminIdentityRequest::ReviewMemoryEvidence { review } => {
+            json!(storage.review_memory_evidence(admin, review).await?)
+        }
+        AdminIdentityRequest::MemoryEvidenceStatus {
+            project_id,
+            memory_id,
+            revision,
+        } => {
+            json!({"review":storage.memory_evidence_status(project_id, memory_id, revision).await?})
+        }
         AdminIdentityRequest::PurgeMemory {
             project_id,
             memory_id,

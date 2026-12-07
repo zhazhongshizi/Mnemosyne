@@ -969,7 +969,8 @@ async fn stdio_thin_bridge_protocol_integrity_token_rotation_daemon_restart_and_
             "memory_update",
             "memory_write",
             "project_check_write",
-            "project_context"
+            "project_context",
+            "session_checkpoint"
         ]
     );
 

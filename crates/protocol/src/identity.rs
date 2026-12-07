@@ -72,6 +72,14 @@ pub enum AdminIdentityRequest {
         workspace_id: WorkspaceId,
     },
     CreateAgent,
+    ReviewMemoryEvidence {
+        review: ReviewMemoryEvidence,
+    },
+    MemoryEvidenceStatus {
+        project_id: ProjectId,
+        memory_id: MemoryId,
+        revision: Revision,
+    },
     PurgeMemory {
         project_id: ProjectId,
         memory_id: MemoryId,
@@ -178,4 +186,47 @@ pub struct MemoryPurgeTombstone {
     pub memory_id: MemoryId,
     pub actor_id: PrincipalId,
     pub occurred_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceVerification {
+    Verified,
+    Stale,
+    Retracted,
+}
+
+impl EvidenceVerification {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Stale => "stale",
+            Self::Retracted => "retracted",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewMemoryEvidence {
+    pub project_id: ProjectId,
+    pub memory_id: MemoryId,
+    pub expected_revision: Revision,
+    pub expected_review_event: Option<i64>,
+    pub review_id: Uuid,
+    pub verification_status: EvidenceVerification,
+    pub evidence_ref: String,
+    pub write_generation: i64,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceReviewReceipt {
+    pub event_id: i64,
+    pub review_id: Uuid,
+    pub memory_id: MemoryId,
+    pub revision: Revision,
+    pub administrator: PrincipalId,
+    pub verification_status: EvidenceVerification,
+    pub evidence_ref: String,
 }

@@ -1439,3 +1439,6 @@ async fn clock_recovery_uses_existing_admin_control_and_is_readable_after_restar
     );
     daemon.shutdown().await.unwrap();
 }
+
+#[path = "support/phase1c3_evidence_checkpoint.rs"]
+mod phase1c3_evidence_checkpoint;

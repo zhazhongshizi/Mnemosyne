@@ -1,7 +1,7 @@
 use clap::{Args, Subcommand, ValueEnum};
 use mnemosyne_protocol::identity::{
-    AdminIdentityRequest, CredentialId, MemoryId, PrincipalId, ProjectId, Revision, Scope,
-    WorkspaceId, WorkspaceLocation, WslMount,
+    AdminIdentityRequest, CredentialId, EvidenceVerification, MemoryId, PrincipalId, ProjectId,
+    ReviewMemoryEvidence, Revision, Scope, WorkspaceId, WorkspaceLocation, WslMount,
 };
 use uuid::Uuid;
 
@@ -32,6 +32,13 @@ impl From<Location> for WorkspaceLocation {
 pub enum ScopeArg {
     Read,
     Write,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReviewStatus {
+    Verified,
+    Stale,
+    Retracted,
 }
 
 #[derive(Debug, Subcommand)]
@@ -70,6 +77,26 @@ pub enum IdentityAction {
     MemoryPurgeStatus {
         project_id: Uuid,
         memory_id: Uuid,
+    },
+    ReviewMemoryEvidence {
+        project_id: Uuid,
+        memory_id: Uuid,
+        expected_revision: Revision,
+        review_id: Uuid,
+        #[arg(value_enum)]
+        verification_status: ReviewStatus,
+        evidence_ref: String,
+        #[arg(long)]
+        expected_review_event: Option<i64>,
+        #[arg(long)]
+        write_generation: i64,
+        #[arg(long)]
+        confirm: bool,
+    },
+    MemoryEvidenceStatus {
+        project_id: Uuid,
+        memory_id: Uuid,
+        revision: Revision,
     },
     CreateAgent,
     /// Preview the server-observed UTC and credential impact. Read it before confirming.
@@ -151,6 +178,42 @@ impl From<IdentityAction> for AdminIdentityRequest {
             } => Self::MemoryPurgeStatus {
                 project_id: ProjectId(project_id),
                 memory_id: MemoryId(memory_id),
+            },
+            IdentityAction::ReviewMemoryEvidence {
+                project_id,
+                memory_id,
+                expected_revision,
+                review_id,
+                verification_status,
+                evidence_ref,
+                expected_review_event,
+                write_generation,
+                confirm,
+            } => Self::ReviewMemoryEvidence {
+                review: ReviewMemoryEvidence {
+                    project_id: ProjectId(project_id),
+                    memory_id: MemoryId(memory_id),
+                    expected_revision,
+                    review_id,
+                    verification_status: match verification_status {
+                        ReviewStatus::Verified => EvidenceVerification::Verified,
+                        ReviewStatus::Stale => EvidenceVerification::Stale,
+                        ReviewStatus::Retracted => EvidenceVerification::Retracted,
+                    },
+                    evidence_ref,
+                    expected_review_event,
+                    write_generation,
+                    confirm,
+                },
+            },
+            IdentityAction::MemoryEvidenceStatus {
+                project_id,
+                memory_id,
+                revision,
+            } => Self::MemoryEvidenceStatus {
+                project_id: ProjectId(project_id),
+                memory_id: MemoryId(memory_id),
+                revision,
             },
             IdentityAction::CreateAgent => Self::CreateAgent,
             IdentityAction::ClockRecoveryPreview => Self::ClockRecoveryPreview,

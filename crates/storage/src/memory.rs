@@ -8,7 +8,7 @@ use mnemosyne_protocol::{
         ChangeMemoryState, CreateMemory, GetMemory, ListMemories, ListRevisions, MAX_BODY_BYTES,
         MAX_EVIDENCE_BYTES, MAX_KEY_BYTES, MAX_PAGE_SIZE, MAX_REASON_BYTES, MAX_TAG_BYTES,
         MAX_TAGS, MAX_TITLE_BYTES, MemoryContent, MemoryKind, MemoryPage, MemoryReceipt,
-        MemoryRecord, MemorySummary, RevisionPage, RevisionSummary, UpdateMemory,
+        MemoryRecord, MemorySummary, RevisionPage, RevisionSummary, UpdateMemory, WriteCheckpoint,
     },
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -31,6 +31,8 @@ const RECEIPT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const INITIAL_REVISION: Revision = Revision::MIN;
 
+mod checkpoint;
+mod evidence;
 mod purge;
 mod search;
 
@@ -76,6 +78,7 @@ enum Mutation {
     Create(CreateMemory),
     Update(UpdateMemory),
     Transition(Transition, ChangeMemoryState),
+    Checkpoint(WriteCheckpoint),
 }
 
 impl Mutation {
@@ -92,6 +95,11 @@ impl Mutation {
                 action.operation(),
                 &request.idempotency_key,
             ),
+            Self::Checkpoint(request) => (
+                request.project_id,
+                "session_checkpoint",
+                &request.idempotency_key,
+            ),
         }
     }
 
@@ -100,6 +108,7 @@ impl Mutation {
             Self::Create(request) => request.write_generation,
             Self::Update(request) => request.write_generation,
             Self::Transition(_, request) => request.write_generation,
+            Self::Checkpoint(request) => request.write_generation,
         }
     }
 
@@ -114,6 +123,9 @@ impl Mutation {
                 request.write_generation = None
             }
             Self::Transition(_, request) if request.write_generation == Some(0) => {
+                request.write_generation = None
+            }
+            Self::Checkpoint(request) if request.write_generation == Some(0) => {
                 request.write_generation = None
             }
             _ => {}
@@ -155,6 +167,7 @@ impl Mutation {
                 check_revision(request.expected_revision)?;
                 check_text(&request.reason, MAX_REASON_BYTES, false)?;
             }
+            Self::Checkpoint(request) => checkpoint::prepare(request)?,
         }
         let mut hash = Sha256::new();
         hash.update(b"mnemosyne memory request v1\0");
@@ -277,7 +290,7 @@ fn read_memory(conn: &Connection, request: &GetMemory) -> Result<MemoryRecord, S
         "SELECT m.kind, m.status, m.current_revision,
             r.revision, r.principal_id, r.agent_id, r.session_id, r.source_kind, r.verification_status, r.committed_at_ms,
             r.title, r.body, r.tags_json, r.evidence_ref, r.reason
-         FROM memories m JOIN memory_revisions r ON (r.project_id, r.memory_id) = (m.project_id, m.memory_id)
+         FROM memories m JOIN memory_revision_views r ON (r.project_id, r.memory_id) = (m.project_id, m.memory_id)
          AND r.revision = coalesce(?3, m.current_revision)
          WHERE m.project_id = ?1 AND m.memory_id = ?2 AND m.status IN ('active','archived')",
         params![request.project_id.0.to_string(), request.memory_id.0.to_string(), request.revision.map(sqlite_revision).transpose()?],
@@ -390,6 +403,15 @@ fn apply_mutation(
                     "only active memory may be updated".to_owned(),
                 ));
             }
+            let is_checkpoint: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_checkpoints WHERE project_id = ?1 AND memory_id = ?2)",
+                params![project, request.memory_id.0.to_string()], |row| row.get(0),
+            ).map_err(db)?;
+            if is_checkpoint {
+                return Err(StorageError::Conflict(
+                    "create a new manual checkpoint instead of rewriting a checkpoint".to_owned(),
+                ));
+            }
             if record.current_revision != request.expected_revision {
                 return Err(StorageError::RevisionConflict {
                     current_revision: record.current_revision,
@@ -439,6 +461,7 @@ fn apply_mutation(
             }
             receipt
         }
+        Mutation::Checkpoint(request) => checkpoint::save(tx, &grant, request, now)?,
         Mutation::Transition(action, request) => {
             let record = read_memory(
                 tx,
@@ -642,7 +665,7 @@ impl StorageHandle {
             ).optional().map_err(db)?.ok_or(StorageError::NotFound)?;
             let mut stmt = conn.prepare_cached(
                 "SELECT revision, principal_id, agent_id, session_id, source_kind, verification_status, committed_at_ms
-                 FROM memory_revisions WHERE project_id = ?1 AND memory_id = ?2 AND revision < ?3
+                 FROM memory_revision_views WHERE project_id = ?1 AND memory_id = ?2 AND revision < ?3
                  ORDER BY revision DESC LIMIT ?4",
             ).map_err(db)?;
             let mut items = stmt.query_map(params![project, memory, before, limit + 1], |row| revision_summary(row, 0))

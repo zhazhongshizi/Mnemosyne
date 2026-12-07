@@ -229,3 +229,40 @@ pub struct ChangeMemoryState {
     pub write_generation: Option<i64>,
     pub reason: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointReference {
+    #[schemars(with = "String")]
+    pub memory_id: MemoryId,
+    pub revision: Revision,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WriteCheckpoint {
+    #[schemars(with = "String")]
+    pub project_id: ProjectId,
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_generation: Option<i64>,
+    pub title: String,
+    #[serde(default)]
+    pub completed: Vec<String>,
+    #[serde(default)]
+    pub remaining: Vec<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    pub evidence_ref: Option<String>,
+    pub git_sha: Option<String>,
+    #[serde(default)]
+    pub references: Vec<CheckpointReference>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckpointSummary {
+    pub memory_id: MemoryId,
+    pub title: String,
+    pub source: RevisionSummary,
+    pub references: Vec<CheckpointReference>,
+}

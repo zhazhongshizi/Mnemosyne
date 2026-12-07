@@ -751,7 +751,7 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8]);
+    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9]);
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -1242,6 +1242,9 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         .unwrap()
         .unwrap();
     let memory = Uuid::new_v4();
+    let legacy_time = crate::migration::now_unix_ms();
+    let legacy_expiry = legacy_time + 600_000;
+    const LEGACY: &str = "distinct-legacy-v4-content-Z9KMZ sample";
     store.write_tx(move |tx| {
         let project = project.0.to_string();
         let principal = principal.0.to_string();
@@ -1252,12 +1255,12 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
             VALUES (?1, ?2, 'working', 1)", params![project, memory]).map_err(db)?;
         tx.execute("INSERT INTO memory_revisions(project_id, memory_id, revision, title, body,
             tags_json, principal_id, agent_id, session_id, source_kind, verification_status, committed_at_ms)
-            VALUES (?1, ?2, 1, 'legacy', 'sample', '[]', ?3, ?4, ?5, 'agent_report', 'unverified', 100)",
-            params![project, memory, principal, agent, session]).map_err(db)?;
-        tx.execute("INSERT INTO memory_audit_events VALUES (?1, ?2, 1, ?3, 'memory_write', 100)",
-            params![project, memory, principal]).map_err(db)?;
+            VALUES (?1, ?2, 1, 'legacy', ?6, '[]', ?3, ?4, ?5, 'agent_report', 'unverified', ?7)",
+            params![project, memory, principal, agent, session, LEGACY, legacy_time]).map_err(db)?;
+        tx.execute("INSERT INTO memory_audit_events VALUES (?1, ?2, 1, ?3, 'memory_write', ?4)",
+            params![project, memory, principal, legacy_time]).map_err(db)?;
         tx.execute("INSERT INTO memory_write_receipts VALUES (?1, ?2, 'memory_write', 'legacy-fixture',
-            zeroblob(32), ?3, 1, 100, 1000)", params![project, principal, memory]).map_err(db)?;
+            zeroblob(32), ?3, 1, ?4, ?5)", params![project, principal, memory, legacy_time, legacy_expiry]).map_err(db)?;
         Ok(())
     }).await.unwrap();
 
@@ -1280,7 +1283,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         Err(StorageError::MigrationFailed { version: 5, .. })
     ));
     store
-        .read(|conn| {
+        .read(move |conn| {
             let health = crate::inspect_health(conn)?;
             assert_eq!(health.user_version, 4);
             let count: i64 = conn
@@ -1327,7 +1330,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         store.migrate(BROKEN_SEARCH).await,
         Err(StorageError::MigrationFailed { version: 6, .. })
     ));
-    store.read(|conn| {
+    store.read(move |conn| {
         assert_eq!(crate::inspect_health(conn)?.user_version, 5);
         let count: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('memory_search_rows', 'memory_fts')",
             [], |row| row.get(0)).map_err(db)?;
@@ -1343,7 +1346,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         [6]
     );
     store
-        .read(|conn| {
+        .read(move |conn| {
             let health = crate::inspect_health(conn)?;
             assert_eq!(health.user_version, 6);
             let history: (i64, String, i64, i64) = conn
@@ -1356,7 +1359,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .map_err(db)?;
-            assert_eq!(history, (1, "sample".to_owned(), 100, 1000));
+            assert_eq!(history, (1, LEGACY.to_owned(), legacy_time, legacy_expiry));
             let backfilled: (i64, i64) = conn.query_row(
                 "SELECT count(*), max(revision) FROM memory_fts JOIN memory_search_rows
                  ON memory_fts.rowid = memory_search_rows.index_id WHERE memory_fts MATCH '{title body} : \"sample\"'",
@@ -1368,7 +1371,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
                     r.get(0)
                 })
                 .map_err(db)?;
-            assert_eq!(floor, 100);
+            assert_eq!(floor, legacy_time);
             Ok(())
         })
         .await
@@ -1404,14 +1407,14 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         Err(StorageError::MigrationFailed { version: 8, .. })
     ));
     store
-        .read(|conn| {
+        .read(move |conn| {
             let health = crate::inspect_health(conn)?;
             assert_eq!(health.user_version, 7);
             assert_eq!(health.foreign_key_violations, 0);
             let bodies: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM memory_revisions WHERE body = 'sample'",
-                    [],
+                    "SELECT count(*) FROM memory_revisions WHERE body = ?1",
+                    [LEGACY],
                     |row| row.get(0),
                 )
                 .map_err(db)?;
@@ -1422,14 +1425,14 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         .unwrap();
     assert_eq!(
         store
-            .migrate(DAEMON_BOOTSTRAP_MIGRATIONS)
+            .migrate(&DAEMON_BOOTSTRAP_MIGRATIONS[..8])
             .await
             .unwrap()
             .applied_versions,
         [8]
     );
     store
-        .read(|conn| {
+        .read(move |conn| {
             let health = crate::inspect_health(conn)?;
             assert_eq!(health.user_version, 8);
             assert_eq!(health.foreign_key_violations, 0);
@@ -1443,11 +1446,78 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .map_err(db)?;
-            assert_eq!(result, (1, "active".to_owned(), 1, 1000));
+            assert_eq!(result, (1, "active".to_owned(), 1, legacy_expiry));
             Ok(())
         })
         .await
         .unwrap();
+    assert_eq!(
+        store
+            .migrate(DAEMON_BOOTSTRAP_MIGRATIONS)
+            .await
+            .unwrap()
+            .applied_versions,
+        [9]
+    );
+    let checkpoint = store.checkpoint_truncate().await.unwrap();
+    assert_eq!(
+        (
+            checkpoint.busy,
+            checkpoint.log_frames,
+            checkpoint.checkpointed_frames
+        ),
+        (0, 0, 0)
+    );
+    let db = store.db_path();
+    assert!(
+        std::fs::read(db)
+            .unwrap()
+            .windows(LEGACY.len())
+            .any(|bytes| bytes == LEGACY.as_bytes())
+    );
+    let credential = issue(&store, admin, principal, [5; 32]).await;
+    let old_author = store
+        .authenticate_agent(credential, [5; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let legacy_receipt = MemoryReceipt {
+        memory_id: MemoryId(memory),
+        revision: INITIAL_REVISION,
+        committed_at_ms: legacy_time,
+    };
+    let removed = store
+        .delete_memory(
+            old_author,
+            change(project, &legacy_receipt, "legacy-soft-delete"),
+        )
+        .await
+        .unwrap();
+    store
+        .purge_deleted_memory(
+            admin,
+            project,
+            legacy_receipt.memory_id,
+            removed.revision,
+            0,
+        )
+        .await
+        .unwrap();
+    let checkpoint = store.checkpoint_truncate().await.unwrap();
+    assert_eq!(
+        (
+            checkpoint.busy,
+            checkpoint.log_frames,
+            checkpoint.checkpointed_frames
+        ),
+        (0, 0, 0)
+    );
+    assert!(
+        !std::fs::read(db)
+            .unwrap()
+            .windows(LEGACY.len())
+            .any(|bytes| bytes == LEGACY.as_bytes())
+    );
     worker.shutdown().await.unwrap();
 }
 
@@ -2455,4 +2525,372 @@ async fn clock_recovery_streams_more_than_4096_ordinary_committed_receipts() {
     assert_eq!(event.quarantined_receipts, 4100);
     assert_eq!(erasure_fixture_counts(&store).await, (0, 4100));
     worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_checkpoint_keeps_only_scoped_version_references_and_follows_lifecycle() {
+    use mnemosyne_protocol::memory::{CheckpointReference, WriteCheckpoint};
+    let f = Fixture::new("manual-checkpoint").await;
+    let target = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(f.project, "source", "UniqueReferencedBodyV9A8"),
+        )
+        .await
+        .unwrap();
+    let other = f
+        .storage
+        .create_project(f.admin, "B".to_owned())
+        .await
+        .unwrap()
+        .project_id;
+    f.storage
+        .set_project_grant(f.admin, f.principal, other, Some(Scope::Write))
+        .await
+        .unwrap();
+    let foreign = f
+        .storage
+        .create_memory(f.agent, create(other, "source", "other project"))
+        .await
+        .unwrap();
+    let request = |memory: &MemoryReceipt| WriteCheckpoint {
+        project_id: f.project,
+        idempotency_key: "handoff-one".to_owned(),
+        write_generation: None,
+        title: "Manual handoff".to_owned(),
+        completed: vec!["synthetic checks passed".to_owned()],
+        remaining: vec!["next person to review".to_owned()],
+        blockers: Vec::new(),
+        evidence_ref: Some("opaque:not-opened".to_owned()),
+        git_sha: Some("a".repeat(40)),
+        references: vec![CheckpointReference {
+            memory_id: memory.memory_id,
+            revision: memory.revision,
+        }],
+    };
+    assert_eq!(
+        f.storage
+            .write_checkpoint(f.agent, request(&foreign))
+            .await
+            .unwrap_err(),
+        StorageError::NotFound
+    );
+    assert_eq!(f.counts().await, (2, 2, 2, 2));
+    let handoff = f
+        .storage
+        .write_checkpoint(f.agent, request(&target))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .write_checkpoint(f.agent, request(&target))
+            .await
+            .unwrap(),
+        handoff
+    );
+    assert!(
+        f.storage
+            .authorized_checkpoint_context(f.agent, other)
+            .await
+            .unwrap()
+            .1
+            .is_none()
+    );
+    let found = f
+        .storage
+        .authorized_checkpoint_context(f.agent, f.project)
+        .await
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(found.memory_id, handoff.memory_id);
+    assert_eq!(found.references[0].memory_id, target.memory_id);
+    let checkpoint_record = f
+        .storage
+        .get_memory(
+            f.agent,
+            GetMemory {
+                project_id: f.project,
+                memory_id: handoff.memory_id,
+                revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !checkpoint_record
+            .content
+            .body
+            .contains("UniqueReferencedBodyV9A8")
+    );
+    assert!(
+        checkpoint_record
+            .content
+            .body
+            .contains("synthetic checks passed")
+    );
+    assert!(matches!(
+        f.storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    handoff.memory_id,
+                    handoff.revision,
+                    "unsafe-edit",
+                    "not allowed"
+                )
+            )
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+
+    let target_deleted = f
+        .storage
+        .delete_memory(f.agent, change(f.project, &target, "source-deleted"))
+        .await
+        .unwrap();
+    let retained_edges: i64 = f
+        .storage
+        .read(|conn| {
+            conn.query_row("SELECT count(*) FROM memory_checkpoint_refs", [], |r| {
+                r.get(0)
+            })
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(retained_edges, 1);
+    assert!(
+        f.storage
+            .authorized_checkpoint_context(f.agent, f.project)
+            .await
+            .unwrap()
+            .1
+            .unwrap()
+            .references
+            .is_empty()
+    );
+    f.storage
+        .purge_deleted_memory(
+            f.admin,
+            f.project,
+            target.memory_id,
+            target_deleted.revision,
+            0,
+        )
+        .await
+        .unwrap();
+    let retained_edges: i64 = f
+        .storage
+        .read(|conn| {
+            conn.query_row("SELECT count(*) FROM memory_checkpoint_refs", [], |r| {
+                r.get(0)
+            })
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(retained_edges, 0);
+    assert_eq!(
+        f.storage
+            .authorized_checkpoint_context(f.agent, f.project)
+            .await
+            .unwrap()
+            .1
+            .unwrap()
+            .memory_id,
+        handoff.memory_id
+    );
+    let deleted_handoff = f
+        .storage
+        .delete_memory(f.agent, change(f.project, &handoff, "checkpoint-deleted"))
+        .await
+        .unwrap();
+    f.storage
+        .purge_deleted_memory(
+            f.admin,
+            f.project,
+            handoff.memory_id,
+            deleted_handoff.revision,
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.storage
+            .authorized_checkpoint_context(f.agent, f.project)
+            .await
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert!(matches!(
+        f.storage.write_checkpoint(f.agent, request(&target)).await,
+        Err(StorageError::Conflict(_))
+    ));
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_evidence_review_changes_projection_not_origin_and_purge_clears_reviews() {
+    use mnemosyne_protocol::identity::{EvidenceVerification as State, ReviewMemoryEvidence};
+    let f = Fixture::new("manual-evidence").await;
+    let target = f
+        .storage
+        .create_memory(f.agent, create(f.project, "body-one", "verified synthetic"))
+        .await
+        .unwrap();
+    let get = |revision| GetMemory {
+        project_id: f.project,
+        memory_id: target.memory_id,
+        revision,
+    };
+    let original = f.storage.get_memory(f.agent, get(None)).await.unwrap();
+    assert_eq!(original.source.verification_status, "unverified");
+    let first = Uuid::new_v4();
+    const OPAQUE: &str = "file:///this-is-a-synthetic-opaque-reference-not-a-file";
+    let check = |review_id, state, previous, confirm| ReviewMemoryEvidence {
+        project_id: f.project,
+        memory_id: target.memory_id,
+        expected_revision: target.revision,
+        expected_review_event: previous,
+        review_id,
+        verification_status: state,
+        evidence_ref: OPAQUE.to_owned(),
+        write_generation: 0,
+        confirm,
+    };
+    assert!(matches!(
+        f.storage
+            .review_memory_evidence(f.admin, check(first, State::Verified, None, false))
+            .await,
+        Err(StorageError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        f.storage
+            .review_memory_evidence(f.principal, check(first, State::Verified, None, true))
+            .await,
+        Err(StorageError::ConstraintViolation(_))
+    ));
+    assert_eq!(f.counts().await, (1, 1, 1, 1));
+
+    let first_review = f
+        .storage
+        .review_memory_evidence(f.admin, check(first, State::Verified, None, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .review_memory_evidence(f.admin, check(first, State::Verified, None, true))
+            .await
+            .unwrap(),
+        first_review
+    );
+    assert_eq!(f.counts().await, (1, 1, 2, 1));
+    let verified = f.storage.get_memory(f.agent, get(None)).await.unwrap();
+    assert_eq!(verified.source.source_kind, "agent_report");
+    assert_eq!(verified.source.verification_status, "verified");
+    let raw: String = f
+        .storage
+        .read(|conn| {
+            conn.query_row(
+                "SELECT verification_status FROM memory_revisions",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(raw, "unverified");
+    assert!(matches!(
+        f.storage
+            .review_memory_evidence(f.admin, check(Uuid::new_v4(), State::Stale, None, true))
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    let second = f
+        .storage
+        .review_memory_evidence(
+            f.admin,
+            check(
+                Uuid::new_v4(),
+                State::Stale,
+                Some(first_review.event_id),
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(second.event_id > first_review.event_id);
+    assert_eq!(
+        f.storage
+            .memory_evidence_status(f.project, target.memory_id, target.revision)
+            .await
+            .unwrap(),
+        Some(second)
+    );
+    let updated = f
+        .storage
+        .update_memory(
+            f.agent,
+            edit(
+                f.project,
+                target.memory_id,
+                target.revision,
+                "new-version",
+                "new synthetic",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .get_memory(f.agent, get(None))
+            .await
+            .unwrap()
+            .source
+            .verification_status,
+        "unverified"
+    );
+    assert_eq!(
+        f.storage
+            .get_memory(f.agent, get(Some(target.revision)))
+            .await
+            .unwrap()
+            .source
+            .verification_status,
+        "stale"
+    );
+    let deleted = f
+        .storage
+        .delete_memory(f.agent, change(f.project, &updated, "erase-evidence"))
+        .await
+        .unwrap();
+    f.storage
+        .purge_deleted_memory(f.admin, f.project, target.memory_id, deleted.revision, 0)
+        .await
+        .unwrap();
+    assert!(
+        f.storage
+            .memory_evidence_status(f.project, target.memory_id, target.revision)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(f.counts().await, (0, 0, 1, 0));
+    let evidence_rows: i64 = f
+        .storage
+        .read(|conn| {
+            conn.query_row("SELECT count(*) FROM memory_evidence_reviews", [], |r| {
+                r.get(0)
+            })
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(evidence_rows, 0);
+    f.worker.shutdown().await.unwrap();
 }

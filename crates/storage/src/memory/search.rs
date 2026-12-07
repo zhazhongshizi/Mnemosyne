@@ -177,7 +177,7 @@ fn page(conn: &Connection, request: SearchMemory) -> Result<MemorySearchPage, St
                 r.session_id, r.source_kind, r.verification_status, r.committed_at_ms
          FROM memory_search_rows s {join_fts}
          JOIN memories m ON (m.project_id, m.memory_id, m.current_revision) = (s.project_id, s.memory_id, s.revision)
-         JOIN memory_revisions r ON (r.project_id, r.memory_id, r.revision) = (s.project_id, s.memory_id, s.revision)
+         JOIN memory_revision_views r ON (r.project_id, r.memory_id, r.revision) = (s.project_id, s.memory_id, s.revision)
          WHERE s.project_id = ?1 AND m.status = 'active' {filter_fts}
            AND NOT EXISTS (
                 SELECT 1 FROM json_each(?3) pattern
