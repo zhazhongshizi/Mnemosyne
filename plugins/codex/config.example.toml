@@ -1,0 +1,4 @@
+[mcp_servers.mnem]
+command = "<absolute path to mnemosyne>"
+args = ["--data-dir", "<isolated data directory>", "--runtime-dir", "<isolated runtime directory>", "--credential-backend", "file", "mcp", "--agent-credential", "<Codex credential selector>"]
+required = true

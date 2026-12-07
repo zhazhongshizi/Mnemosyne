@@ -52,6 +52,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: node tests/probe.mjs
+      - run: node --test plugins/phase-1d-tool-trace.test.mjs
+      - name: Verify the synthetic memory workflow through the stdio bridge
+        shell: pwsh
+        run: |
+          cargo build --locked -p mnemosyne-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = if ($IsWindows) { 'mnemosyne.exe' } else { 'mnemosyne' }
+          node plugins/phase-1d-smoke.mjs --mnemosyne (Resolve-Path (Join-Path 'target/debug' $binary)).Path
+          exit $LASTEXITCODE
       - run: cargo run --release --locked -p mnemosyne-storage --example phase1a_bench
 
   audit:

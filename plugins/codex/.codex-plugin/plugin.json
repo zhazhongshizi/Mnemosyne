@@ -1,0 +1,6 @@
+{
+  "name": "mnem",
+  "version": "0.1.0",
+  "description": "Connect an isolated Codex session to the Mnemosyne memory daemon.",
+  "mcpServers": "./.mcp.json"
+}

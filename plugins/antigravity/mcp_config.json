@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mem": {
+      "command": "<absolute path to mnemosyne>",
+      "args": ["--data-dir", "<isolated data directory>", "--runtime-dir", "<isolated runtime directory>", "--credential-backend", "file", "mcp", "--agent-credential", "<Antigravity credential selector>"]
+    }
+  }
+}

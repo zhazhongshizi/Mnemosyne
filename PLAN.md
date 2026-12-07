@@ -1,7 +1,7 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
 > 版本：v0.2 / 阶段路线更新 · 2026-12-06  
-> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 完成[合成数据独立验收](docs/phase-1c3-final-review.md)并保留历史合并到 `main`。Phase 1D 尚未开始，等待负责人另行安排。真实记忆数据、旧快照及线上恢复仍为 NO-GO。
+> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 完成[合成数据独立验收](docs/phase-1c3-final-review.md)并保留历史合并到 `main`。Phase 1D 已进入隔离合成集成，第一批独立复核为 PARTIAL。Windows 双 App 合成主流程已实测，等待增量复核。真实记忆数据、旧快照及线上恢复仍为 NO-GO。
 >
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
@@ -297,7 +297,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 1C.1 · Identity & Authorization | 已验收 | [身份与授权验证](docs/phase-1c1.md)与[Astra 独立复核原文](docs/phase-1c1-review.md) |
 | 1C.2 · Memory Transactions | 已合并；独立审查原件已归档 | [事务契约](docs/phase-1c2.md)、[Claude 原文](docs/phase-1c2-review.md)与[主线合并 CI](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47766295741)。合成数据限定 |
 | 1C.3 · Retrieval & Memory Lifecycle | 合成数据验收通过；已保留历史合并到 `main` | [开发与主线收尾](docs/phase-1c3.md#主线合并收尾)及[最终独立复核](docs/phase-1c3-final-review.md)。真实数据、旧快照及线上恢复 NO-GO |
-| 1D · Dual-client Integration | 计划 | 两个官方客户端使用不同普通 Agent 凭据，在隔离合成项目中双向读写、手动 checkpoint、跨会话交接、重启恢复与取消验收 |
+| 1D · Dual-client Integration | 第一批独立复核 PARTIAL，Windows 桌面主流程已实测，待增量复核 | 两个官方客户端使用不同普通 Agent 凭据，在隔离合成项目中双向读写、手动 checkpoint、跨会话交接、重启恢复与取消验收 |
 | 1E · Security Acceptance & Self-hosting | 计划 | 独立安全与数据一致性复核、真实数据门禁审定、经负责人授权后以 Mnemosyne 辅助自身开发；门禁未通过只能使用合成数据 |
 
 #### Phase 1B.1 收尾与未关闭风险
@@ -396,4 +396,4 @@ Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认�
 
 项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
 
-以上首次开发任务为历史基线。当前已验收至 Phase 1C.3（仅合成数据），主线合并状态与未关闭的后续门禁见[阶段收尾](docs/phase-1c3.md#主线合并收尾)。Phase 1D 等待负责人另行安排。
+以上首次开发任务为历史基线。当前已验收至 Phase 1C.3（仅合成数据），主线合并状态与未关闭的后续门禁见[阶段收尾](docs/phase-1c3.md#主线合并收尾)。Phase 1D 开发分支已开展合成集成，见[第一批独立复核](docs/phase-1d-review.md)与[增量交付](docs/phase-1d.md#第一批复核增量)。1E 尚未准入。
