@@ -290,9 +290,13 @@ async function verifyTemplateShape() {
   const agyTemplate = { command, args: [...fixtureArgs, '<Antigravity credential selector>'] };
   assert.deepEqual(JSON.parse(codex), { mcpServers: { mnem: codexTemplate } });
   assert.deepEqual(JSON.parse(agy), { mcpServers: { mem: agyTemplate } });
-  const literal = '[mcp_servers.mnem]\ncommand = ' + JSON.stringify(command) +
-    '\nargs = ' + JSON.stringify(codexTemplate.args) + '\nrequired = true';
-  assert.equal(toml.replaceAll('\r\n', '\n').trim(), literal);
+  const [table, commandLine, argsLine, required, ...rest] = toml.trim().split(/\r?\n/);
+  assert.equal(table, '[mcp_servers.mnem]');
+  assert.equal(required, 'required = true');
+  assert.deepEqual(rest, []);
+  assert.ok(commandLine.startsWith('command = ') && argsLine.startsWith('args = '));
+  assert.equal(JSON.parse(commandLine.slice('command = '.length)), command);
+  assert.deepEqual(JSON.parse(argsLine.slice('args = '.length)), codexTemplate.args);
   assert.deepEqual(bridgeArgs({ credential_id: '<Codex credential selector>' }),
     [...base, ...codexTemplate.args.slice(base.length)]);
 }
