@@ -1,7 +1,7 @@
 use clap::{Args, Subcommand, ValueEnum};
 use mnemosyne_protocol::identity::{
-    AdminIdentityRequest, CredentialId, PrincipalId, ProjectId, Scope, WorkspaceId,
-    WorkspaceLocation, WslMount,
+    AdminIdentityRequest, CredentialId, EvidenceVerification, MemoryId, PrincipalId, ProjectId,
+    ReviewMemoryEvidence, Revision, Scope, WorkspaceId, WorkspaceLocation, WslMount,
 };
 use uuid::Uuid;
 
@@ -34,6 +34,13 @@ pub enum ScopeArg {
     Write,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReviewStatus {
+    Verified,
+    Stale,
+    Retracted,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum IdentityAction {
     CreateProject {
@@ -54,7 +61,57 @@ pub enum IdentityAction {
     UnbindWorkspace {
         workspace_id: Uuid,
     },
+    /// Clear one confirmed, soft-deleted target in an isolated synthetic test database.
+    PurgeMemory {
+        project_id: Uuid,
+        memory_id: Uuid,
+        expected_revision: Revision,
+        #[arg(long)]
+        write_generation: i64,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long)]
+        synthetic_data: bool,
+    },
+    /// Read the committed logical tombstone without retrying deletion.
+    MemoryPurgeStatus {
+        project_id: Uuid,
+        memory_id: Uuid,
+    },
+    ReviewMemoryEvidence {
+        project_id: Uuid,
+        memory_id: Uuid,
+        expected_revision: Revision,
+        review_id: Uuid,
+        #[arg(value_enum)]
+        verification_status: ReviewStatus,
+        evidence_ref: String,
+        #[arg(long)]
+        expected_review_event: Option<i64>,
+        #[arg(long)]
+        write_generation: i64,
+        #[arg(long)]
+        confirm: bool,
+    },
+    MemoryEvidenceStatus {
+        project_id: Uuid,
+        memory_id: Uuid,
+        revision: Revision,
+    },
     CreateAgent,
+    /// Preview the server-observed UTC and credential impact. Read it before confirming.
+    ClockRecoveryPreview,
+    /// Apply a reviewed preview once. On uncertain outcome use clock-recovery-status.
+    ClockRecoveryCommit {
+        recovery_id: Uuid,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Read the committed recovery event without attempting recovery again.
+    ClockRecoveryStatus {
+        #[arg(long)]
+        recovery_id: Option<Uuid>,
+    },
     IssueCredential {
         principal_id: Uuid,
         #[arg(long, default_value_t = 86_400)]
@@ -100,7 +157,76 @@ impl From<IdentityAction> for AdminIdentityRequest {
             IdentityAction::UnbindWorkspace { workspace_id } => Self::UnbindWorkspace {
                 workspace_id: WorkspaceId(workspace_id),
             },
+            IdentityAction::PurgeMemory {
+                project_id,
+                memory_id,
+                expected_revision,
+                write_generation,
+                confirm,
+                synthetic_data,
+            } => Self::PurgeMemory {
+                project_id: ProjectId(project_id),
+                memory_id: MemoryId(memory_id),
+                expected_revision,
+                write_generation,
+                confirm,
+                synthetic_data,
+            },
+            IdentityAction::MemoryPurgeStatus {
+                project_id,
+                memory_id,
+            } => Self::MemoryPurgeStatus {
+                project_id: ProjectId(project_id),
+                memory_id: MemoryId(memory_id),
+            },
+            IdentityAction::ReviewMemoryEvidence {
+                project_id,
+                memory_id,
+                expected_revision,
+                review_id,
+                verification_status,
+                evidence_ref,
+                expected_review_event,
+                write_generation,
+                confirm,
+            } => Self::ReviewMemoryEvidence {
+                review: ReviewMemoryEvidence {
+                    project_id: ProjectId(project_id),
+                    memory_id: MemoryId(memory_id),
+                    expected_revision,
+                    review_id,
+                    verification_status: match verification_status {
+                        ReviewStatus::Verified => EvidenceVerification::Verified,
+                        ReviewStatus::Stale => EvidenceVerification::Stale,
+                        ReviewStatus::Retracted => EvidenceVerification::Retracted,
+                    },
+                    evidence_ref,
+                    expected_review_event,
+                    write_generation,
+                    confirm,
+                },
+            },
+            IdentityAction::MemoryEvidenceStatus {
+                project_id,
+                memory_id,
+                revision,
+            } => Self::MemoryEvidenceStatus {
+                project_id: ProjectId(project_id),
+                memory_id: MemoryId(memory_id),
+                revision,
+            },
             IdentityAction::CreateAgent => Self::CreateAgent,
+            IdentityAction::ClockRecoveryPreview => Self::ClockRecoveryPreview,
+            IdentityAction::ClockRecoveryCommit {
+                recovery_id,
+                confirm,
+            } => Self::ClockRecoveryCommit {
+                recovery_id,
+                confirm,
+            },
+            IdentityAction::ClockRecoveryStatus { recovery_id } => {
+                Self::ClockRecoveryStatus { recovery_id }
+            }
             IdentityAction::IssueCredential {
                 principal_id,
                 ttl_seconds,

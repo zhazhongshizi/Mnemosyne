@@ -12,6 +12,7 @@ pub enum StorageError {
     InvalidArgument(String),
     NotFound,
     Unauthenticated,
+    ClockUnavailable,
     Forbidden,
     RevisionConflict {
         current_revision: Revision,
@@ -68,6 +69,7 @@ impl StorageError {
             Self::Backpressure { .. } => "RATE_LIMITED",
             Self::QueueTimeout { .. }
             | Self::ExecutionTimeout { .. }
+            | Self::ClockUnavailable
             | Self::WorkerClosed
             | Self::CheckpointIncomplete(_)
             | Self::Busy(_) => "UNAVAILABLE",
@@ -115,6 +117,10 @@ impl fmt::Display for StorageError {
             Self::InvalidArgument(msg) => write!(f, "invalid storage argument: {msg}"),
             Self::NotFound => write!(f, "storage record does not exist"),
             Self::Unauthenticated => write!(f, "agent credential is no longer active"),
+            Self::ClockUnavailable => write!(
+                f,
+                "trusted local time unavailable; check the host clock before reconciliation"
+            ),
             Self::Forbidden => write!(f, "project scope denied"),
             Self::RevisionConflict { current_revision } => {
                 write!(f, "revision conflict (current revision {current_revision})")

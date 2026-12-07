@@ -430,6 +430,19 @@ async fn agent_stdio_pins_credential_across_reconnect_revocation_and_slot_replac
     let updated: Value =
         serde_json::from_str(update["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(updated["revision"], 2);
+    let found = rpc(
+        &mut input,
+        &mut output,
+        15,
+        "tools/call",
+        json!({"name":"memory_search","arguments":{"project_id":a,"query":"stdio","limit":1}}),
+    )
+    .await;
+    let search: Value =
+        serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(search["items"][0]["memory_id"], receipt["memory_id"]);
+    assert_eq!(search["items"][0]["source"]["revision"], 2);
+
     let conflict = rpc(
         &mut input,
         &mut output,
@@ -946,13 +959,18 @@ async fn stdio_thin_bridge_protocol_integrity_token_rotation_daemon_restart_and_
         tool_names,
         vec![
             "daemon_health",
+            "memory_archive",
             "memory_get",
             "memory_history",
             "memory_list",
+            "memory_reactivate",
+            "memory_search",
+            "memory_soft_delete",
             "memory_update",
             "memory_write",
             "project_check_write",
-            "project_context"
+            "project_context",
+            "session_checkpoint"
         ]
     );
 

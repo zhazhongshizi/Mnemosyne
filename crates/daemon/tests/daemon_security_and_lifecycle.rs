@@ -474,6 +474,24 @@ async fn memory_http_rechecks_accepted_writes_and_bounds_results() {
             .status,
         403
     );
+    assert_eq!(
+        identity_http(
+            &daemon,
+            &alice_token,
+            "/control/v1/identity",
+            json!(Admin::ClockRecoveryPreview)
+        )
+        .await
+        .status,
+        403
+    );
+    let clock_status = admin
+        .identity(&Admin::ClockRecoveryStatus { recovery_id: None })
+        .await
+        .unwrap();
+    assert_eq!(clock_status["write_generation"], 0);
+    assert!(clock_status["recovery"].is_null());
+    assert!(admin.identity(&Admin::ClockRecoveryPreview).await.is_err());
 
     let write = |project, key, body: String| {
         json!({"project_id":project, "kind":"decision",
@@ -506,6 +524,29 @@ async fn memory_http_rechecks_accepted_writes_and_bounds_results() {
     assert_eq!(record["content"]["body"], max_body);
     assert_eq!(record["source"]["agent_id"], alice_info["agent_id"]);
     assert_eq!(record["source"]["verification_status"], "unverified");
+    for query in ["合成", "[%_]"] {
+        let (status, result) = call_identity_mcp(
+            &daemon,
+            &bob_token,
+            "memory_search",
+            json!({"project_id":a,"query":query,"limit":1}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(tool_value(&result)["items"][0]["memory_id"], *id);
+    }
+    assert_eq!(
+        call_identity_mcp(
+            &daemon,
+            &no_grant,
+            "memory_search",
+            json!({"project_id":a,"query":"合成"})
+        )
+        .await
+        .0,
+        403
+    );
+
     assert_eq!(
         call_identity_mcp(&daemon, &bob_token, "memory_write", request.clone())
             .await
@@ -1211,3 +1252,193 @@ async fn slow_http_header_timeout_and_tcp_connection_limit_enforced() {
     drop(held);
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synthetic_admin_purge_requires_confirmation_and_reports_logical_commit() {
+    let temp = TempDirGuard::new("purge-control-fixture");
+    let config = DaemonConfig {
+        data_dir: Some(temp.0.join("data")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        ..DaemonConfig::default()
+    };
+    let daemon = RunningDaemon::start(config).await.unwrap();
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    let project = control
+        .identity(&Admin::CreateProject {
+            name: "synthetic purge".to_owned(),
+        })
+        .await
+        .unwrap();
+    let project_id: ProjectId = serde_json::from_value(project["project_id"].clone()).unwrap();
+    let (principal_id, _, _, agent) = identity_agent(&control, &daemon, 600).await;
+    control
+        .identity(&Admin::SetGrant {
+            principal_id,
+            project_id,
+            scope: Some(Scope::Write),
+        })
+        .await
+        .unwrap();
+    let (status, created) = call_identity_mcp(
+        &daemon,
+        &agent,
+        "memory_write",
+        json!({"project_id":project_id, "idempotency_key":"create-fixture", "kind":"working",
+            "content":{"title":"Temp marker","body":"synthetic route fixture"}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let created = tool_value(&created);
+    let memory_id = serde_json::from_value(created["memory_id"].clone()).unwrap();
+    let (status, deleted) = call_identity_mcp(
+        &daemon,
+        &agent,
+        "memory_soft_delete",
+        json!({"project_id":project_id, "memory_id":memory_id, "expected_revision":1,
+            "idempotency_key":"delete-fixture", "reason":"synthetic cleanup"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let revision = serde_json::from_value(tool_value(&deleted)["revision"].clone()).unwrap();
+    let purge = |confirm, synthetic_data| Admin::PurgeMemory {
+        project_id,
+        memory_id,
+        expected_revision: revision,
+        write_generation: 0,
+        confirm,
+        synthetic_data,
+    };
+    assert_eq!(
+        identity_http(
+            &daemon,
+            &agent,
+            "/control/v1/identity",
+            json!(purge(true, true))
+        )
+        .await
+        .status,
+        403
+    );
+    assert!(control.identity(&purge(false, true)).await.is_err());
+    assert!(control.identity(&purge(true, false)).await.is_err());
+    let lookup = Admin::MemoryPurgeStatus {
+        project_id,
+        memory_id,
+    };
+    assert!(control.identity(&lookup).await.unwrap()["tombstone"].is_null());
+    let erased = control.identity(&purge(true, true)).await.unwrap();
+    assert_eq!(erased["logical_state"], "purged");
+    assert_eq!(erased["wal"], "truncated");
+    assert_eq!(
+        erased["external_backup_or_device_erasure"],
+        "not_guaranteed"
+    );
+    let looked_up = control.identity(&lookup).await.unwrap();
+    assert_eq!(looked_up["tombstone"], erased["tombstone"]);
+    assert_eq!(looked_up["wal"], "not_checked");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clock_recovery_uses_existing_admin_control_and_is_readable_after_restart() {
+    let temp = TempDirGuard::new("clock-control-history");
+    let config = DaemonConfig {
+        data_dir: Some(temp.0.join("data")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        ..DaemonConfig::default()
+    };
+    let daemon = RunningDaemon::start(config.clone()).await.unwrap();
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    let (_, _, _, old_agent_token) = identity_agent(&control, &daemon, 600).await;
+    let fixture_db = daemon.paths().db_file.clone();
+    daemon.shutdown().await.unwrap();
+
+    // Prepare a historical, test-only database while the Daemon is stopped.
+    // This does not change the host wall clock or use an existing user's data.
+    let (fixture, _) =
+        mnemosyne_storage::StorageWorker::open(mnemosyne_storage::StorageConfig::new(fixture_db))
+            .unwrap();
+    fixture.handle().write_tx(|tx| {
+        tx.execute_batch(
+            "UPDATE security_clock SET last_accepted_ms = last_accepted_ms - 7776000000;
+             UPDATE identity_agent_credentials
+             SET issued_at_ms = issued_at_ms - 7776000000, expires_at_ms = expires_at_ms - 7776000000;",
+        ).map_err(|err| mnemosyne_storage::StorageError::Io(err.to_string()))
+    }).await.unwrap();
+    fixture.shutdown().await.unwrap();
+
+    let daemon = RunningDaemon::start(config.clone()).await.unwrap();
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    let preview = control
+        .identity(&Admin::ClockRecoveryPreview)
+        .await
+        .unwrap();
+    let id: Uuid = serde_json::from_value(preview["recovery_id"].clone()).unwrap();
+    assert_ne!(preview["previous_floor_utc"], preview["proposed_utc"]);
+    assert!(
+        control
+            .identity(&Admin::ClockRecoveryCommit {
+                recovery_id: id,
+                confirm: false
+            })
+            .await
+            .is_err()
+    );
+    let response = control
+        .identity(&Admin::ClockRecoveryCommit {
+            recovery_id: id,
+            confirm: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(response["write_generation"], 1);
+    assert_eq!(response["revoked_agents"], 1);
+    assert_eq!(
+        control
+            .identity(&Admin::ClockRecoveryStatus {
+                recovery_id: Some(id)
+            })
+            .await
+            .unwrap()["recovery"],
+        response
+    );
+    assert_eq!(
+        call_identity_mcp(&daemon, &old_agent_token, "daemon_health", json!({}))
+            .await
+            .0,
+        401
+    );
+    daemon.shutdown().await.unwrap();
+
+    let daemon = RunningDaemon::start(config).await.unwrap();
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    assert_eq!(
+        control
+            .identity(&Admin::ClockRecoveryStatus {
+                recovery_id: Some(id)
+            })
+            .await
+            .unwrap()["recovery"],
+        response
+    );
+    assert!(
+        control
+            .identity(&Admin::ClockRecoveryCommit {
+                recovery_id: id,
+                confirm: true
+            })
+            .await
+            .is_err()
+    );
+    let (_, _, _, fresh_token) = identity_agent(&control, &daemon, 600).await;
+    assert_eq!(
+        call_identity_mcp(&daemon, &fresh_token, "daemon_health", json!({}))
+            .await
+            .0,
+        200
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[path = "support/phase1c3_evidence_checkpoint.rs"]
+mod phase1c3_evidence_checkpoint;

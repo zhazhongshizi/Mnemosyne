@@ -55,6 +55,9 @@ pub struct CreateMemory {
     #[schemars(with = "String")]
     pub project_id: ProjectId,
     pub idempotency_key: String,
+    /// Bind this request before sending; after clock recovery it is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_generation: Option<i64>,
     pub kind: MemoryKind,
     pub content: MemoryContent,
 }
@@ -92,6 +95,9 @@ pub struct UpdateMemory {
     pub memory_id: MemoryId,
     pub expected_revision: Revision,
     pub idempotency_key: String,
+    /// Bind this request before sending; after clock recovery it is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_generation: Option<i64>,
     pub patch: MemoryPatch,
     /// Nonblank edit reason, at most 256 UTF-8 bytes.
     pub reason: String,
@@ -180,4 +186,83 @@ pub struct MemoryPage {
 pub struct RevisionPage {
     pub items: Vec<RevisionSummary>,
     pub next_before_revision: Option<Revision>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchMemory {
+    #[schemars(with = "String")]
+    pub project_id: ProjectId,
+    /// One to eight literal terms, separated by whitespace, at most 128 UTF-8 bytes.
+    pub query: String,
+    /// Opaque next cursor for this project and query. Pages are not a long-lived snapshot.
+    pub cursor: Option<String>,
+    /// Defaults to eight and allows up to sixteen.
+    pub limit: Option<u16>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MemorySearchHit {
+    pub memory_id: MemoryId,
+    pub kind: MemoryKind,
+    pub title: String,
+    pub source: RevisionSummary,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MemorySearchPage {
+    pub items: Vec<MemorySearchHit>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeMemoryState {
+    #[schemars(with = "String")]
+    pub project_id: ProjectId,
+    #[schemars(with = "String")]
+    pub memory_id: MemoryId,
+    pub expected_revision: Revision,
+    pub idempotency_key: String,
+    /// Bind the value discovered before sending; required after clock recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_generation: Option<i64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointReference {
+    #[schemars(with = "String")]
+    pub memory_id: MemoryId,
+    pub revision: Revision,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WriteCheckpoint {
+    #[schemars(with = "String")]
+    pub project_id: ProjectId,
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_generation: Option<i64>,
+    pub title: String,
+    #[serde(default)]
+    pub completed: Vec<String>,
+    #[serde(default)]
+    pub remaining: Vec<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    pub evidence_ref: Option<String>,
+    pub git_sha: Option<String>,
+    #[serde(default)]
+    pub references: Vec<CheckpointReference>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckpointSummary {
+    pub memory_id: MemoryId,
+    pub title: String,
+    pub source: RevisionSummary,
+    pub references: Vec<CheckpointReference>,
 }
