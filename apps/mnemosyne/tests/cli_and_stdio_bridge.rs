@@ -404,10 +404,66 @@ async fn agent_stdio_pins_credential_across_reconnect_revocation_and_slot_replac
             .contains("FORBIDDEN")
     );
 
+    let memory = json!({"name":"memory_write","arguments":{
+        "project_id":a, "idempotency_key":"stdio-write","kind":"working",
+        "content":{"title":"stdio synthetic","body":"line 1\nline 2","tags":["stdio"]}
+    }});
+    let blocked = rpc(&mut input, &mut output, 7, "tools/call", memory.clone()).await;
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("FORBIDDEN")
+    );
+    admin(&["grant", alice_id, a, "write"]);
+    let saved = rpc(&mut input, &mut output, 8, "tools/call", memory.clone()).await;
+    let receipt: Value =
+        serde_json::from_str(saved["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["revision"], 1);
+    let patch = |key| {
+        json!({"name":"memory_update", "arguments":{
+            "project_id":a,"memory_id":receipt["memory_id"],"expected_revision":1,
+            "idempotency_key":key,"patch":{"body":"new"},"reason":"synthetic change"
+        }})
+    };
+    let update = rpc(&mut input, &mut output, 9, "tools/call", patch("update")).await;
+    let updated: Value =
+        serde_json::from_str(update["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(updated["revision"], 2);
+    let conflict = rpc(
+        &mut input,
+        &mut output,
+        10,
+        "tools/call",
+        patch("different-key"),
+    )
+    .await;
+    assert_eq!(conflict["error"]["data"]["current_revision"], 2);
+
     assert_eq!(run_cli_json(&dir, &["stop"]).0, 0);
     assert!(await_daemon_exit(&mut daemon).unwrap().success());
     let mut daemon = foreground_daemon(&dir, None);
     assert_ne!(first, await_ready(&mut daemon, &dir, None));
+    let replay = rpc(&mut input, &mut output, 11, "tools/call", memory).await;
+    let replayed: Value =
+        serde_json::from_str(replay["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(replayed, receipt);
+    let denied_memory = rpc(
+        &mut input,
+        &mut output,
+        12,
+        "tools/call",
+        json!({
+            "name":"memory_get", "arguments":{"project_id":b, "memory_id":receipt["memory_id"]}
+        }),
+    )
+    .await;
+    assert!(
+        denied_memory["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("FORBIDDEN")
+    );
     let result = rpc(&mut input, &mut output, 5, "tools/call", read(a)).await;
     let text: Value =
         serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -888,7 +944,16 @@ async fn stdio_thin_bridge_protocol_integrity_token_rotation_daemon_restart_and_
         .collect();
     assert_eq!(
         tool_names,
-        vec!["daemon_health", "project_check_write", "project_context"]
+        vec![
+            "daemon_health",
+            "memory_get",
+            "memory_history",
+            "memory_list",
+            "memory_update",
+            "memory_write",
+            "project_check_write",
+            "project_context"
+        ]
     );
 
     let call_1 = send_rpc(

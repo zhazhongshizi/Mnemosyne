@@ -1,6 +1,6 @@
 # Mnemosyne
 
-Mnemosyne 计划让不同厂商的 Agent 在用户授权下共享本地项目记忆。跨平台单实例守护进程、安全通信与 [Phase 1C.1 项目身份与授权](docs/phase-1c1.md)已验收。负责人批准 Phase 1C.2 在独立分支上使用合成数据和测试凭据。真实数据和线上恢复仍为 NO-GO。[Phase 1C.1 独立复核](docs/phase-1c1-review.md)
+Mnemosyne 计划让不同厂商的 Agent 在用户授权下共享本地项目记忆。跨平台单实例守护进程、安全通信与 [Phase 1C.1 项目身份与授权](docs/phase-1c1.md)已验收。[Phase 1C.2 记忆事务](docs/phase-1c2.md)使用合成数据和测试凭据，等待独立复核。真实数据和线上恢复仍为 NO-GO。[Phase 1C.1 独立复核](docs/phase-1c1-review.md)
 
 - [本机运行、客户端验证与 CI](docs/development.md)
 - [Phase 1B 守护进程与安全通信验收报告](docs/phase-1b.md) · [Phase 1A 存储与检索验证报告](docs/phase-1a.md)

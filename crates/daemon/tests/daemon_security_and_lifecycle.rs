@@ -369,10 +369,19 @@ async fn accepted_identity_headers(
     tool: &str,
     project_id: ProjectId,
 ) -> (TcpStream, String) {
+    accepted_mcp_headers(daemon, token, tool, json!({"project_id": project_id})).await
+}
+
+async fn accepted_mcp_headers(
+    daemon: &RunningDaemon,
+    token: &SecretToken,
+    tool: &str,
+    args: Value,
+) -> (TcpStream, String) {
     let addr = daemon.endpoint().http_addr;
     let mut conn = TcpStream::connect(addr).await.unwrap();
     let body = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
-        "params":{"name":tool,"arguments":{"project_id":project_id}}})
+        "params":{"name":tool,"arguments":args}})
     .to_string();
     let header = format!(
         "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nExpect: 100-continue\r\nContent-Length: {}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2025-11-25\r\nConnection: close\r\n\r\n",
@@ -397,6 +406,209 @@ async fn complete_identity_request(conn: &mut TcpStream, body: &str) -> String {
         .unwrap()
         .unwrap();
     response
+}
+
+fn tool_value(body: &Value) -> Value {
+    serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_http_rechecks_accepted_writes_and_bounds_results() {
+    let temp = TempDirGuard::new("memory-http");
+    let daemon = RunningDaemon::start(DaemonConfig {
+        data_dir: Some(temp.0.join("data")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let admin = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    let a = admin
+        .identity(&Admin::CreateProject {
+            name: "A".to_owned(),
+        })
+        .await
+        .unwrap();
+    let b = admin
+        .identity(&Admin::CreateProject {
+            name: "B".to_owned(),
+        })
+        .await
+        .unwrap();
+    let a: ProjectId = serde_json::from_value(a["project_id"].clone()).unwrap();
+    let b: ProjectId = serde_json::from_value(b["project_id"].clone()).unwrap();
+    let (alice, alice_info, selector, alice_token) = identity_agent(&admin, &daemon, 600).await;
+    let (bob, _, _, bob_token) = identity_agent(&admin, &daemon, 600).await;
+    let (_, _, _, no_grant) = identity_agent(&admin, &daemon, 600).await;
+    let set_alice_grant = |scope| Admin::SetGrant {
+        principal_id: alice,
+        project_id: a,
+        scope,
+    };
+    admin
+        .identity(&set_alice_grant(Some(Scope::Write)))
+        .await
+        .unwrap();
+    for (project_id, scope) in [(a, Scope::Read), (b, Scope::Write)] {
+        admin
+            .identity(&Admin::SetGrant {
+                principal_id: bob,
+                project_id,
+                scope: Some(scope),
+            })
+            .await
+            .unwrap();
+    }
+    let recon = Admin::ListAgentCredentials {
+        principal_id: alice,
+        after_credential_id: None,
+    };
+    let listed = admin.identity(&recon).await.unwrap();
+    assert_eq!(listed["items"][0]["credential_id"], json!(selector));
+    assert_eq!(listed["items"][0]["status"], "active");
+    assert_eq!(listed["items"][0].as_object().unwrap().len(), 7);
+    assert!(!listed.to_string().contains(alice_token.as_hex_str()));
+    assert_eq!(
+        identity_http(&daemon, &alice_token, "/control/v1/identity", json!(recon))
+            .await
+            .status,
+        403
+    );
+
+    let write = |project, key, body: String| {
+        json!({"project_id":project, "kind":"decision",
+        "idempotency_key":key,"content":{"title":"合成 #[%_]", "body":body,"tags":["%","_"],"evidence_ref":"opaque:fake"}})
+    };
+    let max_body = "\\\"".repeat(2048);
+    let request = write(a, "write1", max_body.clone());
+    let (mut lost, frame) =
+        accepted_mcp_headers(&daemon, &alice_token, "memory_write", request.clone()).await;
+    lost.write_all(frame.as_bytes()).await.unwrap();
+    // The handler emits the success status only after COMMIT. Drop the
+    // socket without reading the receipt, then recover it through the API.
+    let mut success = [0; b"HTTP/1.1 200".len()];
+    tokio::time::timeout(Duration::from_secs(2), lost.read_exact(&mut success))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&success, b"HTTP/1.1 200");
+    drop(lost);
+    let (status, body) =
+        call_identity_mcp(&daemon, &alice_token, "memory_write", request.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    let created = tool_value(&body);
+    assert_eq!(created["revision"], 1);
+    let id = &created["memory_id"];
+    let get = |project| json!({"project_id":project,"memory_id":id});
+    let (_, body) = call_identity_mcp(&daemon, &bob_token, "memory_get", get(a)).await;
+    assert!(body.to_string().len() < 32 * 1024);
+    let record = tool_value(&body);
+    assert_eq!(record["content"]["body"], max_body);
+    assert_eq!(record["source"]["agent_id"], alice_info["agent_id"]);
+    assert_eq!(record["source"]["verification_status"], "unverified");
+    assert_eq!(
+        call_identity_mcp(&daemon, &bob_token, "memory_write", request.clone())
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        call_identity_mcp(&daemon, &no_grant, "memory_get", get(a))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        call_identity_mcp(&daemon, &alice_token, "memory_get", get(b))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        call_identity_mcp(
+            &daemon,
+            &alice_token,
+            "memory_write",
+            write(b, "cross", "blocked".to_owned())
+        )
+        .await
+        .0,
+        403
+    );
+    let (_, body) = call_identity_mcp(&daemon, &bob_token, "memory_get", get(b)).await;
+    assert_eq!(body["error"]["code"], -32004);
+    let admin_token = CredentialManager::new(daemon.paths(), CredentialPolicy::ProtectedFileOnly)
+        .load(None)
+        .unwrap()
+        .0;
+    assert_eq!(
+        call_identity_mcp(&daemon, &admin_token, "memory_get", get(a))
+            .await
+            .0,
+        403
+    );
+    for field in [
+        "principal_id",
+        "agent_id",
+        "session_id",
+        "source_kind",
+        "verification_status",
+        "memory_id",
+        "revision",
+    ] {
+        let mut forged = write(a, "invalid", "forged".to_owned());
+        forged[field] = json!("forged");
+        let (_, error) = call_identity_mcp(&daemon, &alice_token, "memory_write", forged).await;
+        assert!(
+            error["error"].is_object() || error["result"]["isError"] == true,
+            "{error}"
+        );
+    }
+    for (tool, args) in [
+        ("memory_write", write(a, "oversize", "x".repeat(4097))),
+        ("memory_list", json!({"project_id":a,"limit":17})),
+        (
+            "memory_write",
+            write(a, "control-character", "text\0invalid".to_owned()),
+        ),
+    ] {
+        let (_, error) = call_identity_mcp(&daemon, &alice_token, tool, args).await;
+        assert_eq!(error["error"]["code"], -32602, "{error}");
+    }
+    for (status, scope) in [(403, Some(Scope::Read)), (403, None)] {
+        let (mut conn, frame) =
+            accepted_mcp_headers(&daemon, &alice_token, "memory_write", request.clone()).await;
+        admin.identity(&set_alice_grant(scope)).await.unwrap();
+        let denied = complete_identity_request(&mut conn, &frame).await;
+        assert!(denied.starts_with(&format!("HTTP/1.1 {status}")));
+        admin
+            .identity(&set_alice_grant(Some(Scope::Write)))
+            .await
+            .unwrap();
+    }
+    let (mut conn, frame) = accepted_mcp_headers(
+        &daemon,
+        &alice_token,
+        "memory_write",
+        write(a, "revoked", "no commit".to_owned()),
+    )
+    .await;
+    admin
+        .identity(&Admin::RevokeCredential {
+            credential_id: selector,
+        })
+        .await
+        .unwrap();
+    let denied = complete_identity_request(&mut conn, &frame).await;
+    assert!(denied.starts_with("HTTP/1.1 401"));
+    assert!(!denied.contains("x-mnemosyne-instance:"));
+    let listed = admin.identity(&recon).await.unwrap();
+    assert_eq!(listed["items"][0]["status"], "revoked");
+    let (_, result) =
+        call_identity_mcp(&daemon, &bob_token, "memory_list", json!({"project_id":a})).await;
+    assert_eq!(tool_value(&result)["items"].as_array().unwrap().len(), 1);
+    assert!(!daemon.cancellation_token().is_cancelled());
+    daemon.shutdown().await.unwrap();
 }
 
 struct TempDirGuard(std::path::PathBuf);
@@ -515,6 +727,7 @@ async fn stale_endpoint_takeover_singleton_enforcement_and_multi_datadir_isolati
     assert_eq!(status_a.storage.journal_mode, "wal");
     assert!(status_a.storage.foreign_keys_enabled);
     assert!(!status_a.capabilities.project_memory_crud);
+    assert!(status_a.capabilities.memory_transactions);
 
     // Second Daemon on SAME data_dir must fail immediately with AlreadyLocked without harming Daemon A
     let dup = RunningDaemon::start(cfg_a).await;

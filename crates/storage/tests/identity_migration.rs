@@ -30,7 +30,7 @@ async fn daemon_v2_upgrade_preserves_ledger_and_identity_writes_are_atomic() {
     let storage = worker.handle();
     let migration = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(migration.initial_version, 2);
-    assert_eq!(migration.applied_versions, [3]);
+    assert_eq!(migration.applied_versions, [3, 4]);
     let admin = storage.initialize_admin_principal().await.unwrap();
     assert_eq!(admin, storage.initialize_admin_principal().await.unwrap());
     // Failing the audit foreign key must roll back the project insert as well.
@@ -126,7 +126,7 @@ async fn daemon_v2_upgrade_preserves_ledger_and_identity_writes_are_atomic() {
     ));
 
     assert!(storage.restore_from_backup(&old_backup).await.is_err());
-    let new_backup = temp.path().join("v3.db");
+    let new_backup = temp.path().join("v4.db");
     storage.online_backup(&new_backup, 256).await.unwrap();
     storage.restore_from_backup(&new_backup).await.unwrap();
     worker.shutdown().await.unwrap();

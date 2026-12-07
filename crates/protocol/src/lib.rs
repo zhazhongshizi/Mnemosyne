@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod identity;
+pub mod memory;
 
 /// Current schema version for `<runtime_dir>/endpoint.json` discovery metadata.
 pub const ENDPOINT_SCHEMA_VERSION: u32 = 2;
@@ -21,10 +22,10 @@ pub const ENDPOINT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_PROTOCOL_MAJOR: u32 = 1;
 
 /// Current minor version of Mnemosyne's internal control & discovery protocol.
-pub const CONTROL_PROTOCOL_MINOR: u32 = 1;
+pub const CONTROL_PROTOCOL_MINOR: u32 = 2;
 
 /// Canonical `"major.minor"` string of Mnemosyne's internal control protocol.
-pub const CONTROL_PROTOCOL_VERSION: &str = "1.1";
+pub const CONTROL_PROTOCOL_VERSION: &str = "1.2";
 
 /// Default MCP Streamable HTTP mount path.
 pub const DEFAULT_MCP_PATH: &str = "/mcp";
@@ -297,6 +298,8 @@ pub struct PhaseCapabilities {
     pub credential_rotation: bool,
     /// Reserved boundary for Phase 1C project-scoped memory & search isolation; false in Phase 1B.
     pub project_memory_crud: bool,
+    #[serde(default)]
+    pub memory_transactions: bool,
 }
 
 /// Response returned by `POST /control/v1/token/rotate`.

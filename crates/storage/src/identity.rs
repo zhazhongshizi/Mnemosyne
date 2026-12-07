@@ -1,3 +1,4 @@
+use mnemosyne_protocol::identity::{AgentCredentialInfo, AgentCredentialPage, CredentialStatus};
 use mnemosyne_protocol::{
     CredentialBackendKind,
     identity::{
@@ -29,7 +30,7 @@ pub struct WorkspaceBinding {
     pub environment: String,
 }
 
-fn id(row: &Row<'_>, column: usize) -> rusqlite::Result<Uuid> {
+pub(crate) fn id(row: &Row<'_>, column: usize) -> rusqlite::Result<Uuid> {
     let value: String = row.get(column)?;
     Uuid::parse_str(&value).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -104,6 +105,72 @@ fn lookup_workspace(
 }
 
 impl StorageHandle {
+    pub async fn list_agent_credentials(
+        &self,
+        principal_id: PrincipalId,
+        after: Option<CredentialId>,
+    ) -> Result<AgentCredentialPage, StorageError> {
+        const PAGE_SIZE: u16 = 32;
+        self.read(move |conn| {
+            let principal = principal_id.0.to_string();
+            conn.query_row(
+                "SELECT 1 FROM identity_agents WHERE principal_id = ?1",
+                [&principal],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(db)?
+            .ok_or(StorageError::NotFound)?;
+            let cursor = after.map(|id| id.0.to_string()).unwrap_or_default();
+            let now = now_unix_ms();
+            let mut statement = conn
+                .prepare_cached(
+                    "SELECT credential_id, backend, issued_at_ms, expires_at_ms, revoked_at_ms
+                 FROM identity_agent_credentials WHERE principal_id = ?1 AND credential_id > ?2
+                 ORDER BY credential_id LIMIT ?3",
+                )
+                .map_err(db)?;
+            let mut items = statement
+                .query_map(params![principal, cursor, PAGE_SIZE + 1], |row| {
+                    let credential_backend = match row.get::<_, String>(1)?.as_str() {
+                        "os_keyring" => CredentialBackendKind::OsKeyring,
+                        "protected_file" => CredentialBackendKind::ProtectedSecretFile,
+                        _ => return Err(rusqlite::Error::InvalidQuery),
+                    };
+                    let expires_at_ms = row.get(3)?;
+                    let revoked_at_ms: Option<i64> = row.get(4)?;
+                    let status = if revoked_at_ms.is_some() {
+                        CredentialStatus::Revoked
+                    } else if expires_at_ms <= now {
+                        CredentialStatus::Expired
+                    } else {
+                        CredentialStatus::Active
+                    };
+                    Ok(AgentCredentialInfo {
+                        credential_id: CredentialId(id(row, 0)?),
+                        principal_id,
+                        credential_backend,
+                        issued_at_ms: row.get(2)?,
+                        expires_at_ms,
+                        revoked_at_ms,
+                        status,
+                    })
+                })
+                .map_err(db)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db)?;
+            let more = items.len() > usize::from(PAGE_SIZE);
+            items.truncate(usize::from(PAGE_SIZE));
+            let next_after_credential_id =
+                items.last().filter(|_| more).map(|item| item.credential_id);
+            Ok(AgentCredentialPage {
+                items,
+                next_after_credential_id,
+            })
+        })
+        .await
+    }
+
     pub async fn initialize_admin_principal(&self) -> Result<PrincipalId, StorageError> {
         self.write_tx(|tx| {
             tx.execute(
@@ -381,8 +448,20 @@ impl StorageHandle {
         project_id: ProjectId,
         required: Scope,
     ) -> Result<ProjectAccess, StorageError> {
-        self.read(move |conn| {
-            let record = conn.query_row(
+        self.read(move |conn| project_access(conn, agent, project_id, required))
+            .await
+    }
+}
+
+/// May run inside the caller's transaction. The transport authentication result
+/// identifies the credential and principal, while this query checks present authority.
+pub(crate) fn project_access(
+    conn: &Connection,
+    agent: AuthenticatedAgent,
+    project_id: ProjectId,
+    required: Scope,
+) -> Result<ProjectAccess, StorageError> {
+    let record = conn.query_row(
                 "SELECT p.name, a.agent_id, g.session_id, g.scope
                  FROM identity_agent_credentials c JOIN identity_agents a ON a.principal_id = c.principal_id
                  LEFT JOIN identity_project_grants g ON g.principal_id = c.principal_id
@@ -404,7 +483,5 @@ impl StorageHandle {
                     }))
                 },
             ).optional().map_err(db)?;
-            Ok(record.unwrap_or(ProjectAccess::Unauthenticated))
-        }).await
-    }
+    Ok(record.unwrap_or(ProjectAccess::Unauthenticated))
 }
