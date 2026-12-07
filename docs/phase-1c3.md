@@ -129,3 +129,12 @@ Purge 以 `(project_id, memory_id)` 索引逐条生成每一条保留回执的�
 管理员的 `verified` 指的是特定修订，不表示该修订中 Agent 自报的 `content.evidence_ref` 已被验证。管理员的验证依据另存，不会变成对外返回的 Agent 引用。
 
 v10 本地证据：Dot 云原生 Linux x86_64 / Rust 1.96.0，独立构建目录内 fmt、全目标 Clippy、Storage 单包和锁定 Workspace 全套测试均 PASS（80 项）。新增覆盖带数据的 v9→v10 迁移及故障回滚、证据和索引保留、最高审计 ID 不复用、跨主体 4,102 条回执，以及 WAL BUSY 后已提交墓碑跨重启可查和正常关停截断。三平台和依赖审计以本次提交自己的 CI 为准。
+
+## 最终合成数据验收证据
+
+原开发 Astra High 负责实现、测试与提交，独立 Astra High 按固定 SHA 分批复核；协调者核对最终提交和实际 CI 日志。详见[完整独立终审与八项矩阵](phase-1c3-final-review.md)。
+
+- 被测最终代码 `448577b4247384d381556e3752313e98f6b3093b`，[原生与依赖审计 CI 47791259367](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47791259367) 四作业 PASS。
+- Windows x86_64 Job `146533786438`：81 项；Linux x86_64 Job `146533786175`：80 项；macOS ARM64 Job `146533786285`：80 项。各平台 Storage 单包检查通过，核实了长停、证据、checkpoint、索引故障回滚、跨主体 Purge 与 WAL BUSY 的实际用例。依赖 Job `146533785907`：cargo-deny 与 cargo-audit 均通过。
+- v7 初版 [Run 47786872516](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47786872516) 依赖审计曾失败；`ce7cf83` 修补锁定版本并通过[复测](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47787960748)，不抹去原失败。
+- 本追加仅文档，不重新测试或冒用代码证据。验收仅覆盖可信本机的合成库和约定的验收范围；仍不放行合并、Phase 1D、真实数据或线上／旧快照恢复。

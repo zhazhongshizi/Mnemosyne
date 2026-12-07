@@ -1,7 +1,7 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
 > 版本：v0.2 / 阶段路线更新 · 2026-12-06  
-> 状态：七份 [ADR](docs/adr/README.md) 均已批准，Phase 0 至 1C.1 已验收。负责人依据 [Phase 1C.1 独立复核](docs/phase-1c1-review.md)批准合并，并批准 Phase 1C.2 在可信本机目录使用合成数据。真实记忆数据与线上恢复仍为 NO-GO。
+> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.2 已合并。Phase 1C.3 已完成[合成数据验收](docs/phase-1c3-final-review.md)，仍在独立开发分支，未合并、未进入 Phase 1D。真实记忆数据与线上恢复仍为 NO-GO。
 >
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
@@ -295,8 +295,8 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 1B · Daemon & Transport | 已验收（可信本机基础设施） | [Daemon、PAL、认证、stdio 薄桥与 WSL2 Interop](docs/phase-1b.md) |
 | 1B.1 · Infrastructure Hardening | 已验收 | [实施与验收记录](docs/phase-1b-hardening.md)、[原始独立审查](docs/phase-1b-review.md)、[Astra 最终增量复核原文](docs/phase-1b-hardening-review.md)；最终基线 `5d0f8e8`，[CI Run 47652103014](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47652103014) 4/4 通过 |
 | 1C.1 · Identity & Authorization | 已验收 | [身份与授权验证](docs/phase-1c1.md)与[Astra 独立复核原文](docs/phase-1c1-review.md) |
-| 1C.2 · Memory Transactions | 已实施，负责人批准合并；独立审查原件待归档 | [事务契约、验证及归档状态](docs/phase-1c2.md)。合成数据限定；以合并提交的三平台原生 CI 和依赖审计作为收尾证据 |
-| 1C.3 · Retrieval & Memory Lifecycle | 仅 M-1/M-2 有限修复获批，待 1C.2 合并 CI；其余仍为计划 | 项目隔离检索、证据可信边界、归档、软删除与管理级 Purge；负向测试与资源预算通过 |
+| 1C.2 · Memory Transactions | 已合并；独立审查原件已归档 | [事务契约](docs/phase-1c2.md)、[Claude 原文](docs/phase-1c2-review.md)与[主线合并 CI](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47766295741)。合成数据限定 |
+| 1C.3 · Retrieval & Memory Lifecycle | 合成数据验收通过；独立分支未合并 | [开发与验证记录](docs/phase-1c3.md)及[最终独立复核](docs/phase-1c3-final-review.md)。真实数据与线上恢复 NO-GO |
 | 1D · Dual-client Integration | 计划 | 两个官方客户端使用不同普通 Agent 凭据，在隔离合成项目中双向读写、手动 checkpoint、跨会话交接、重启恢复与取消验收 |
 | 1E · Security Acceptance & Self-hosting | 计划 | 独立安全与数据一致性复核、真实数据门禁审定、经负责人授权后以 Mnemosyne 辅助自身开发；门禁未通过只能使用合成数据 |
 
