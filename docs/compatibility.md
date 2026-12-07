@@ -6,6 +6,8 @@
 
 Phase 1B.1 的 Windows、Linux、macOS 原生检查和 Windows + Arch Linux WSL2 证据见 [Phase 1B.1 验收记录](phase-1b-hardening.md#验证结果)。以下行保留既有阶段基线。
 
+Phase 1C.1 原生身份检查、路径映射与 Agent 传输结果单列于[本阶段验收记录](phase-1c1.md#验证)。官方客户端用普通 Agent 凭据接入保持 `unknown`，纳入 Phase 1D。
+
 | 平台 | 目标 | 原生构建与协议测试 | 官方客户端/桌面 |
 |---|---|---|---|
 | Windows x86_64 | Tier 1，MSVC | PASS，本机 25H2 build 26200、`rustc 1.96.0`；托管 `windows-2022`（Phase 0 Run `47618082934`、Phase 1A 存储验证 Run `47620847208` 及 Phase 1B Daemon/PAL/薄桥验证 Run `47640416871` / Job `146053284917`，`x86_64-pc-windows-msvc`）PASS | Codex CLI `0.173.0` + AGY CLI `1.5.25` 本机探针实测 PASS；桌面 UI `unknown`（NOT RUN） |

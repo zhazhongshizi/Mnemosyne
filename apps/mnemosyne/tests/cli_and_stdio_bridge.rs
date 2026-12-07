@@ -13,11 +13,11 @@ use std::{
 use mnemosyne_bridge::{StdioBridgeConfig, run_stdio_bridge_io};
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, ensure_private_dir, resolve_and_prepare_paths,
-    write_endpoint_atomic,
+    write_endpoint_atomic, write_private_file_atomic,
 };
 use mnemosyne_protocol::{
     CONTROL_PROTOCOL_VERSION, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH, ENDPOINT_SCHEMA_VERSION,
-    EndpointMetadata,
+    EndpointMetadata, identity::CredentialId,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -140,6 +140,299 @@ fn await_ready(child: &mut StdChildGuard, dir: &Path, runtime_base: Option<&Path
         );
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+fn workspace_registration_keeps_worktree_and_path_aliases_separate_from_project_identity() {
+    let temp = TempDirGuard::new("workspaces");
+    let dir = temp.0.join("data");
+    let main = temp.0.join("main");
+    let worktree = temp.0.join("linked").join("same-name");
+    let unrelated = temp.0.join("unrelated").join("same-name");
+    let empty_hooks = temp.0.join("hooks");
+    for folder in [&main, worktree.parent().unwrap(), &unrelated, &empty_hooks] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&main)
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", empty_hooks.display()))
+            .args([
+                "-c",
+                "user.name=Synthetic",
+                "-c",
+                "user.email=synthetic@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "synthetic git fixture: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&["commit", "--allow-empty", "--message", "synthetic"]);
+    git(&[
+        "worktree",
+        "add",
+        "--detach",
+        worktree.to_str().unwrap(),
+        "HEAD",
+    ]);
+    assert!(worktree.join(".git").is_file());
+
+    let mut daemon = foreground_daemon(&dir, None);
+    await_ready(&mut daemon, &dir, None);
+    let admin = |args: &[&str]| {
+        let mut cmd = vec!["identity"];
+        cmd.extend(args);
+        run_cli_json(&dir, &cmd)
+    };
+    let (code, a) = admin(&["create-project", "same project name"]);
+    assert_eq!(code, 0);
+    let (code, b) = admin(&["create-project", "same project name"]);
+    assert_eq!(code, 0);
+    let a = a["project_id"].as_str().unwrap();
+    let b = b["project_id"].as_str().unwrap();
+    assert_ne!(a, b);
+    let (code, root) = admin(&["register-workspace", a, main.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    let (code, linked) = admin(&["register-workspace", a, worktree.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert_ne!(root["workspace_id"], linked["workspace_id"]);
+    let spelling = worktree.join(".");
+    assert_eq!(
+        admin(&["register-workspace", a, spelling.to_str().unwrap()]),
+        (0, linked.clone())
+    );
+    assert_eq!(
+        admin(&["lookup-workspace", spelling.to_str().unwrap()]),
+        (0, linked.clone())
+    );
+    assert_ne!(
+        admin(&["register-workspace", b, spelling.to_str().unwrap()]).0,
+        0
+    );
+    assert_eq!(
+        admin(&["register-workspace", b, unrelated.to_str().unwrap()]).0,
+        0
+    );
+    let traversal = main.join("..").join("main");
+    assert_ne!(
+        admin(&["register-workspace", a, traversal.to_str().unwrap()]).0,
+        0
+    );
+    #[cfg(unix)]
+    {
+        let alias = temp.0.join("leaf-alias");
+        std::os::unix::fs::symlink(&worktree, &alias).unwrap();
+        assert_ne!(
+            admin(&["lookup-workspace", alias.join(".").to_str().unwrap()]).0,
+            0
+        );
+    }
+    #[cfg(windows)]
+    {
+        let alternate_case = worktree.with_file_name("SAME-NAME");
+        assert_eq!(
+            admin(&["lookup-workspace", alternate_case.to_str().unwrap()]),
+            (0, linked.clone())
+        );
+        let mounted =
+            mnemosyne_platform::windows_path_to_wsl(worktree.to_str().unwrap(), "/mnt", None)
+                .unwrap();
+        let (code, mapped) = admin(&[
+            "register-workspace",
+            a,
+            &mounted,
+            "--wsl-distro",
+            "Synthetic",
+            "--wsl-mount-root",
+            "/mnt",
+        ]);
+        assert_eq!(code, 0);
+        assert_ne!(mapped["workspace_id"], linked["workspace_id"]);
+        assert_eq!(mapped["canonical_path"], linked["canonical_path"]);
+        assert_ne!(
+            admin(&[
+                "register-workspace",
+                b,
+                &mounted,
+                "--wsl-distro",
+                "Different",
+                "--wsl-mount-root",
+                "/mnt"
+            ])
+            .0,
+            0
+        );
+    }
+    let linked_id = linked["workspace_id"].as_str().unwrap();
+    assert_eq!(admin(&["unbind-workspace", linked_id]).0, 0);
+    assert_ne!(
+        admin(&["lookup-workspace", spelling.to_str().unwrap()]).0,
+        0
+    );
+    assert_eq!(admin(&["get-project", a]).0, 0);
+    assert_eq!(run_cli_json(&dir, &["stop"]).0, 0);
+    assert!(await_daemon_exit(&mut daemon).unwrap().success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_stdio_pins_credential_across_reconnect_revocation_and_slot_replacement() {
+    let temp = TempDirGuard::new("agent-stdio");
+    let dir = temp.0.join("data");
+    let cwd = temp.0.join("workspace-b");
+    fs::create_dir(&cwd).unwrap();
+    let mut daemon = foreground_daemon(&dir, None);
+    let first = await_ready(&mut daemon, &dir, None);
+    let admin = |args: &[&str]| {
+        let mut cmd = vec!["identity"];
+        cmd.extend(args);
+        let (code, output) = run_cli_json(&dir, &cmd);
+        assert_eq!(code, 0, "{args:?}: {output}");
+        output
+    };
+    let a = admin(&["create-project", "a"]);
+    let b = admin(&["create-project", "b"]);
+    let a = a["project_id"].as_str().unwrap();
+    let b = b["project_id"].as_str().unwrap();
+    let alice = admin(&["create-agent"]);
+    let bob = admin(&["create-agent"]);
+    let alice_id = alice["principal_id"].as_str().unwrap();
+    let bob_id = bob["principal_id"].as_str().unwrap();
+    admin(&["grant", alice_id, a, "read"]);
+    admin(&["grant", bob_id, b, "write"]);
+    admin(&["register-workspace", b, cwd.to_str().unwrap()]);
+    let alice_credential = admin(&["issue-credential", alice_id]);
+    let bob_credential = admin(&["issue-credential", bob_id]);
+    let alice_selector = alice_credential["credential_id"].as_str().unwrap();
+    let paths = resolve_and_prepare_paths(Some(&dir), None).unwrap();
+    let a_id: CredentialId =
+        serde_json::from_value(alice_credential["credential_id"].clone()).unwrap();
+    let b_id: CredentialId =
+        serde_json::from_value(bob_credential["credential_id"].clone()).unwrap();
+    let a_store = CredentialManager::for_agent(&paths, CredentialPolicy::ProtectedFileOnly, a_id);
+    let b_store = CredentialManager::for_agent(&paths, CredentialPolicy::ProtectedFileOnly, b_id);
+    let admin_token = CredentialManager::new(&paths, CredentialPolicy::ProtectedFileOnly)
+        .load(None)
+        .unwrap()
+        .0;
+    let omitted = cli_command(&dir, None, Some(admin_token.as_hex_str()), &["mcp"])
+        .output()
+        .unwrap();
+    assert!(!omitted.status.success());
+    assert!(omitted.stdout.is_empty());
+
+    let mut bridge = TokioCommand::from(cli_command(
+        &dir,
+        None,
+        Some(admin_token.as_hex_str()),
+        &["mcp", "--agent-credential", alice_selector],
+    ))
+    .current_dir(&cwd)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+    let mut input = bridge.stdin.take().unwrap();
+    let mut output = BufReader::new(bridge.stdout.take().unwrap()).lines();
+    async fn rpc(
+        input: &mut tokio::process::ChildStdin,
+        output: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        id: u32,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let frame = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
+        );
+        input.write_all(frame.as_bytes()).await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(6), output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let result: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(result["id"], id);
+        result
+    }
+    let init = rpc(
+        &mut input,
+        &mut output,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name":"phase1c1-agent-stdio", "version":"1"}
+        }),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    let read = |project| json!({"name":"project_context", "arguments":{"project_id":project}});
+    let result = rpc(&mut input, &mut output, 2, "tools/call", read(a)).await;
+    let text: Value =
+        serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text["principal_id"], alice_id);
+    let denied = rpc(&mut input, &mut output, 3, "tools/call", read(b)).await;
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("FORBIDDEN")
+    );
+    let denied = rpc(
+        &mut input,
+        &mut output,
+        4,
+        "tools/call",
+        json!({"name":"project_check_write", "arguments":{"project_id":a}}),
+    )
+    .await;
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("FORBIDDEN")
+    );
+
+    assert_eq!(run_cli_json(&dir, &["stop"]).0, 0);
+    assert!(await_daemon_exit(&mut daemon).unwrap().success());
+    let mut daemon = foreground_daemon(&dir, None);
+    assert_ne!(first, await_ready(&mut daemon, &dir, None));
+    let result = rpc(&mut input, &mut output, 5, "tools/call", read(a)).await;
+    let text: Value =
+        serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text["principal_id"], alice_id);
+    admin(&["revoke-credential", alice_selector]);
+    let b_token = b_store.load_agent(b_id).unwrap();
+    write_private_file_atomic(a_store.secret_file_path(), b_token.as_hex_str().as_bytes()).unwrap();
+    let denied = rpc(&mut input, &mut output, 6, "tools/call", read(b)).await;
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("UNAUTHENTICATED")
+    );
+    assert!(a_store.load_agent(a_id).is_err());
+    assert_eq!(run_cli_json(&dir, &["status"]).0, 0);
+    drop(input);
+    let bridge = tokio::time::timeout(Duration::from_secs(5), bridge.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(bridge.status.success());
+    assert!(bridge.stderr.is_empty());
+    assert_eq!(run_cli_json(&dir, &["stop"]).0, 0);
+    assert!(await_daemon_exit(&mut daemon).unwrap().success());
 }
 
 fn await_daemon_exit(child: &mut StdChildGuard) -> Option<std::process::ExitStatus> {
@@ -297,7 +590,11 @@ fn cli_start_recovers_unparseable_discovery_without_touching_neighbor() {
         assert!(await_daemon_exit(&mut daemon).unwrap().success());
     }
 
-    for refused in [neighbor_record.as_slice(), b"{\"schema_version\":99}"] {
+    for refused in [
+        neighbor_record.as_slice(),
+        b"{\"schema_version\":99}",
+        br#"{"schema_version":2,"control_protocol_version":"99.0","instance_id":false}"#,
+    ] {
         mnemosyne_platform::write_private_file_atomic(&paths.endpoint_file, refused).unwrap();
         let mut foreign = foreground_daemon(&dir, Some(&runtime));
         assert_eq!(await_daemon_exit(&mut foreign).unwrap().code(), Some(7));
@@ -510,6 +807,7 @@ async fn stdio_thin_bridge_protocol_integrity_token_rotation_daemon_restart_and_
         .arg("--credential-backend")
         .arg("file")
         .arg("mcp")
+        .arg("--admin-probe")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -588,7 +886,10 @@ async fn stdio_thin_bridge_protocol_integrity_token_rotation_daemon_restart_and_
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names, vec!["daemon_health"]);
+    assert_eq!(
+        tool_names,
+        vec!["daemon_health", "project_check_write", "project_context"]
+    );
 
     let call_1 = send_rpc(
         &mut bridge_stdin,
@@ -817,7 +1118,7 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
     let (mut client_write, bridge_read) = tokio::io::duplex(16 * 1024);
     let (bridge_write, client_read) = tokio::io::duplex(16 * 1024);
 
-    let mut cfg = StdioBridgeConfig::new(paths, CredentialPolicy::ProtectedFileOnly);
+    let mut cfg = StdioBridgeConfig::admin_probe(paths, CredentialPolicy::ProtectedFileOnly);
     cfg.request_timeout = Duration::from_secs(5);
     cfg.max_reconnect_attempts = 3;
 
@@ -949,7 +1250,7 @@ async fn stdio_bridge_never_replays_in_flight_tools_call_and_supports_cancellati
 async fn stdio_reports_oversize_before_newline_and_eof_can_interrupt_output_backpressure() {
     let temp = TempDirGuard::new("frame-budget");
     let paths = resolve_and_prepare_paths(Some(&temp.0.join("data")), None).unwrap();
-    let mut cfg = StdioBridgeConfig::new(paths, CredentialPolicy::ProtectedFileOnly);
+    let mut cfg = StdioBridgeConfig::admin_probe(paths, CredentialPolicy::ProtectedFileOnly);
     cfg.max_frame_bytes = 64;
     let (mut stdin, reader) = tokio::io::duplex(256);
     let (writer, mut stdout) = tokio::io::duplex(1);
@@ -975,7 +1276,7 @@ async fn stdio_reports_oversize_before_newline_and_eof_can_interrupt_output_back
 async fn stdio_closes_when_the_output_queue_saturates() {
     let temp = TempDirGuard::new("stdout-cap");
     let paths = resolve_and_prepare_paths(Some(&temp.0.join("data")), None).unwrap();
-    let cfg = StdioBridgeConfig::new(paths, CredentialPolicy::ProtectedFileOnly);
+    let cfg = StdioBridgeConfig::admin_probe(paths, CredentialPolicy::ProtectedFileOnly);
     let (mut stdin, reader) = tokio::io::duplex(256);
     let (writer, _unread_stdout) = tokio::io::duplex(1);
     let task = tokio::spawn(run_stdio_bridge_io(reader, writer, cfg));
@@ -1013,7 +1314,7 @@ async fn stdio_caps_in_flight_requests_and_closes_them_at_eof() {
         },
     )
     .unwrap();
-    let cfg = StdioBridgeConfig::new(paths, CredentialPolicy::ProtectedFileOnly);
+    let cfg = StdioBridgeConfig::admin_probe(paths, CredentialPolicy::ProtectedFileOnly);
     let (mut stdin, reader) = tokio::io::duplex(8192);
     let (writer, stdout) = tokio::io::duplex(8192);
     let task = tokio::spawn(run_stdio_bridge_io(reader, writer, cfg));

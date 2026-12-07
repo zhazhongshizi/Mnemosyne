@@ -9,6 +9,7 @@ use rusqlite::ErrorCode;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {
     InvalidArgument(String),
+    NotFound,
     DatabaseAlreadyOwned(PathBuf),
     Backpressure {
         queue_capacity: usize,
@@ -51,6 +52,7 @@ impl StorageError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::InvalidArgument(_) => "INVALID_ARGUMENT",
+            Self::NotFound => "NOT_FOUND",
             Self::DatabaseAlreadyOwned(_) | Self::ConstraintViolation(_) | Self::Conflict(_) => {
                 "CONFLICT"
             }
@@ -102,6 +104,7 @@ impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidArgument(msg) => write!(f, "invalid storage argument: {msg}"),
+            Self::NotFound => write!(f, "storage record does not exist"),
             Self::DatabaseAlreadyOwned(path) => {
                 write!(
                     f,

@@ -50,6 +50,7 @@
 
 ## 待验证条件与后果
 
+- [Phase 1C.1](../phase-1c1.md) 记录项目、主体、工作区和项目授权边界，以及以授予关系为生命周期的项目会话。服务端在读取项目数据的同一 SQL 语句中检查凭据状态和 scope。记忆事务中的修订、CAS 和幂等门禁归 Phase 1C.2。
 - Phase 0 探针仅内置单一无状态 `probe_health` 工具，尚未实现数据库与多项目身份表。
 - Phase 1 必须通过单元、集成与负向安全测试验证：
   1. 多工作区（Windows / Linux / macOS / WSL2）与多 Git Worktree 映射至同一 `project_id` 时的路径规范化与符号链接越界拦截。

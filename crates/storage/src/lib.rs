@@ -23,3 +23,4 @@ pub use pragma::{
 };
 pub use temp_dir::IsolatedTempDir;
 pub use worker::{RequestOptions, StorageConfig, StorageHandle, StorageWorker};
+pub mod identity;

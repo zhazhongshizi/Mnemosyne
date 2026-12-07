@@ -1,0 +1,131 @@
+use clap::{Args, Subcommand, ValueEnum};
+use mnemosyne_protocol::identity::{
+    AdminIdentityRequest, CredentialId, PrincipalId, ProjectId, Scope, WorkspaceId,
+    WorkspaceLocation, WslMount,
+};
+use uuid::Uuid;
+
+#[derive(Debug, Args)]
+pub struct Location {
+    /// Absolute path of the directory approved for registration or lookup.
+    path: String,
+    /// Distribution label for an explicit Windows-host WSL drive-mount mapping.
+    #[arg(long, requires = "wsl_mount_root")]
+    wsl_distro: Option<String>,
+    #[arg(long, requires = "wsl_distro")]
+    wsl_mount_root: Option<String>,
+}
+
+impl From<Location> for WorkspaceLocation {
+    fn from(value: Location) -> Self {
+        Self {
+            path: value.path,
+            wsl: value
+                .wsl_distro
+                .zip(value.wsl_mount_root)
+                .map(|(distro, mount_root)| WslMount { distro, mount_root }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+pub enum ScopeArg {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IdentityAction {
+    CreateProject {
+        name: String,
+    },
+    GetProject {
+        project_id: Uuid,
+    },
+    RegisterWorkspace {
+        project_id: Uuid,
+        #[command(flatten)]
+        location: Location,
+    },
+    LookupWorkspace {
+        #[command(flatten)]
+        location: Location,
+    },
+    UnbindWorkspace {
+        workspace_id: Uuid,
+    },
+    CreateAgent,
+    IssueCredential {
+        principal_id: Uuid,
+        #[arg(long, default_value_t = 86_400)]
+        ttl_seconds: u32,
+    },
+    RevokeCredential {
+        credential_id: Uuid,
+    },
+    Grant {
+        principal_id: Uuid,
+        project_id: Uuid,
+        #[arg(value_enum)]
+        scope: ScopeArg,
+    },
+    RemoveGrant {
+        principal_id: Uuid,
+        project_id: Uuid,
+    },
+}
+
+impl From<IdentityAction> for AdminIdentityRequest {
+    fn from(value: IdentityAction) -> Self {
+        match value {
+            IdentityAction::CreateProject { name } => Self::CreateProject { name },
+            IdentityAction::GetProject { project_id } => Self::GetProject {
+                project_id: ProjectId(project_id),
+            },
+            IdentityAction::RegisterWorkspace {
+                project_id,
+                location,
+            } => Self::RegisterWorkspace {
+                project_id: ProjectId(project_id),
+                location: location.into(),
+            },
+            IdentityAction::LookupWorkspace { location } => Self::LookupWorkspace {
+                location: location.into(),
+            },
+            IdentityAction::UnbindWorkspace { workspace_id } => Self::UnbindWorkspace {
+                workspace_id: WorkspaceId(workspace_id),
+            },
+            IdentityAction::CreateAgent => Self::CreateAgent,
+            IdentityAction::IssueCredential {
+                principal_id,
+                ttl_seconds,
+            } => Self::IssueCredential {
+                principal_id: PrincipalId(principal_id),
+                ttl_seconds,
+            },
+            IdentityAction::RevokeCredential { credential_id } => Self::RevokeCredential {
+                credential_id: CredentialId(credential_id),
+            },
+            IdentityAction::Grant {
+                principal_id,
+                project_id,
+                scope,
+            } => Self::SetGrant {
+                principal_id: PrincipalId(principal_id),
+                project_id: ProjectId(project_id),
+                scope: Some(match scope {
+                    ScopeArg::Read => Scope::Read,
+                    ScopeArg::Write => Scope::Write,
+                }),
+            },
+            IdentityAction::RemoveGrant {
+                principal_id,
+                project_id,
+            } => Self::SetGrant {
+                principal_id: PrincipalId(principal_id),
+                project_id: ProjectId(project_id),
+                scope: None,
+            },
+        }
+    }
+}

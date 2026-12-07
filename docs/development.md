@@ -49,7 +49,7 @@ cargo run --locked -p mnemosyne-cli -- --data-dir ./tmp-dev-data --json token ro
 cargo run --locked -p mnemosyne-cli -- --data-dir ./tmp-dev-data --json stop
 ```
 
-MCP 客户端（或 WSL2 下经 Interop 调用宿主 `mnemosyne.exe`）通过无状态薄桥接入同一守护进程：`mnemosyne --data-dir <数据目录> mcp`（`stdout` 仅输出纯净 JSON-RPC 2.0 协议帧）。完成后删除测试目录 `./tmp-dev-data`。
+Phase 1C.1 起，可信本机管理员使用 `mnemosyne --data-dir <数据目录> mcp --admin-probe` 复测 Phase 1B 探针。为 Agent 签发独立测试凭据后，配置 `mnemosyne --data-dir <数据目录> mcp --agent-credential <凭据选择器>`。两个模式都只在 stdout 输出 JSON-RPC。WSL2 可经 Interop 调用宿主二进制。见[身份管理命令和授权范围](phase-1c1.md#管理与-agent-接口)。
 
 Phase 1B.1 起，`--runtime-dir` 指定基址，CLI、Daemon 和薄桥根据相同数据目录在基址下选择同一子目录。升级前用旧版停止旧实例，随后使用新版启动。如果 `stop` 超时或没有匹配的停机回执，CLI 报告结果未知。检查点失败时保留 WAL 文件。用 `cargo test --locked -p mnemosyne-storage --test hardening` 复测关闭、异常和恢复预检边界。
 

@@ -1172,9 +1172,11 @@ dependencies = [
 name = "mnemosyne-storage"
 version = "0.1.0"
 dependencies = [
+ "mnemosyne-protocol",
  "rusqlite",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "uuid",
 ]

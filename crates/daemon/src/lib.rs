@@ -4,6 +4,7 @@
 )]
 
 pub mod error;
+mod identity;
 pub mod mcp_server;
 
 use std::{
@@ -33,6 +34,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use mnemosyne_platform::credentials::agent_credential_id;
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, DataDirLock, ResolvedPaths, SecretToken,
     recover_endpoint_after_lock, remove_endpoint_if_exists, resolve_and_prepare_paths,
@@ -61,6 +63,7 @@ use uuid::Uuid;
 
 pub use error::DaemonError;
 use mcp_server::DaemonMcpHandler;
+use mnemosyne_protocol::identity::PrincipalId;
 
 /// Configuration for starting a Mnemosyne local Daemon instance.
 #[derive(Debug, Clone)]
@@ -119,6 +122,7 @@ pub(crate) struct SharedDaemonState {
     paths: ResolvedPaths,
     credentials: CredentialManager,
     active_auth: RwLock<ActiveCredential>,
+    admin_principal: PrincipalId,
     management: Arc<Mutex<()>>,
     in_flight: Semaphore,
     body_read_timeout: Duration,
@@ -261,24 +265,21 @@ async fn security_guard(
     }
 
     let mut auth_headers = request.headers().get_all(AUTHORIZATION).iter();
-    let generation = auth_headers.next().and_then(|supplied| {
-        if auth_headers.next().is_some() {
-            return None;
-        }
-        state.verify_bearer_header(supplied.as_bytes())
-    });
-    let Some(generation) = generation else {
-        let mut response = json_error_response(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::Unauthenticated,
-            "missing, invalid, rotated, or revoked bearer token",
-        );
-        response
-            .headers_mut()
-            .insert(DAEMON_INSTANCE_HEADER, state.instance_header.clone());
-        return response;
+    let Some(supplied) = auth_headers
+        .next()
+        .filter(|_| auth_headers.next().is_none())
+    else {
+        return authentication_rejected(&state);
     };
-    request.extensions_mut().insert(generation);
+    let generation = state.verify_bearer_header(supplied.as_bytes());
+    let verifier = if generation.is_none() {
+        let Some(verifier) = SecretToken::agent_verifier_from_header(supplied.as_bytes()) else {
+            return authentication_rejected(&state);
+        };
+        Some(verifier)
+    } else {
+        None
+    };
     request.headers_mut().remove(AUTHORIZATION);
 
     let Ok(_permit) = state.in_flight.try_acquire() else {
@@ -288,6 +289,33 @@ async fn security_guard(
             "daemon in-flight request limit reached",
         );
     };
+
+    let agent = if let Some(verifier) = verifier {
+        match state
+            .storage_handle
+            .authenticate_agent(agent_credential_id(&verifier), verifier)
+            .await
+        {
+            Ok(Some(agent)) => Some(agent),
+            Ok(None) => return authentication_rejected(&state),
+            Err(err) => return identity::storage_error(err),
+        }
+    } else {
+        None
+    };
+    if let Some(generation) = generation {
+        request.extensions_mut().insert(generation);
+    } else if request.uri().path() != DEFAULT_MCP_PATH {
+        return json_error_response(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            "instance administration requires an administrator",
+        );
+    }
+    let mcp_auth = identity::McpAuth::new(agent);
+    if request.uri().path() == DEFAULT_MCP_PATH {
+        request.extensions_mut().insert(mcp_auth.clone());
+    }
 
     // Enforce POST-only on /mcp at outer layer as well
     if request.uri().path() == DEFAULT_MCP_PATH && request.method() != Method::POST {
@@ -322,13 +350,34 @@ async fn security_guard(
         };
     *request.body_mut() = Body::from(body);
     match tokio::time::timeout(state.request_timeout, next.run(request)).await {
-        Ok(resp) => resp,
+        Ok(mut resp) => {
+            // The server-side MCP authorization decision is carried on the originating
+            // request. Only the pre-dispatch 401 above has the retry marker.
+            if resp.status().is_success()
+                && let Some(status) = mcp_auth.rejection()
+            {
+                *resp.status_mut() = status;
+            }
+            resp
+        }
         Err(_) => json_error_response(
             StatusCode::REQUEST_TIMEOUT,
             ErrorCode::Unavailable,
             "request handler timed out; result unknown",
         ),
     }
+}
+
+fn authentication_rejected(state: &SharedDaemonState) -> Response {
+    let mut response = json_error_response(
+        StatusCode::UNAUTHORIZED,
+        ErrorCode::Unauthenticated,
+        "missing, invalid, expired, rotated, or revoked bearer token",
+    );
+    response
+        .headers_mut()
+        .insert(DAEMON_INSTANCE_HEADER, state.instance_header.clone());
+    response
 }
 
 async fn handle_status(State(state): State<Arc<SharedDaemonState>>) -> Response {
@@ -540,6 +589,7 @@ impl RunningDaemon {
             StorageWorker::open_with_guard(storage_cfg, lock.clone())?;
         let storage_handle = storage_worker.handle();
         storage_handle.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await?;
+        let admin_principal = storage_handle.initialize_admin_principal().await?;
 
         let started_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -585,6 +635,7 @@ impl RunningDaemon {
                 backend: credential_backend,
                 generation: 1,
             }),
+            admin_principal,
             management: Arc::new(Mutex::new(())),
             in_flight: Semaphore::new(config.max_in_flight_requests),
             body_read_timeout: config.body_read_timeout,
@@ -618,6 +669,10 @@ impl RunningDaemon {
 
         let app = Router::new()
             .route_service(DEFAULT_MCP_PATH, mcp_service)
+            .route(
+                &format!("{DEFAULT_CONTROL_PATH}/identity"),
+                post(identity::admin_identity),
+            )
             .route(
                 &format!("{DEFAULT_CONTROL_PATH}/status"),
                 get(handle_status),

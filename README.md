@@ -1,6 +1,6 @@
 # Mnemosyne
 
-Mnemosyne 计划让不同厂商的 Agent 在用户授权下共享本地项目记忆。当前已完成 Phase 0 连接探针、Phase 1A 存储及全文检索可行性验证与 Phase 1B 跨平台单实例守护进程及安全通信层（含 `mnemosyne` CLI、受认证本地 Streamable HTTP、`mnemosyne mcp` 无状态 `stdio` 薄桥与 WSL2 Interop；尚未实现生产级项目与记忆 CRUD 接口）。
+Mnemosyne 计划让不同厂商的 Agent 在用户授权下共享本地项目记忆。当前实现了跨平台单实例守护进程、安全通信和 [Phase 1C.1 项目身份与授权](docs/phase-1c1.md)。该阶段仅适用于可信本机目录、合成数据和测试凭据。记忆事务归 Phase 1C.2。
 
 - [本机运行、客户端验证与 CI](docs/development.md)
 - [Phase 1B 守护进程与安全通信验收报告](docs/phase-1b.md) · [Phase 1A 存储与检索验证报告](docs/phase-1a.md)

@@ -10,15 +10,394 @@ use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, PlatformError, SecretToken, ensure_private_dir,
     loosen_permissions_for_testing, resolve_and_prepare_paths, write_endpoint_atomic,
 };
+use mnemosyne_protocol::identity::{
+    AdminIdentityRequest as Admin, CredentialId, PrincipalId, ProjectId, Scope,
+};
 use mnemosyne_protocol::{
     CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
     ENDPOINT_SCHEMA_VERSION, EndpointMetadata, ErrorCode,
 };
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
 use uuid::Uuid;
+
+async fn call_identity_mcp(
+    daemon: &RunningDaemon,
+    token: &SecretToken,
+    tool: &str,
+    args: Value,
+) -> (u16, Value) {
+    let body = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":tool,"arguments":args}});
+    let response = identity_http(daemon, token, DEFAULT_MCP_PATH, body).await;
+    (
+        response.status,
+        serde_json::from_slice(&response.body).unwrap(),
+    )
+}
+
+async fn identity_http(
+    daemon: &RunningDaemon,
+    token: &SecretToken,
+    path: &str,
+    body: Value,
+) -> mnemosyne_bridge::LoopbackHttpResponse {
+    send_loopback_http_once(LoopbackRequest {
+        addr: daemon.endpoint().http_addr,
+        method: Method::POST,
+        path,
+        token,
+        mcp_protocol_version: Some("2025-11-25"),
+        body: Some(Bytes::from(body.to_string())),
+        connect_timeout: Duration::from_secs(1),
+        request_timeout: Duration::from_secs(2),
+    })
+    .await
+    .unwrap()
+}
+
+async fn identity_agent(
+    control: &ControlClient,
+    daemon: &RunningDaemon,
+    ttl: u32,
+) -> (PrincipalId, Value, CredentialId, SecretToken) {
+    let agent = control.identity(&Admin::CreateAgent).await.unwrap();
+    let principal = serde_json::from_value(agent["principal_id"].clone()).unwrap();
+    let issued = control
+        .identity(&Admin::IssueCredential {
+            principal_id: principal,
+            ttl_seconds: ttl,
+        })
+        .await
+        .unwrap();
+    let credential = serde_json::from_value(issued["credential_id"].clone()).unwrap();
+    let manager = CredentialManager::for_agent(
+        daemon.paths(),
+        CredentialPolicy::ProtectedFileOnly,
+        credential,
+    );
+    let token = manager.load_agent(credential).unwrap();
+    assert!(!issued.to_string().contains(token.as_hex_str()));
+    (principal, agent, credential, token)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_scope_uses_authenticated_subject_and_revocation_survives_restart() {
+    let temp = TempDirGuard::new("identity");
+    let config = DaemonConfig {
+        data_dir: Some(temp.0.join("data")),
+        credential_policy: CredentialPolicy::ProtectedFileOnly,
+        ..DaemonConfig::default()
+    };
+    let daemon = RunningDaemon::start(config.clone()).await.unwrap();
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    let a = control
+        .identity(&Admin::CreateProject {
+            name: "same name".to_owned(),
+        })
+        .await
+        .unwrap();
+    let b = control
+        .identity(&Admin::CreateProject {
+            name: "same name".to_owned(),
+        })
+        .await
+        .unwrap();
+    let a_id: ProjectId = serde_json::from_value(a["project_id"].clone()).unwrap();
+    let b_id: ProjectId = serde_json::from_value(b["project_id"].clone()).unwrap();
+    assert_ne!(a_id, b_id);
+    let (alice, alice_info, a_credential, a_token) = identity_agent(&control, &daemon, 600).await;
+    let (bob, bob_info, _, b_token) = identity_agent(&control, &daemon, 600).await;
+    let (_, _, _, expiring_token) = identity_agent(&control, &daemon, 1).await;
+    assert_ne!(alice, bob);
+    assert_eq!(
+        call_identity_mcp(
+            &daemon,
+            &b_token,
+            "project_context",
+            json!({"project_id":b_id})
+        )
+        .await
+        .0,
+        403
+    );
+    let a_grant = control
+        .identity(&Admin::SetGrant {
+            principal_id: alice,
+            project_id: a_id,
+            scope: Some(Scope::Read),
+        })
+        .await
+        .unwrap();
+    let b_grant = control
+        .identity(&Admin::SetGrant {
+            principal_id: bob,
+            project_id: b_id,
+            scope: Some(Scope::Write),
+        })
+        .await
+        .unwrap();
+    let (status, body) = call_identity_mcp(
+        &daemon,
+        &a_token,
+        "project_context",
+        json!({"project_id":a_id}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let result: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["agent_id"], alice_info["agent_id"]);
+    assert_eq!(result["session_id"], a_grant["session_id"]);
+    assert_eq!(result["principal_id"], json!(alice));
+    let (status, body) = call_identity_mcp(
+        &daemon,
+        &b_token,
+        "project_check_write",
+        json!({"project_id":b_id}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let result: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["agent_id"], bob_info["agent_id"]);
+    assert_eq!(result["session_id"], b_grant["session_id"]);
+    assert_eq!(
+        call_identity_mcp(
+            &daemon,
+            &a_token,
+            "project_check_write",
+            json!({"project_id":a_id})
+        )
+        .await
+        .0,
+        403
+    );
+    let denied = call_identity_mcp(
+        &daemon,
+        &a_token,
+        "project_context",
+        json!({"project_id":b_id}),
+    )
+    .await;
+    assert_eq!(denied.0, 403);
+    assert_eq!(
+        denied,
+        call_identity_mcp(
+            &daemon,
+            &a_token,
+            "project_context",
+            json!({"project_id":Uuid::new_v4()})
+        )
+        .await
+    );
+    assert_eq!(
+        call_identity_mcp(
+            &daemon,
+            &b_token,
+            "project_context",
+            json!({"project_id":a_id})
+        )
+        .await
+        .0,
+        403
+    );
+    for (key, value) in [
+        ("principal_id", json!(bob)),
+        ("agent_id", bob_info["agent_id"].clone()),
+        ("session_id", b_grant["session_id"].clone()),
+        ("cwd", json!("/forged")),
+        ("workspace_path", json!("/forged")),
+    ] {
+        let mut args = json!({"project_id":b_id});
+        args[key] = value;
+        let (_, body) = call_identity_mcp(&daemon, &a_token, "project_context", args).await;
+        assert!(
+            body["error"].is_object() || body["result"]["isError"] == true,
+            "{body}"
+        );
+    }
+    for (suffix, body) in [
+        (
+            "/identity",
+            json!(Admin::SetGrant {
+                principal_id: alice,
+                project_id: b_id,
+                scope: Some(Scope::Write)
+            }),
+        ),
+        (
+            "/identity",
+            json!(Admin::CreateProject {
+                name: "forged".to_owned()
+            }),
+        ),
+        (
+            "/identity",
+            json!(Admin::RevokeCredential {
+                credential_id: a_credential
+            }),
+        ),
+        ("/shutdown", json!({})),
+        ("/token/rotate", json!({})),
+        ("/token/revoke", json!({})),
+        ("/purge", json!({})),
+    ] {
+        assert_eq!(
+            identity_http(
+                &daemon,
+                &a_token,
+                &format!("{DEFAULT_CONTROL_PATH}{suffix}"),
+                body
+            )
+            .await
+            .status,
+            403
+        );
+    }
+    let raw_admin = CredentialManager::new(daemon.paths(), CredentialPolicy::ProtectedFileOnly)
+        .load(None)
+        .unwrap()
+        .0;
+    assert_eq!(
+        call_identity_mcp(
+            &daemon,
+            &raw_admin,
+            "project_context",
+            json!({"project_id":a_id})
+        )
+        .await
+        .0,
+        403
+    );
+    let same_bytes_wrong_family = SecretToken::parse_hex(a_token.as_hex_str()).unwrap();
+    assert_eq!(
+        call_identity_mcp(
+            &daemon,
+            &same_bytes_wrong_family,
+            "project_context",
+            json!({"project_id":a_id})
+        )
+        .await
+        .0,
+        401
+    );
+    let endpoint_text = fs::read_to_string(&daemon.paths().endpoint_file).unwrap();
+    assert!(!endpoint_text.contains(a_token.as_hex_str()));
+    assert!(!endpoint_text.contains(&a_credential.0.to_string()));
+
+    let (mut in_flight, frame) =
+        accepted_identity_headers(&daemon, &b_token, "project_check_write", b_id).await;
+    let downgraded = control
+        .identity(&Admin::SetGrant {
+            principal_id: bob,
+            project_id: b_id,
+            scope: Some(Scope::Read),
+        })
+        .await
+        .unwrap();
+    assert_eq!(downgraded["session_id"], b_grant["session_id"]);
+    let denied = complete_identity_request(&mut in_flight, &frame).await;
+    assert!(denied.starts_with("HTTP/1.1 403"));
+
+    let (mut in_flight, frame) =
+        accepted_identity_headers(&daemon, &a_token, "project_context", a_id).await;
+    control
+        .identity(&Admin::RevokeCredential {
+            credential_id: a_credential,
+        })
+        .await
+        .unwrap();
+    let denied = complete_identity_request(&mut in_flight, &frame).await;
+    assert!(denied.starts_with("HTTP/1.1 401"));
+    assert!(!denied.contains("x-mnemosyne-instance:"));
+    assert!(!daemon.cancellation_token().is_cancelled());
+    assert_eq!(
+        call_identity_mcp(
+            &daemon,
+            &a_token,
+            "project_context",
+            json!({"project_id":a_id})
+        )
+        .await
+        .0,
+        401
+    );
+    let before = daemon.endpoint().instance_id;
+    daemon.shutdown().await.unwrap();
+
+    let restarted = RunningDaemon::start(config).await.unwrap();
+    assert_ne!(before, restarted.endpoint().instance_id);
+    assert_eq!(
+        call_identity_mcp(
+            &restarted,
+            &a_token,
+            "project_context",
+            json!({"project_id":a_id})
+        )
+        .await
+        .0,
+        401
+    );
+    let (status, body) = call_identity_mcp(
+        &restarted,
+        &b_token,
+        "project_context",
+        json!({"project_id":b_id}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let result: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["session_id"], b_grant["session_id"]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        call_identity_mcp(&restarted, &expiring_token, "daemon_health", json!({}))
+            .await
+            .0,
+        401
+    );
+    restarted.shutdown().await.unwrap();
+}
+
+async fn accepted_identity_headers(
+    daemon: &RunningDaemon,
+    token: &SecretToken,
+    tool: &str,
+    project_id: ProjectId,
+) -> (TcpStream, String) {
+    let addr = daemon.endpoint().http_addr;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let body = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+        "params":{"name":tool,"arguments":{"project_id":project_id}}})
+    .to_string();
+    let header = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nExpect: 100-continue\r\nContent-Length: {}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2025-11-25\r\nConnection: close\r\n\r\n",
+        token.to_bearer_header_value(),
+        body.len()
+    );
+    conn.write_all(header.as_bytes()).await.unwrap();
+    let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    tokio::time::timeout(Duration::from_secs(2), conn.read_exact(&mut interim))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    (conn, body)
+}
+
+async fn complete_identity_request(conn: &mut TcpStream, body: &str) -> String {
+    conn.write_all(body.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), conn.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
 
 struct TempDirGuard(std::path::PathBuf);
 

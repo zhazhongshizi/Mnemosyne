@@ -177,7 +177,7 @@ fn verify_open_object(
     Ok(())
 }
 
-fn validate_ancestors(path: &Path) -> Result<(), PlatformError> {
+pub(crate) fn validate_ancestors(path: &Path) -> Result<(), PlatformError> {
     let absolute = std::path::absolute(path).map_err(|err| PlatformError::Io {
         context: "resolve protected path ancestors".to_owned(),
         detail: err.to_string(),
@@ -306,14 +306,14 @@ pub(crate) fn read_private_file_prefix(
 }
 
 #[cfg(windows)]
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
 #[cfg(not(windows))]
-fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(_meta: &fs::Metadata) -> bool {
     false
 }
 

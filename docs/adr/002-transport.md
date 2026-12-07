@@ -35,6 +35,8 @@
 
 ## 待验证条件与后果
 
+Phase 1C.1 控制协议新增身份管理入口，版本为 `1.1`。合法但不兼容的主版本在其他发现字段损坏时仍拒绝解析。Agent 薄桥固定凭据选择器，重连与分派前 401 重读保持同一凭据种类。[身份与授权报告](../phase-1c1.md)
+
 Phase 1B.1 在原架构内实现数据目录归属、发现格式 v2、管理代次、传输资源预算和跨进程停机回执。安全重读限于有实例标记的分派前 401。发送后结果未知时由调用者查询或确认。[Phase 1B.1 契约](../phase-1b-hardening.md)
 
 - **Phase 0 已验证范围**：无状态探针已验证同一 `127.0.0.1` Streamable HTTP 实例可被多个官方/测试客户端共享访问并返回一致实例 UUID，且 `401`/`403`/`405`/`413` 边界有效（[MCP 传输规范](https://modelcontextprotocol.io/specification/latest/basic/transports) · [Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)）。

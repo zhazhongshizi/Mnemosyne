@@ -37,6 +37,7 @@ Mnemosyne 采用单 Daemon 单写者模型，适合利用本地 SQLite 事务保
 
 ## 验证证据与后果
 
+- [Phase 1C.1](../phase-1c1.md) 将 Daemon schema v2 迁移到 v3，保留既有应用标识、启动账本和备份预检。身份表与审计更新通过同一个 StorageWorker 写事务落盘。
 Phase 1A 准入门槛已在 Windows x86_64、Linux x86_64、macOS ARM64 三个 Tier 1 原生环境全部通过实测验证（详见 [Phase 1A 验证报告](../phase-1a.md)，代码提交 `f4393ca` · Run `47620847208`，报告提交 `e500836` · Run `47621683830`）：
 
 - [x] `bundled` SQLite `3.54.1` 在三平台原生编译、WAL 读写与 `PRAGMA foreign_keys = ON` 约束拒绝测试通过。

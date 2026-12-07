@@ -1,7 +1,9 @@
 use std::{env, fmt, fs, io::ErrorKind, path::PathBuf};
 
-use mnemosyne_protocol::CredentialBackendKind;
+use mnemosyne_protocol::{CredentialBackendKind, identity::CredentialId};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 use crate::{
     error::PlatformError,
@@ -35,6 +37,7 @@ impl<T: AsMut<[u8]>> Drop for SecretBuffer<T> {
 #[derive(Clone)]
 pub struct SecretToken {
     hex: [u8; 64],
+    agent: bool,
 }
 
 impl SecretToken {
@@ -56,7 +59,13 @@ impl SecretToken {
             // SAFETY: `slot` is a valid stack `u8` reference.
             unsafe { std::ptr::write_volatile(slot, 0) };
         }
-        Ok(Self { hex })
+        Ok(Self { hex, agent: false })
+    }
+
+    pub fn generate_agent() -> Result<Self, PlatformError> {
+        let mut token = Self::generate()?;
+        token.agent = true;
+        Ok(token)
     }
 
     /// Parses and validates a 64-hex-digit token, normalizing hex letters to lowercase.
@@ -71,27 +80,52 @@ impl SecretToken {
         for (dst, src) in hex.iter_mut().zip(trimmed.bytes()) {
             *dst = src.to_ascii_lowercase();
         }
-        Ok(Self { hex })
+        Ok(Self { hex, agent: false })
     }
 
     /// Formats the HTTP `Authorization` header value (`"Bearer <token>"`).
     pub fn to_bearer_header_value(&self) -> String {
-        let mut out = String::with_capacity(7 + 64);
-        out.push_str("Bearer ");
-        out.push_str(self.as_hex_str());
-        out
+        format!("{}{}", self.bearer_prefix(), self.as_hex_str())
     }
 
     /// Provides a temporary bearer header buffer that is scrubbed after use.
     pub fn with_bearer_header<T>(&self, use_header: impl FnOnce(&[u8]) -> T) -> T {
-        let mut header = SecretBuffer([0_u8; 71]);
-        header.0[..7].copy_from_slice(b"Bearer ");
-        header.0[7..].copy_from_slice(&self.hex);
-        use_header(&header.0)
+        let mut header = SecretBuffer([0_u8; 76]);
+        let prefix = self.bearer_prefix().as_bytes();
+        let end = prefix.len() + self.hex.len();
+        header.0[..prefix.len()].copy_from_slice(prefix);
+        header.0[prefix.len()..end].copy_from_slice(&self.hex);
+        use_header(&header.0[..end])
+    }
+
+    fn bearer_prefix(&self) -> &'static str {
+        if self.agent {
+            "Bearer mna1_"
+        } else {
+            "Bearer "
+        }
     }
 
     pub fn as_hex_str(&self) -> &str {
         std::str::from_utf8(&self.hex).unwrap_or("")
+    }
+
+    /// Only the domain-separated verifier is sent to SQLite; a verifier is never a bearer.
+    pub fn agent_verifier(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"mnemosyne agent bearer v1\0");
+        hash.update(self.hex);
+        hash.finalize().into()
+    }
+
+    pub fn agent_verifier_from_header(header: &[u8]) -> Option<[u8; 32]> {
+        let hex = header.strip_prefix(b"Bearer mna1_")?;
+        if hex.len() != 64 {
+            return None;
+        }
+        Self::parse_hex(std::str::from_utf8(hex).ok()?)
+            .ok()
+            .map(|token| token.agent_verifier())
     }
 
     /// Constant-time check against a raw HTTP `Authorization` header byte slice (`b"Bearer <64-hex>"`).
@@ -115,6 +149,13 @@ impl SecretToken {
         }
         bool::from(prefix_ok & token_ok) && valid_hex == 1
     }
+}
+
+/// Public credential selector, also used to bind secret delivery to a specific credential.
+pub fn agent_credential_id(verifier: &[u8; 32]) -> CredentialId {
+    let mut selector = [0; 16];
+    selector.copy_from_slice(&verifier[..16]);
+    CredentialId(Uuid::from_bytes(selector))
 }
 
 impl PartialEq for SecretToken {
@@ -172,6 +213,37 @@ impl CredentialManager {
             keyring_account: paths.keyring_account.clone(),
             secret_file: paths.secret_file.clone(),
         }
+    }
+
+    pub fn for_agent(paths: &ResolvedPaths, policy: CredentialPolicy, id: CredentialId) -> Self {
+        Self {
+            policy,
+            keyring_service: "mnemosyne-local-agent".to_owned(),
+            keyring_account: format!("{}-{}", paths.data_dir_id, id.0),
+            secret_file: paths
+                .data_dir
+                .join("agent-credentials")
+                .join(format!("{}.token", id.0)),
+        }
+    }
+
+    pub fn store_agent(&self, token: &SecretToken) -> Result<CredentialBackendKind, PlatformError> {
+        if self.policy == CredentialPolicy::AutoSafe && !cfg!(target_os = "linux") {
+            self.write_os_keyring(token)?;
+            return Ok(CredentialBackendKind::OsKeyring);
+        }
+        self.store_secret(token)
+    }
+
+    pub fn load_agent(&self, id: CredentialId) -> Result<SecretToken, PlatformError> {
+        let (mut token, _) = self.load_local(None)?;
+        if agent_credential_id(&token.agent_verifier()) != id {
+            return Err(PlatformError::CredentialNotFound(
+                "agent credential does not match the configured selector".to_owned(),
+            ));
+        }
+        token.agent = true;
+        Ok(token)
     }
 
     pub fn policy(&self) -> CredentialPolicy {
@@ -254,6 +326,13 @@ impl CredentialManager {
             return Ok((token, CredentialBackendKind::EnvOverride));
         }
 
+        self.load_local(expected_backend)
+    }
+
+    fn load_local(
+        &self,
+        expected_backend: Option<CredentialBackendKind>,
+    ) -> Result<(SecretToken, CredentialBackendKind), PlatformError> {
         match expected_backend {
             Some(CredentialBackendKind::EnvOverride) => Err(PlatformError::CredentialNotFound(
                 "daemon uses MNEMOSYNE_AUTH_TOKEN override, which is not set in client environment"

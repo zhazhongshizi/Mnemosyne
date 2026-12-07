@@ -170,7 +170,7 @@ except OSError:
     nat_isolated = True
 
 proc = subprocess.Popen(
-    [wsl_exe, "--data-dir", win_data_dir, "--credential-backend", "file", "mcp"],
+    [wsl_exe, "--data-dir", win_data_dir, "--credential-backend", "file", "mcp", "--admin-probe"],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
@@ -250,7 +250,10 @@ print(json.dumps({
         eprintln!("WSL2 INTEROP REPORT ({distro}): {report}");
 
         assert_eq!(report["protocol_version"], "2025-11-25");
-        assert_eq!(report["tools"], serde_json::json!(["daemon_health"]));
+        assert_eq!(
+            report["tools"],
+            serde_json::json!(["daemon_health", "project_check_write", "project_context"])
+        );
         assert_eq!(
             report["daemon_instance_id"].as_str(),
             Some(host_instance_id.as_str()),

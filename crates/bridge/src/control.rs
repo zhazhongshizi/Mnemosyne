@@ -7,7 +7,7 @@ use mnemosyne_platform::{
 };
 use mnemosyne_protocol::{
     ControlAckResponse, DaemonStatusPayload, EndpointMetadata, ErrorCode, ErrorEnvelope,
-    RotateTokenResponse,
+    RotateTokenResponse, identity::AdminIdentityRequest,
 };
 
 use crate::http_client::{LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once};
@@ -93,6 +93,7 @@ impl ControlClient {
         &self,
         method: Method,
         suffix: &str,
+        body: Option<Bytes>,
     ) -> Result<(EndpointMetadata, T), BridgeError> {
         let mut reloaded_once = false;
         loop {
@@ -113,11 +114,7 @@ impl ControlClient {
                     path: &uri_path,
                     token: &token,
                     mcp_protocol_version: None,
-                    body: if method == Method::POST {
-                        Some(Bytes::from_static(b"{}"))
-                    } else {
-                        None
-                    },
+                    body: body.clone(),
                     connect_timeout: self.connect_timeout,
                     request_timeout: self.request_timeout,
                 },
@@ -165,21 +162,47 @@ impl ControlClient {
     }
 
     pub async fn status(&self) -> Result<(EndpointMetadata, DaemonStatusPayload), BridgeError> {
-        self.call_control(Method::GET, "/status").await
+        self.call_control(Method::GET, "/status", None).await
     }
 
     pub async fn rotate_token(&self) -> Result<RotateTokenResponse, BridgeError> {
-        let (_, res) = self.call_control(Method::POST, "/token/rotate").await?;
+        let (_, res) = self
+            .call_control(
+                Method::POST,
+                "/token/rotate",
+                Some(Bytes::from_static(b"{}")),
+            )
+            .await?;
         Ok(res)
     }
 
     pub async fn revoke_token(&self) -> Result<ControlAckResponse, BridgeError> {
-        let (_, res) = self.call_control(Method::POST, "/token/revoke").await?;
+        let (_, res) = self
+            .call_control(
+                Method::POST,
+                "/token/revoke",
+                Some(Bytes::from_static(b"{}")),
+            )
+            .await?;
         Ok(res)
     }
 
     pub async fn shutdown(&self) -> Result<ControlAckResponse, BridgeError> {
-        let (_, res) = self.call_control(Method::POST, "/shutdown").await?;
+        let (_, res) = self
+            .call_control(Method::POST, "/shutdown", Some(Bytes::from_static(b"{}")))
+            .await?;
         Ok(res)
+    }
+
+    pub async fn identity(
+        &self,
+        request: &AdminIdentityRequest,
+    ) -> Result<serde_json::Value, BridgeError> {
+        let body = serde_json::to_vec(request)
+            .map_err(|_| BridgeError::InvalidResponse("invalid identity request".to_owned()))?;
+        let (_, response) = self
+            .call_control(Method::POST, "/identity", Some(Bytes::from(body)))
+            .await?;
+        Ok(response)
     }
 }

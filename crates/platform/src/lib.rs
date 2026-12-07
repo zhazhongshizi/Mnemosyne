@@ -10,6 +10,7 @@ pub mod fs_sec;
 pub mod lock;
 pub mod paths;
 pub mod process;
+pub mod workspace;
 pub mod wsl;
 
 pub use credentials::{CredentialManager, CredentialPolicy, ENV_AUTH_TOKEN_VAR, SecretToken};

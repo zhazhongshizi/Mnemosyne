@@ -2,6 +2,7 @@ use std::{ffi::OsStr, fs, io::ErrorKind};
 
 use mnemosyne_protocol::{
     ENDPOINT_SCHEMA_VERSION, EndpointMetadata, ProtocolError, ShutdownOutcome,
+    check_version_compatibility,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -51,8 +52,15 @@ pub fn read_endpoint_checked(paths: &ResolvedPaths) -> Result<EndpointMetadata, 
             "endpoint metadata exceeds its size limit".to_owned(),
         ));
     }
-    let meta: EndpointMetadata = serde_json::from_slice(&bytes)
-        .map_err(|e| ProtocolError::InvalidMetadata(e.to_string()))?;
+    let meta: EndpointMetadata = match serde_json::from_slice(&bytes) {
+        Ok(meta) => meta,
+        Err(err) => {
+            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                check_recognizable_control_version(&value)?;
+            }
+            return Err(ProtocolError::InvalidMetadata(err.to_string()).into());
+        }
+    };
     meta.validate()?;
     if meta.data_dir_id != paths.data_dir_id {
         return Err(ownership_error());
@@ -111,6 +119,7 @@ pub fn recover_endpoint_after_lock(
             }
             .into());
         }
+        check_recognizable_control_version(&value)?;
         if let Ok(meta) = serde_json::from_slice::<EndpointMetadata>(&bytes) {
             match meta.validate() {
                 Ok(_) => {
@@ -134,6 +143,18 @@ pub fn recover_endpoint_after_lock(
         detail: err.to_string(),
     })?;
     Ok(None)
+}
+
+fn check_recognizable_control_version(value: &Value) -> Result<(), PlatformError> {
+    if let Some(version) = value
+        .get("control_protocol_version")
+        .and_then(Value::as_str)
+        && let Err(err @ ProtocolError::IncompatibleMajorVersion { .. }) =
+            check_version_compatibility(version)
+    {
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 /// Removes `endpoint.json` during graceful shutdown or after acquiring the exclusive `DataDirLock`.
