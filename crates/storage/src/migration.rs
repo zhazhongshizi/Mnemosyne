@@ -64,6 +64,11 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
         name: "create_project_memory_search",
         sql: include_str!("memory_search_v6.sql"),
     },
+    Migration {
+        version: 7,
+        name: "add_audited_clock_recovery",
+        sql: include_str!("clock_recovery_v7.sql"),
+    },
 ];
 
 /// Minimal Phase 1A validation schema exercising foreign keys, revisions, idempotency, and FTS5.

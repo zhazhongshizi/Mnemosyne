@@ -283,7 +283,7 @@ impl Drop for CancelOnDrop {
 /// Cloneable client handle submitting bounded requests to the dedicated SQLite worker thread.
 #[derive(Clone)]
 pub struct StorageHandle {
-    security_clock: Arc<crate::clock::SecurityClock>,
+    pub(crate) security_clock: Arc<crate::clock::SecurityClock>,
     admission: Arc<Admission>,
     db_path: PathBuf,
     canonical_path: PathBuf,

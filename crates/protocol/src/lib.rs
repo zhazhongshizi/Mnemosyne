@@ -22,10 +22,10 @@ pub const ENDPOINT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_PROTOCOL_MAJOR: u32 = 1;
 
 /// Current minor version of Mnemosyne's internal control & discovery protocol.
-pub const CONTROL_PROTOCOL_MINOR: u32 = 2;
+pub const CONTROL_PROTOCOL_MINOR: u32 = 3;
 
 /// Canonical `"major.minor"` string of Mnemosyne's internal control protocol.
-pub const CONTROL_PROTOCOL_VERSION: &str = "1.2";
+pub const CONTROL_PROTOCOL_VERSION: &str = "1.3";
 
 /// Default MCP Streamable HTTP mount path.
 pub const DEFAULT_MCP_PATH: &str = "/mcp";
@@ -300,6 +300,8 @@ pub struct PhaseCapabilities {
     pub project_memory_crud: bool,
     #[serde(default)]
     pub memory_transactions: bool,
+    #[serde(default)]
+    pub clock_recovery_write_generation: bool,
 }
 
 /// Response returned by `POST /control/v1/token/rotate`.
@@ -348,6 +350,9 @@ mod tests {
         assert_eq!(newer_minor.peer_major, 1);
         assert_eq!(newer_minor.peer_minor, 4);
         assert!(!newer_minor.exact_match);
+        let older_minor = check_version_compatibility("1.2").expect("1.2 compatible");
+        assert_eq!(older_minor.peer_minor, 2);
+        assert!(!older_minor.exact_match);
 
         let major_err = check_version_compatibility("2.0").expect_err("2.0 incompatible");
         assert_eq!(major_err.code(), ErrorCode::Unsupported);

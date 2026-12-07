@@ -72,6 +72,14 @@ pub enum AdminIdentityRequest {
         workspace_id: WorkspaceId,
     },
     CreateAgent,
+    ClockRecoveryPreview,
+    ClockRecoveryCommit {
+        recovery_id: Uuid,
+        confirm: bool,
+    },
+    ClockRecoveryStatus {
+        recovery_id: Option<Uuid>,
+    },
     IssueCredential {
         principal_id: PrincipalId,
         ttl_seconds: u32,
@@ -111,6 +119,8 @@ pub struct AgentProject {
     pub agent_id: AgentId,
     pub session_id: SessionId,
     pub scope: Scope,
+    #[serde(default)]
+    pub write_generation: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -136,4 +146,15 @@ pub struct AgentCredentialInfo {
 pub struct AgentCredentialPage {
     pub items: Vec<AgentCredentialInfo>,
     pub next_after_credential_id: Option<CredentialId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockRecoveryReceipt {
+    pub recovery_id: Uuid,
+    pub previous_floor_ms: i64,
+    pub accepted_wall_ms: i64,
+    pub write_generation: i64,
+    pub revoked_agents: i64,
+    pub quarantined_receipts: i64,
+    pub extended_blocks: i64,
 }

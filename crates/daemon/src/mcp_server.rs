@@ -87,7 +87,7 @@ impl DaemonMcpHandler {
     }
 
     #[tool(
-        description = "Commit a new project memory and return its revision receipt. Requires write scope."
+        description = "Commit a new project memory and return its revision receipt. Requires write scope. Bind the write_generation from authorized project_context before sending; after clock recovery omission is rejected."
     )]
     async fn memory_write(
         &self,
@@ -123,7 +123,7 @@ impl DaemonMcpHandler {
     }
 
     #[tool(
-        description = "Conditionally commit a patch against expected_revision. Recover a lost receipt by explicitly resending the original key and identical request only after confirming trustworthy local time and that the original idempotency window is open. Otherwise reconcile the result first; do not automatically retry."
+        description = "Conditionally commit a patch against expected_revision. Recover a lost receipt by explicitly resending the original key and identical request only after confirming trustworthy local time and that the original idempotency window is open. Otherwise reconcile the result first; do not automatically retry. Bind the original write_generation before sending."
     )]
     async fn memory_update(
         &self,

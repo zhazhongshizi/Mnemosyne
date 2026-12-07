@@ -474,6 +474,24 @@ async fn memory_http_rechecks_accepted_writes_and_bounds_results() {
             .status,
         403
     );
+    assert_eq!(
+        identity_http(
+            &daemon,
+            &alice_token,
+            "/control/v1/identity",
+            json!(Admin::ClockRecoveryPreview)
+        )
+        .await
+        .status,
+        403
+    );
+    let clock_status = admin
+        .identity(&Admin::ClockRecoveryStatus { recovery_id: None })
+        .await
+        .unwrap();
+    assert_eq!(clock_status["write_generation"], 0);
+    assert!(clock_status["recovery"].is_null());
+    assert!(admin.identity(&Admin::ClockRecoveryPreview).await.is_err());
 
     let write = |project, key, body: String| {
         json!({"project_id":project, "kind":"decision",

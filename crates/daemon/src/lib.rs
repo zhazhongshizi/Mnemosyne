@@ -124,6 +124,7 @@ pub(crate) struct SharedDaemonState {
     active_auth: RwLock<ActiveCredential>,
     admin_principal: PrincipalId,
     management: Arc<Mutex<()>>,
+    pending_clock_recovery: Mutex<Option<identity::ClockRecoveryPending>>,
     in_flight: Semaphore,
     body_read_timeout: Duration,
     max_request_body_bytes: usize,
@@ -167,6 +168,7 @@ impl SharedDaemonState {
                 credential_rotation: backend != CredentialBackendKind::EnvOverride,
                 project_memory_crud: false,
                 memory_transactions: true,
+                clock_recovery_write_generation: true,
             },
         })
     }
@@ -638,6 +640,7 @@ impl RunningDaemon {
             }),
             admin_principal,
             management: Arc::new(Mutex::new(())),
+            pending_clock_recovery: Mutex::new(None),
             in_flight: Semaphore::new(config.max_in_flight_requests),
             body_read_timeout: config.body_read_timeout,
             max_request_body_bytes: config.max_request_body_bytes,

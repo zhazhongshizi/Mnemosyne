@@ -55,6 +55,19 @@ pub enum IdentityAction {
         workspace_id: Uuid,
     },
     CreateAgent,
+    /// Preview the server-observed UTC and credential impact. Read it before confirming.
+    ClockRecoveryPreview,
+    /// Apply a reviewed preview once. On uncertain outcome use clock-recovery-status.
+    ClockRecoveryCommit {
+        recovery_id: Uuid,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Read the committed recovery event without attempting recovery again.
+    ClockRecoveryStatus {
+        #[arg(long)]
+        recovery_id: Option<Uuid>,
+    },
     IssueCredential {
         principal_id: Uuid,
         #[arg(long, default_value_t = 86_400)]
@@ -101,6 +114,17 @@ impl From<IdentityAction> for AdminIdentityRequest {
                 workspace_id: WorkspaceId(workspace_id),
             },
             IdentityAction::CreateAgent => Self::CreateAgent,
+            IdentityAction::ClockRecoveryPreview => Self::ClockRecoveryPreview,
+            IdentityAction::ClockRecoveryCommit {
+                recovery_id,
+                confirm,
+            } => Self::ClockRecoveryCommit {
+                recovery_id,
+                confirm,
+            },
+            IdentityAction::ClockRecoveryStatus { recovery_id } => {
+                Self::ClockRecoveryStatus { recovery_id }
+            }
             IdentityAction::IssueCredential {
                 principal_id,
                 ttl_seconds,

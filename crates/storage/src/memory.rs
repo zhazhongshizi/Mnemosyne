@@ -54,7 +54,25 @@ impl Mutation {
         }
     }
 
+    fn generation(&self) -> Option<i64> {
+        match self {
+            Self::Create(request) => request.write_generation,
+            Self::Update(request) => request.write_generation,
+        }
+    }
+
     fn prepare(&mut self) -> Result<[u8; 32], StorageError> {
+        // Absent is wire-compatible with explicit epoch zero and preserves the
+        // exact v6 canonical form for existing idempotency receipts.
+        match self {
+            Self::Create(request) if request.write_generation == Some(0) => {
+                request.write_generation = None
+            }
+            Self::Update(request) if request.write_generation == Some(0) => {
+                request.write_generation = None
+            }
+            _ => {}
+        }
         let (_, _, key) = self.key();
         if key.is_empty()
             || key.len() > MAX_KEY_BYTES
@@ -259,6 +277,7 @@ fn apply_mutation(
     // The authenticated transport identity is never a capability to write. This
     // check runs after BEGIN IMMEDIATE and precedes all resource and replay reads.
     let grant = authorize(tx, agent, project_id, Scope::Write, now)?;
+    crate::clock_recovery::check_generation(mutation.generation(), grant.write_generation)?;
     let project = project_id.0.to_string();
     let principal = grant.principal_id.0.to_string();
     crate::replay_guard::block_if_reserved(tx, &project, &principal, operation, key, now)?;

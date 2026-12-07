@@ -19,9 +19,11 @@ use mnemosyne_protocol::{
 };
 use mnemosyne_storage::{
     StorageError,
+    clock_recovery::ClockRecoveryCandidate,
     identity::{AuthenticatedAgent, WorkspaceBinding},
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::{
     AuthenticatedGeneration, DaemonError, SharedDaemonState, json_error_response, management_busy,
@@ -86,7 +88,7 @@ pub(crate) async fn admin_identity(
     }
     match tokio::spawn(async move {
         let _operation = operation;
-        match execute_admin(&state, request).await {
+        match execute_admin(&state, generation, request).await {
             Ok(value) => Json(value).into_response(),
             Err(AdminError::Storage(err)) => storage_error(err),
             Err(AdminError::Rejected(status, code, message)) => {
@@ -103,6 +105,12 @@ pub(crate) async fn admin_identity(
             "identity operation interrupted; outcome unknown",
         ),
     }
+}
+
+pub(crate) struct ClockRecoveryPending {
+    recovery_id: Uuid,
+    auth_generation: u64,
+    candidate: ClockRecoveryCandidate,
 }
 
 enum AdminError {
@@ -142,11 +150,59 @@ async fn normalize(location: WorkspaceLocation) -> Result<WorkspaceBinding, Admi
 
 async fn execute_admin(
     state: &SharedDaemonState,
+    auth_generation: AuthenticatedGeneration,
     request: AdminIdentityRequest,
 ) -> Result<Value, AdminError> {
     let storage = &state.storage_handle;
     let admin = state.admin_principal;
     let response = match request {
+        AdminIdentityRequest::ClockRecoveryPreview => {
+            let mut pending = state.pending_clock_recovery.lock().await;
+            *pending = None;
+            let candidate = storage.clock_recovery_preview().await?;
+            let recovery_id = Uuid::new_v4();
+            let value = json!({
+                "instance_id": state.instance_id,
+                "recovery_id": recovery_id,
+                "previous_floor_utc": candidate.previous_floor_utc,
+                "proposed_utc": candidate.proposed_utc,
+                "expires_in_seconds": 120,
+                "impact": "Only confirm for a reviewed correct local clock. All existing Agent credentials will be revoked; issue fresh credentials. Pending old requests must be reconciled, never automatically replayed."
+            });
+            *pending = Some(ClockRecoveryPending {
+                recovery_id,
+                auth_generation: auth_generation.0,
+                candidate,
+            });
+            value
+        }
+        AdminIdentityRequest::ClockRecoveryCommit {
+            recovery_id,
+            confirm,
+        } => {
+            if !confirm {
+                return Err(AdminError::Rejected(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::InvalidArgument,
+                    "explicit confirmation is required",
+                ));
+            }
+            let candidate = state.pending_clock_recovery.lock().await.take()
+                .filter(|preview| preview.recovery_id == recovery_id
+                    && preview.auth_generation == auth_generation.0)
+                .ok_or_else(|| StorageError::Conflict(
+                    "no matching current clock recovery preview; use read-only status if outcome is unknown".to_owned()
+                ))?;
+            json!(
+                storage
+                    .confirm_clock_recovery(admin, recovery_id, candidate.candidate)
+                    .await?
+            )
+        }
+        AdminIdentityRequest::ClockRecoveryStatus { recovery_id } => {
+            let (write_generation, recovery) = storage.clock_recovery_status(recovery_id).await?;
+            json!({"write_generation": write_generation, "recovery": recovery})
+        }
         AdminIdentityRequest::CreateProject { name } => {
             json!(storage.create_project(admin, name).await?)
         }

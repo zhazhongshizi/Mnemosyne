@@ -55,6 +55,9 @@ pub struct CreateMemory {
     #[schemars(with = "String")]
     pub project_id: ProjectId,
     pub idempotency_key: String,
+    /// Bind this request before sending; after clock recovery it is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_generation: Option<i64>,
     pub kind: MemoryKind,
     pub content: MemoryContent,
 }
@@ -92,6 +95,9 @@ pub struct UpdateMemory {
     pub memory_id: MemoryId,
     pub expected_revision: Revision,
     pub idempotency_key: String,
+    /// Bind this request before sending; after clock recovery it is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_generation: Option<i64>,
     pub patch: MemoryPatch,
     /// Nonblank edit reason, at most 256 UTF-8 bytes.
     pub reason: String,

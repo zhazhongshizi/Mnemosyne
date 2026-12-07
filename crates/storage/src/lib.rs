@@ -5,6 +5,7 @@
 
 pub mod backup;
 mod clock;
+pub mod clock_recovery;
 pub mod error;
 pub mod fts_eval;
 pub mod memory;

@@ -463,11 +463,12 @@ pub(crate) fn project_access(
     now: i64,
 ) -> Result<ProjectAccess, StorageError> {
     let record = conn.query_row(
-                "SELECT p.name, a.agent_id, g.session_id, g.scope
+                "SELECT p.name, a.agent_id, g.session_id, g.scope, t.write_generation
                  FROM identity_agent_credentials c JOIN identity_agents a ON a.principal_id = c.principal_id
                  LEFT JOIN identity_project_grants g ON g.principal_id = c.principal_id
                     AND g.project_id = ?3 AND (?4 = 'read' OR g.scope = 'write')
                  LEFT JOIN identity_projects p ON p.project_id = g.project_id
+                 CROSS JOIN security_clock t
                  WHERE c.credential_id = ?1 AND c.principal_id = ?2 AND c.revoked_at_ms IS NULL AND c.expires_at_ms > ?5",
                 params![agent.credential_id.0.to_string(), agent.principal_id.0.to_string(), project_id.0.to_string(), required.as_str(), now],
                 |row| {
@@ -476,6 +477,7 @@ pub(crate) fn project_access(
                     };
                     let scope: String = row.get(3)?;
                     Ok(ProjectAccess::Granted(AgentProject {
+                        write_generation: row.get(4)?,
                         project: ProjectInfo { project_id, name },
                         principal_id: agent.principal_id,
                         agent_id: AgentId(id(row, 1)?),

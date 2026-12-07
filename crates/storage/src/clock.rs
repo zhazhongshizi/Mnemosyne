@@ -48,6 +48,63 @@ impl SecurityClock {
         if !conn.is_autocommit() {
             return Err(StorageError::ClockUnavailable);
         }
+        let (ms, monotonic) = self.sample()?;
+        let floor = self.floor(conn)?.0;
+        let mut anchor = self
+            .process_anchor
+            .lock()
+            .map_err(|_| StorageError::ClockUnavailable)?;
+        Self::validate(ms, monotonic, floor, *anchor)?;
+        if ms != floor {
+            let changed = conn
+                .execute(
+                    "UPDATE security_clock SET last_accepted_ms = ?1 WHERE singleton = 1 AND last_accepted_ms = ?2",
+                    [ms, floor],
+                )
+                .map_err(StorageError::from_rusqlite)?;
+            if changed != 1 {
+                return Err(StorageError::ClockUnavailable);
+            }
+        }
+        anchor.get_or_insert((ms, monotonic));
+        Ok(ms)
+    }
+
+    pub(crate) fn floor(&self, conn: &Connection) -> Result<(i64, i64), StorageError> {
+        conn.query_row(
+            "SELECT last_accepted_ms, write_generation FROM security_clock WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(StorageError::from_rusqlite)
+    }
+
+    pub(crate) fn blocked_forward_sample(
+        &self,
+        conn: &Connection,
+    ) -> Result<(i64, i64, i64, Duration), StorageError> {
+        let (floor, generation) = self.floor(conn)?;
+        let (wall, monotonic) = self.sample()?;
+        let anchor = self
+            .process_anchor
+            .lock()
+            .map_err(|_| StorageError::ClockUnavailable)?;
+        if floor == 0 || wall <= floor || Self::validate(wall, monotonic, floor, *anchor).is_ok() {
+            return Err(StorageError::Conflict(
+                "clock is not blocked on a forward sample".to_owned(),
+            ));
+        }
+        Ok((floor, generation, wall, monotonic))
+    }
+
+    pub(crate) fn set_anchor_after_commit(&self, wall: i64, monotonic: Duration) {
+        *self
+            .process_anchor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((wall, monotonic));
+    }
+
+    fn sample(&self) -> Result<(i64, Duration), StorageError> {
         let (wall, monotonic) = self.source.read();
         let ms = wall
             .duration_since(UNIX_EPOCH)
@@ -55,21 +112,19 @@ impl SecurityClock {
             .and_then(|duration| i64::try_from(duration.as_millis()).ok())
             .filter(|&ms| ms > 0)
             .ok_or(StorageError::ClockUnavailable)?;
-        let floor: i64 = conn
-            .query_row(
-                "SELECT last_accepted_ms FROM security_clock WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(StorageError::from_rusqlite)?;
+        Ok((ms, monotonic))
+    }
+
+    fn validate(
+        ms: i64,
+        monotonic: Duration,
+        floor: i64,
+        anchor: Option<(i64, Duration)>,
+    ) -> Result<(), StorageError> {
         if ms < floor {
             return Err(StorageError::ClockUnavailable);
         }
-        let mut last = self
-            .process_anchor
-            .lock()
-            .map_err(|_| StorageError::ClockUnavailable)?;
-        if let Some((prior_wall, prior_mono)) = *last {
+        if let Some((prior_wall, prior_mono)) = anchor {
             let monotonic_elapsed = monotonic
                 .checked_sub(prior_mono)
                 .ok_or(StorageError::ClockUnavailable)?;
@@ -86,18 +141,6 @@ impl SecurityClock {
         {
             return Err(StorageError::ClockUnavailable);
         }
-        if ms != floor {
-            let changed = conn
-                .execute(
-                    "UPDATE security_clock SET last_accepted_ms = ?1 WHERE singleton = 1 AND last_accepted_ms = ?2",
-                    [ms, floor],
-                )
-                .map_err(StorageError::from_rusqlite)?;
-            if changed != 1 {
-                return Err(StorageError::ClockUnavailable);
-            }
-        }
-        last.get_or_insert((ms, monotonic));
-        Ok(ms)
+        Ok(())
     }
 }

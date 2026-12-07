@@ -100,6 +100,7 @@ fn create(project_id: ProjectId, key: &str, body: &str) -> CreateMemory {
     CreateMemory {
         project_id,
         idempotency_key: key.to_owned(),
+        write_generation: None,
         kind: MemoryKind::Working,
         content: MemoryContent {
             title: "合成测试".to_owned(),
@@ -122,6 +123,7 @@ fn edit(
         memory_id,
         expected_revision: revision,
         idempotency_key: key.to_owned(),
+        write_generation: None,
         patch: MemoryPatch {
             body: Some(body.to_owned()),
             ..MemoryPatch::default()
@@ -749,7 +751,7 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4, 5, 6]);
+    assert_eq!(report.applied_versions, [4, 5, 6, 7]);
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -1334,7 +1336,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
     }).await.unwrap();
     assert_eq!(
         store
-            .migrate(DAEMON_BOOTSTRAP_MIGRATIONS)
+            .migrate(&DAEMON_BOOTSTRAP_MIGRATIONS[..6])
             .await
             .unwrap()
             .applied_versions,
@@ -1660,4 +1662,220 @@ async fn production_search_accepts_literal_terms_in_six_synthetic_corpora() {
         Err(StorageError::InvalidArgument(_))
     ));
     f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewed_clock_recovery_preserves_invariants_after_months_and_lost_reply() {
+    let clock = TestClock::new();
+    let start = clock.wall();
+    let f = Fixture::new_with_clock("audited-clock-recovery", clock).await;
+    assert!(matches!(
+        f.storage.clock_recovery_preview().await,
+        Err(StorageError::Conflict(_))
+    ));
+    let original = f
+        .storage
+        .create_memory(f.agent, create(f.project, "old-key", "sample"))
+        .await
+        .unwrap();
+    let mut explicit_initial = create(f.project, "old-key", "sample");
+    explicit_initial.write_generation = Some(0);
+    assert_eq!(
+        f.storage
+            .create_memory(f.agent, explicit_initial)
+            .await
+            .unwrap(),
+        original
+    );
+    let revoked = issue(&f.storage, f.admin, f.principal, [2; 32]).await;
+    f.storage
+        .revoke_agent_credential(f.admin, revoked)
+        .await
+        .unwrap();
+    let project = f.project;
+    let principal = f.principal;
+    f.storage
+        .write_at_security_time(
+            MEMORY_OPTIONS,
+            move |tx, now| {
+                let project = project.0.to_string();
+                let principal = principal.0.to_string();
+                let tag = crate::replay_guard::fingerprint(
+                    tx,
+                    &project,
+                    &principal,
+                    "memory_write",
+                    "prior-purge",
+                )?;
+                tx.execute(
+                    "INSERT INTO memory_replay_blocks VALUES (?1, ?2, 'memory_write', ?3, ?4)",
+                    params![project, principal, tag.as_slice(), now + RECEIPT_TTL_MS],
+                )
+                .map_err(db)?;
+                Ok(())
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    f.worker.shutdown().await.unwrap();
+
+    let late = start + Duration::from_secs(90 * 24 * 3600);
+    let resumed = TestClock::new();
+    resumed.at(late, Duration::ZERO);
+    let (worker, _) = StorageWorker::open_with_clock(f.config, (), resumed.clone()).unwrap();
+    let store = worker.handle();
+    assert!(matches!(
+        store.authenticate_agent(f.credential, [9; 32]).await,
+        Err(StorageError::ClockUnavailable)
+    ));
+    let plan = store.clock_recovery_preview().await.unwrap();
+    assert_ne!(plan.previous_floor_utc, plan.proposed_utc);
+    resumed.at(late + Duration::from_secs(3600), Duration::from_secs(1));
+    assert!(matches!(
+        store
+            .confirm_clock_recovery(f.admin, Uuid::new_v4(), plan.clone())
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    resumed.at(late + Duration::from_secs(1), Duration::from_secs(1));
+    store
+        .write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TEMP TRIGGER prevent_clock_audit BEFORE INSERT ON clock_recovery_events
+         BEGIN SELECT RAISE(ABORT, 'synthetic recovery transaction failure'); END;",
+            )
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .confirm_clock_recovery(f.admin, Uuid::new_v4(), plan.clone())
+            .await,
+        Err(StorageError::ConstraintViolation(_))
+    ));
+    assert_eq!(store.clock_recovery_status(None).await.unwrap(), (0, None));
+    assert_eq!(erasure_fixture_counts(&store).await, (0, 1));
+    let (receipt_count, revoked_count): (i64, i64) = store.read(|conn| conn.query_row(
+        "SELECT (SELECT count(*) FROM memory_write_receipts), (SELECT count(*) FROM identity_agent_credentials WHERE revoked_at_ms IS NOT NULL)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(db)).await.unwrap();
+    assert_eq!((receipt_count, revoked_count), (1, 1));
+    store
+        .write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER prevent_clock_audit")
+                .map_err(db)
+        })
+        .await
+        .unwrap();
+
+    let recovery_id = Uuid::new_v4();
+    let (entered, committed) = oneshot::channel();
+    let (release, paused) = std::sync::mpsc::channel();
+    let other = store.clone();
+    let mut confirmation =
+        Box::pin(
+            other.confirm_clock_with_observer(f.admin, recovery_id, plan, move || {
+                entered.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(2)).unwrap();
+            }),
+        );
+    tokio::select! {
+        result = &mut confirmation => panic!("received reply before recovery COMMIT barrier: {result:?}"),
+        notice = committed => notice.unwrap(),
+    }
+    drop(confirmation);
+    release.send(()).unwrap();
+    let (generation, event) = store
+        .clock_recovery_status(Some(recovery_id))
+        .await
+        .unwrap();
+    let event = event.unwrap();
+    assert_eq!((generation, event.write_generation), (1, 1));
+    assert_eq!(
+        (
+            event.revoked_agents,
+            event.quarantined_receipts,
+            event.extended_blocks
+        ),
+        (1, 1, 1)
+    );
+    assert!(event.accepted_wall_ms > event.previous_floor_ms);
+    resumed.at(late + Duration::from_secs(61), Duration::from_secs(1));
+    assert!(matches!(
+        store.authenticate_agent(f.credential, [9; 32]).await,
+        Err(StorageError::ClockUnavailable)
+    ));
+    resumed.at(late + Duration::from_secs(1), Duration::from_secs(1));
+
+    assert!(
+        store
+            .authenticate_agent(f.credential, [9; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .authenticate_agent(revoked, [2; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        store.clock_recovery_preview().await,
+        Err(StorageError::Conflict(_))
+    ));
+    let fresh = issue(&store, f.admin, f.principal, [7; 32]).await;
+    let auth = store
+        .authenticate_agent(fresh, [7; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let crate::identity::ProjectAccess::Granted(project_info) = store
+        .authorized_project(auth, f.project, Scope::Write)
+        .await
+        .unwrap()
+    else {
+        panic!("fresh credential should retain the existing grant")
+    };
+    assert_eq!(project_info.write_generation, 1);
+    let mut old_epoch = create(f.project, "unrelated-old-epoch", "sample");
+    old_epoch.write_generation = Some(0);
+    assert!(matches!(
+        store.create_memory(auth, old_epoch).await,
+        Err(StorageError::Conflict(_))
+    ));
+    let mut update = edit(
+        f.project,
+        original.memory_id,
+        original.revision,
+        "prepared-before-recovery",
+        "valid patch",
+    );
+    update.write_generation = Some(0);
+    assert!(matches!(
+        store.update_memory(auth, update).await,
+        Err(StorageError::Conflict(_))
+    ));
+    for key in ["old-key", "prior-purge"] {
+        let mut old = create(f.project, key, "sample");
+        assert!(matches!(
+            store
+                .create_memory(auth, create(f.project, key, "sample"))
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+        old.write_generation = Some(generation);
+        assert!(matches!(
+            store.create_memory(auth, old).await,
+            Err(StorageError::Conflict(_))
+        ));
+    }
+    let mut new = create(f.project, "new-key", "sample");
+    new.write_generation = Some(generation);
+    let committed = store.create_memory(auth, new).await.unwrap();
+    assert_ne!(committed.memory_id, original.memory_id);
+    worker.shutdown().await.unwrap();
 }
