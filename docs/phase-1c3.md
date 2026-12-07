@@ -8,7 +8,7 @@
 - [主线基线 CI 47766295741](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47766295741)：Windows x86_64 Job `146452124026`、Linux x86_64 `146452124205`、macOS ARM64 `146452124052`、cargo-deny / cargo-audit `146452123694` 四个作业 PASS；三平台 Storage 单包检查通过。这些不是本批次构建或测试证据。
 - 开发分支 `codex/phase-1c3-retrieval-lifecycle` 建自上述已验收 main。Dot 云端 Debian 13/Linux x86_64，Rust/Cargo `1.96.0`、宿主 `x86_64-unknown-linux-gnu`；89 个基线 Git blob 与远端逐个核对。在隔离工作副本开发，未使用负责人电脑或现成认证客户端。
 - Claude 原始 `docs/phase-1c2-review.md` 仍未归档；未生成替代原文或 SHA-256。**原报告第 6 节八项完整追踪矩阵仍阻塞**，不以摘要推定任一原始条款已通过。
-- 本批次最终 GitHub SHA、Run 和 Job 以发布后实际证据为准。没有重用上阶段 CI；开发者不批准独立审查门禁。
+- 本批次被测代码提交 `d1c4ea0fce94291186e89dd7255b6c4bf032cf1a`，[分支 push CI 47768228881](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47768228881) **PASS**。本次证据补录仅改本文档，不触发新 CI；下述结果精确对应被测代码提交。未复用 1C.2 CI，且不代表通过独立审查或完整阶段验收。
 
 ## M-1：审计及防重放
 
@@ -36,9 +36,21 @@ StorageWorker 在同一个调度项内形成一个可信 UTC 毫秒样本。进�
 | 批次合成数据验证 | PASS：`cargo test --workspace --locked --offline` 原生 63 项；包括四项新增用例及原有的 HTTP/stdio、崩溃、备份、授权与六类语料回归。增加合成时钟的已提交响应丢失路径断言 |
 | 批次静态与独立包验证 | PASS：`cargo fmt --all -- --check`、锁定 workspace check、锁定 Storage 单包 check、锁定 workspace Clippy (`--all-targets -- -D warnings`) |
 | Linux 环回协议探针 | PASS：Node 24.22.3，`node tests/probe.mjs`，两个 Wire 客户端返回同一个实例 UUID；未使用或登录官方客户端 |
-| 批次 Windows、Linux、macOS 原生及依赖审计 | NOT RUN，待此分支提交触发既有矩阵并读取日志 |
+| 批次 Windows、Linux、macOS 原生及依赖审计 | PASS。Windows x86_64 `146458274520`（64 项）、Linux x86_64 `146458274389`（63 项）、macOS ARM64 `146458274562`（63 项）；三平台原生宿主、Storage 单包检查及下面五项用例均核对为实际运行。cargo-deny / cargo-audit `146458274132` 双 PASS |
 | 原报告第 6 节八项跟踪 | DEFERRED，原文未归档 |
 | 本机 Windows、Arch WSL2 Interop、官方客户端取消、Agent OS 钥匙串、完整路径 TOCTOU、断电、旧备份回退 | NOT RUN / DEFERRED |
 | 真实数据、线上恢复及 Phase 1D | NO-GO |
 
 保留未授权 Low 事项：不可见格式字符/双向文本的安全显示、多语言兼容、patch 缺省/null/替换/清除的协议契约、项目/主体累计资源预算。SQLite 确定的延迟外键失败与 COMMIT 后响应丢失不是同一类，不能将未知结果说成已回滚。Phase 1C.3 余下开发仍待负责人批准和原始报告门禁；独立审查者另行指定。
+
+## 本批次 CI 测试证据
+
+在以上三个 job 的实际日志中，核实下列四项新用例和一项扩展用例均通过：
+
+- `confirmed_expiry_survives_restart_and_untrusted_clock_cannot_change_business_state`
+- `internal_erasure_fixture_retains_only_scoped_replay_block_and_minimal_tombstone`
+- `create_commit_failure_from_deferred_pointer_constraint_rolls_back`
+- `populated_v4_migration_rolls_back_and_then_preserves_history_and_receipts`
+- `committed_receipt_survives_response_timeout_cancellation_and_restart`
+
+协调者另外在原生 Linux x86_64 上执行 `cargo test --locked --offline -p mnemosyne-storage --lib memory::tests:: -- --test-threads=1`，10 项通过。限批到此停止；无 1C.3 合并、无开放生命周期接口。待负责人提供 Claude 原始 Markdown 后再核查原件和八项条件；任何扩大范围仍需负责人批准。
