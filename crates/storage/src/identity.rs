@@ -1,0 +1,410 @@
+use mnemosyne_protocol::{
+    CredentialBackendKind,
+    identity::{
+        AgentId, AgentProject, CredentialId, PrincipalId, ProjectId, ProjectInfo, Scope, SessionId,
+        WorkspaceId, WorkspaceInfo,
+    },
+};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::{StorageError, StorageHandle, migration::now_unix_ms};
+
+#[derive(Clone, Copy)]
+pub struct AuthenticatedAgent {
+    principal_id: PrincipalId,
+    credential_id: CredentialId,
+}
+
+pub enum ProjectAccess {
+    Unauthenticated,
+    Forbidden,
+    Granted(AgentProject),
+}
+
+pub struct WorkspaceBinding {
+    pub canonical_path: String,
+    pub object_key: String,
+    pub environment: String,
+}
+
+fn id(row: &Row<'_>, column: usize) -> rusqlite::Result<Uuid> {
+    let value: String = row.get(column)?;
+    Uuid::parse_str(&value).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(err),
+        )
+    })
+}
+
+fn query_workspace(row: &Row<'_>) -> rusqlite::Result<WorkspaceInfo> {
+    Ok(WorkspaceInfo {
+        workspace_id: WorkspaceId(id(row, 0)?),
+        project_id: ProjectId(id(row, 1)?),
+        canonical_path: row.get(2)?,
+        environment: row.get(3)?,
+    })
+}
+
+fn db(err: rusqlite::Error) -> StorageError {
+    StorageError::from_rusqlite(err)
+}
+
+fn require_record(changed: usize) -> Result<(), StorageError> {
+    if changed == 0 {
+        Err(StorageError::NotFound)
+    } else {
+        Ok(())
+    }
+}
+
+fn audit(
+    tx: &Transaction<'_>,
+    admin: PrincipalId,
+    action: &str,
+    target: Uuid,
+    project: Option<ProjectId>,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT INTO identity_admin_events(occurred_at_ms, actor_id, action, target_id, project_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            now_unix_ms(),
+            admin.0.to_string(),
+            action,
+            target.to_string(),
+            project.map(|p| p.0.to_string())
+        ],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
+fn lookup_workspace(
+    conn: &Connection,
+    location: &WorkspaceBinding,
+) -> Result<Option<WorkspaceInfo>, StorageError> {
+    let found = conn.query_row(
+        "SELECT workspace_id, project_id, canonical_path, environment, object_key
+         FROM identity_workspaces WHERE environment = ?1 AND (canonical_path = ?2 OR object_key = ?3)
+         ORDER BY (object_key = ?3) ASC LIMIT 1",
+        params![location.environment, location.canonical_path, location.object_key],
+        |row| Ok((query_workspace(row)?, row.get::<_, String>(4)?)),
+    ).optional().map_err(db)?;
+    match found {
+        Some((_, key)) if key != location.object_key => Err(StorageError::Conflict(
+            "workspace path now names a different directory; unbind it before registration"
+                .to_owned(),
+        )),
+        _ => Ok(found.map(|(workspace, _)| workspace)),
+    }
+}
+
+impl StorageHandle {
+    pub async fn initialize_admin_principal(&self) -> Result<PrincipalId, StorageError> {
+        self.write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO identity_principals(principal_id, kind, created_at_ms)
+                 VALUES (?1, 'admin', ?2) ON CONFLICT(kind) WHERE kind = 'admin' DO NOTHING",
+                params![Uuid::new_v4().to_string(), now_unix_ms()],
+            )
+            .map_err(db)?;
+            tx.query_row(
+                "SELECT principal_id FROM identity_principals WHERE kind = 'admin'",
+                [],
+                |row| id(row, 0).map(PrincipalId),
+            )
+            .map_err(db)
+        })
+        .await
+    }
+
+    pub async fn create_project(
+        &self,
+        admin: PrincipalId,
+        name: String,
+    ) -> Result<ProjectInfo, StorageError> {
+        let name = name.trim().to_owned();
+        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            return Err(StorageError::InvalidArgument(
+                "invalid project name".to_owned(),
+            ));
+        }
+        self.write_tx(move |tx| {
+            let project_id = ProjectId(Uuid::new_v4());
+            tx.execute(
+                "INSERT INTO identity_projects VALUES (?1, ?2, ?3)",
+                params![project_id.0.to_string(), name, now_unix_ms()],
+            )
+            .map_err(db)?;
+            audit(tx, admin, "create_project", project_id.0, Some(project_id))?;
+            Ok(ProjectInfo { project_id, name })
+        })
+        .await
+    }
+
+    pub async fn get_project(&self, project_id: ProjectId) -> Result<ProjectInfo, StorageError> {
+        self.read(move |conn| {
+            conn.query_row(
+                "SELECT name FROM identity_projects WHERE project_id = ?1",
+                [project_id.0.to_string()],
+                |row| {
+                    Ok(ProjectInfo {
+                        project_id,
+                        name: row.get(0)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db)?
+            .ok_or(StorageError::NotFound)
+        })
+        .await
+    }
+
+    pub async fn register_workspace(
+        &self,
+        admin: PrincipalId,
+        project_id: ProjectId,
+        location: WorkspaceBinding,
+    ) -> Result<WorkspaceInfo, StorageError> {
+        self.write_tx(move |tx| {
+            let other_project: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identity_workspaces
+                 WHERE project_id <> ?1 AND (canonical_path = ?2 OR object_key = ?3))",
+                params![project_id.0.to_string(), location.canonical_path, location.object_key],
+                |row| row.get(0),
+            ).map_err(db)?;
+            if other_project {
+                return Err(StorageError::Conflict("workspace already belongs to another project".to_owned()));
+            }
+            if let Some(existing) = lookup_workspace(tx, &location)? {
+                return Ok(existing);
+            }
+            let workspace_id = WorkspaceId(Uuid::new_v4());
+            require_record(tx.execute(
+                "INSERT INTO identity_workspaces(workspace_id, project_id, canonical_path, object_key, environment)
+                 SELECT ?1, project_id, ?3, ?4, ?5 FROM identity_projects WHERE project_id = ?2",
+                params![workspace_id.0.to_string(), project_id.0.to_string(), location.canonical_path, location.object_key, location.environment],
+            ).map_err(db)?)?;
+            audit(tx, admin, "bind_workspace", workspace_id.0, Some(project_id))?;
+            Ok(WorkspaceInfo { workspace_id, project_id, canonical_path: location.canonical_path, environment: location.environment })
+        }).await
+    }
+
+    pub async fn lookup_workspace(
+        &self,
+        location: WorkspaceBinding,
+    ) -> Result<WorkspaceInfo, StorageError> {
+        self.read(move |conn| lookup_workspace(conn, &location)?.ok_or(StorageError::NotFound))
+            .await
+    }
+
+    pub async fn unbind_workspace(
+        &self,
+        admin: PrincipalId,
+        workspace_id: WorkspaceId,
+    ) -> Result<(), StorageError> {
+        self.write_tx(move |tx| {
+            let project = tx
+                .query_row(
+                    "DELETE FROM identity_workspaces WHERE workspace_id = ?1 RETURNING project_id",
+                    [workspace_id.0.to_string()],
+                    |row| id(row, 0).map(ProjectId),
+                )
+                .optional()
+                .map_err(db)?
+                .ok_or(StorageError::NotFound)?;
+            audit(tx, admin, "unbind_workspace", workspace_id.0, Some(project))
+        })
+        .await
+    }
+
+    pub async fn create_agent(
+        &self,
+        admin: PrincipalId,
+    ) -> Result<(PrincipalId, AgentId), StorageError> {
+        self.write_tx(move |tx| {
+            let principal = PrincipalId(Uuid::new_v4());
+            let agent = AgentId(Uuid::new_v4());
+            tx.execute(
+                "INSERT INTO identity_principals VALUES (?1, 'agent', ?2)",
+                params![principal.0.to_string(), now_unix_ms()],
+            )
+            .map_err(db)?;
+            tx.execute(
+                "INSERT INTO identity_agents(principal_id, agent_id) VALUES (?1, ?2)",
+                params![principal.0.to_string(), agent.0.to_string()],
+            )
+            .map_err(db)?;
+            audit(tx, admin, "create_agent", principal.0, None)?;
+            Ok((principal, agent))
+        })
+        .await
+    }
+
+    pub async fn record_agent_credential(
+        &self,
+        admin: PrincipalId,
+        principal: PrincipalId,
+        credential: CredentialId,
+        verifier: [u8; 32],
+        backend: CredentialBackendKind,
+        ttl_seconds: u32,
+    ) -> Result<i64, StorageError> {
+        let backend = match backend {
+            CredentialBackendKind::OsKeyring => "os_keyring",
+            CredentialBackendKind::ProtectedSecretFile => "protected_file",
+            CredentialBackendKind::EnvOverride => {
+                return Err(StorageError::InvalidArgument(
+                    "invalid agent backend".to_owned(),
+                ));
+            }
+        };
+        self.write_tx(move |tx| {
+            let issued = now_unix_ms();
+            let expires = issued + i64::from(ttl_seconds) * 1000;
+            require_record(tx.execute(
+                "INSERT INTO identity_agent_credentials(credential_id, principal_id, verifier, backend, issued_at_ms, expires_at_ms)
+                 SELECT ?1, principal_id, ?3, ?4, ?5, ?6 FROM identity_agents WHERE principal_id = ?2",
+                params![credential.0.to_string(), principal.0.to_string(), verifier.as_slice(), backend, issued, expires],
+            ).map_err(db)?)?;
+            audit(tx, admin, "issue_credential", credential.0, None)?;
+            Ok(expires)
+        }).await
+    }
+
+    pub async fn revoke_agent_credential(
+        &self,
+        admin: PrincipalId,
+        credential: CredentialId,
+    ) -> Result<CredentialBackendKind, StorageError> {
+        self.write_tx(move |tx| {
+            let changed = tx.execute(
+                "UPDATE identity_agent_credentials SET revoked_at_ms = ?2 WHERE credential_id = ?1 AND revoked_at_ms IS NULL",
+                params![credential.0.to_string(), now_unix_ms()],
+            ).map_err(db)?;
+            let backend: String = tx.query_row(
+                "SELECT backend FROM identity_agent_credentials WHERE credential_id = ?1",
+                [credential.0.to_string()], |row| row.get(0),
+            ).optional().map_err(db)?.ok_or(StorageError::NotFound)?;
+            if changed != 0 {
+                audit(tx, admin, "revoke_credential", credential.0, None)?;
+            }
+            match backend.as_str() {
+                "os_keyring" => Ok(CredentialBackendKind::OsKeyring),
+                "protected_file" => Ok(CredentialBackendKind::ProtectedSecretFile),
+                _ => Err(StorageError::IntegrityFailure("unknown agent backend".to_owned())),
+            }
+        }).await
+    }
+
+    pub async fn set_project_grant(
+        &self,
+        admin: PrincipalId,
+        principal: PrincipalId,
+        project: ProjectId,
+        scope: Option<Scope>,
+    ) -> Result<Option<SessionId>, StorageError> {
+        self.write_tx(move |tx| {
+            let principal_text = principal.0.to_string();
+            let project_text = project.0.to_string();
+            if let Some(scope) = scope {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM identity_agents WHERE principal_id = ?1)
+                        AND EXISTS(SELECT 1 FROM identity_projects WHERE project_id = ?2)",
+                    params![principal_text, project_text], |row| row.get(0),
+                ).map_err(db)?;
+                if !exists {
+                    return Err(StorageError::NotFound);
+                }
+                let changed = tx.execute(
+                    "INSERT INTO identity_project_grants VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(principal_id, project_id) DO UPDATE SET scope = excluded.scope
+                     WHERE scope <> excluded.scope",
+                    params![principal_text, project_text, scope.as_str(), Uuid::new_v4().to_string()],
+                ).map_err(db)?;
+                if changed != 0 {
+                    let action = match scope { Scope::Read => "grant_read", Scope::Write => "grant_write" };
+                    audit(tx, admin, action, principal.0, Some(project))?;
+                }
+                tx.query_row(
+                    "SELECT session_id FROM identity_project_grants WHERE principal_id = ?1 AND project_id = ?2",
+                    params![principal_text, project_text], |row| id(row, 0).map(|id| Some(SessionId(id))),
+                ).map_err(db)
+            } else {
+                let changed = tx.execute(
+                    "DELETE FROM identity_project_grants WHERE principal_id = ?1 AND project_id = ?2",
+                    params![principal_text, project_text],
+                ).map_err(db)?;
+                if changed != 0 {
+                    audit(tx, admin, "remove_grant", principal.0, Some(project))?;
+                }
+                Ok(None)
+            }
+        }).await
+    }
+
+    pub async fn authenticate_agent(
+        &self,
+        credential_id: CredentialId,
+        verifier: [u8; 32],
+    ) -> Result<Option<AuthenticatedAgent>, StorageError> {
+        self.read(move |conn| {
+            let record = conn
+                .query_row(
+                    "SELECT principal_id, verifier FROM identity_agent_credentials
+                 WHERE credential_id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2",
+                    params![credential_id.0.to_string(), now_unix_ms()],
+                    |row| Ok((PrincipalId(id(row, 0)?), row.get::<_, [u8; 32]>(1)?)),
+                )
+                .optional()
+                .map_err(db)?;
+            Ok(record
+                .filter(|(_, stored)| bool::from(stored.ct_eq(&verifier)))
+                .map(|(principal_id, _)| AuthenticatedAgent {
+                    principal_id,
+                    credential_id,
+                }))
+        })
+        .await
+    }
+
+    /// Credential liveness, grant, scope and project data share one SQLite statement.
+    /// This is the authorization point, ordered with revocations and grant edits on the worker.
+    pub async fn authorized_project(
+        &self,
+        agent: AuthenticatedAgent,
+        project_id: ProjectId,
+        required: Scope,
+    ) -> Result<ProjectAccess, StorageError> {
+        self.read(move |conn| {
+            let record = conn.query_row(
+                "SELECT p.name, a.agent_id, g.session_id, g.scope
+                 FROM identity_agent_credentials c JOIN identity_agents a ON a.principal_id = c.principal_id
+                 LEFT JOIN identity_project_grants g ON g.principal_id = c.principal_id
+                    AND g.project_id = ?3 AND (?4 = 'read' OR g.scope = 'write')
+                 LEFT JOIN identity_projects p ON p.project_id = g.project_id
+                 WHERE c.credential_id = ?1 AND c.principal_id = ?2 AND c.revoked_at_ms IS NULL AND c.expires_at_ms > ?5",
+                params![agent.credential_id.0.to_string(), agent.principal_id.0.to_string(), project_id.0.to_string(), required.as_str(), now_unix_ms()],
+                |row| {
+                    let Some(name) = row.get::<_, Option<String>>(0)? else {
+                        return Ok(ProjectAccess::Forbidden);
+                    };
+                    let scope: String = row.get(3)?;
+                    Ok(ProjectAccess::Granted(AgentProject {
+                        project: ProjectInfo { project_id, name },
+                        principal_id: agent.principal_id,
+                        agent_id: AgentId(id(row, 1)?),
+                        session_id: SessionId(id(row, 2)?),
+                        scope: if scope == "write" { Scope::Write } else { Scope::Read },
+                    }))
+                },
+            ).optional().map_err(db)?;
+            Ok(record.unwrap_or(ProjectAccess::Unauthenticated))
+        }).await
+    }
+}

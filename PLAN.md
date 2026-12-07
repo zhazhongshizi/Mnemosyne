@@ -1,7 +1,8 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
 > 版本：v0.2 / 阶段路线更新 · 2026-12-06  
-> 状态：全部七份架构决策（[ADR-001～ADR-007](docs/adr/README.md)）均已正式批准（`accepted`），其中 [ADR-003](docs/adr/003-storage.md) 已随 [Phase 1A 验收](docs/phase-1a.md) 正式锁定 `rusqlite 0.43` + `bundled` SQLite `3.54.1` 与 `FTS5 trigram` 混合回退选型；Phase 0、1A、1B 和 1B.1 已完成基础设施验收；最终基线 `5d0f8e89112ac5911ec1acb139a70fa06bd90c48`（[CI Run 47652103014](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47652103014)，三平台原生及依赖审计 4/4 通过）。据负责人转达的 Astra 最终增量复核，Phase 1C 合成数据开发为 CONDITIONAL GO，待负责人明确启动；真实记忆数据仍为 NO-GO。后续阶段均为计划，不代表功能已实现。  
+> 状态：七份 [ADR](docs/adr/README.md) 均已批准，Phase 0 至 1C.1 已验收。负责人依据 [Phase 1C.1 独立复核](docs/phase-1c1-review.md)批准合并，并批准 Phase 1C.2 在可信本机目录使用合成数据。真实记忆数据与线上恢复仍为 NO-GO。
+>
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
 ## 1. 项目定义
@@ -283,7 +284,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 4：多 Agent 协作 | task/message API、租约、适配器、官方 Headless/ACP/App Server、隔离 worktree、取消 | 一条可复现跨厂商委派与审查；崩溃、重复投递、租约失效、超时、取消、不支持能力均有测试；无自动未授权合并；核心记忆独立于适配器 |
 | 5：管理与发行 | 可选 Tauri、诊断、安装/升级/卸载、签名、发布包与文档 | Tier 1 真机安装、升级、保留数据/卸载测试；CLI 与 GUI 权限一致；明确列出 Tier 2 未验证项 |
 
-### 11.0 Phase 1 子阶段执行路线（2026-12-06 更新）
+### 11.0 Phase 1 子阶段执行路线（2026-12-07 更新）
 
 本节细化原 Phase 1 范围与门禁，不新增 Phase 2–5 功能，不变更已批准 ADR。阶段结束须记录实际测试、被测提交 SHA、CI Run/Job ID、PASS / FAIL / NOT RUN / DEFERRED 和剩余风险；独立复核优先审查上次基线后的增量。不得自行跨越负责人审批门禁。
 
@@ -291,16 +292,16 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 |---|---|---|
 | 1A · Storage Feasibility | 已验收 | [存储与六类语料检索验证](docs/phase-1a.md)；锁定 ADR-003 选型 |
 | 1B · Daemon & Transport | 已验收（可信本机基础设施） | [Daemon、PAL、认证、stdio 薄桥与 WSL2 Interop](docs/phase-1b.md) |
-| 1B.1 · Infrastructure Hardening | 已验收 | [实施与验收记录](docs/phase-1b-hardening.md)、[原始独立审查](docs/phase-1b-review.md)；最终基线 `5d0f8e8`，[CI Run 47652103014](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47652103014) 4/4 通过；最终增量审查由负责人转达，报告尚待纳入版本管理 |
-| 1C.1 · Identity & Authorization | 待启动（合成数据 CONDITIONAL GO） | 项目/工作区、主体、凭据、项目授权与越权测试；独立权限复核通过后方可进入 1C.2 |
-| 1C.2 · Memory Transactions | 计划 | 记忆 CRUD、修订、CAS、幂等、事务及审计；并发、故障与重启一致性验证通过 |
+| 1B.1 · Infrastructure Hardening | 已验收 | [实施与验收记录](docs/phase-1b-hardening.md)、[原始独立审查](docs/phase-1b-review.md)、[Astra 最终增量复核原文](docs/phase-1b-hardening-review.md)；最终基线 `5d0f8e8`，[CI Run 47652103014](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47652103014) 4/4 通过 |
+| 1C.1 · Identity & Authorization | 已验收 | [身份与授权验证](docs/phase-1c1.md)与[Astra 独立复核原文](docs/phase-1c1-review.md) |
+| 1C.2 · Memory Transactions | 已批准使用合成数据 | 记忆写入和读取、修订、CAS、幂等、事务及审计。并发、故障与重启一致性验证后进行独立复核 |
 | 1C.3 · Retrieval & Memory Lifecycle | 计划 | 项目隔离检索、证据可信边界、归档、软删除与管理级 Purge；负向测试与资源预算通过 |
 | 1D · Dual-client Integration | 计划 | 两个官方客户端使用不同普通 Agent 凭据，在隔离合成项目中双向读写、手动 checkpoint、跨会话交接、重启恢复与取消验收 |
 | 1E · Security Acceptance & Self-hosting | 计划 | 独立安全与数据一致性复核、真实数据门禁审定、经负责人授权后以 Mnemosyne 辅助自身开发；门禁未通过只能使用合成数据 |
 
 #### Phase 1B.1 收尾与未关闭风险
 
-Astra 最终复核范围为 `fd14b7a → 5d0f8e8`。据负责人转达：macOS 备份规范路径修复（保留 NOFOLLOW）、撤销唯一管理凭据后的真实 CLI 优雅停机与再次启动、Storage 单包三平台构建均 VERIFIED；损坏端点恢复为 PARTIAL、不阻塞合成数据开发。损坏记录仍可解析出不兼容协议主版本时，可能隔离后继续启动而非按契约拒绝；在 1C.1 开始时核实源码、最小修复并增加回归，不重开全量加固阶段。保留原始审查与加固报告；本地 `docs/phase-1b-hardening-review.md` 在下一次开发时检查并按原文纳入 Git，缺失则记录，不伪造证据。
+Astra 最终复核覆盖 `fd14b7a → 5d0f8e8`。Phase 1C.1 修复其记录的混合端点状态。可辨认的不兼容控制协议主版本会拒绝启动并保留原文件，即使其他字段已损坏。见[复核原文](docs/phase-1b-hardening-review.md)与[回归记录](docs/phase-1c1.md)。
 
 M1b 完整路径 TOCTOU、真实官方客户端取消、断电恢复及其他未验文件系统组合仍未验证；不得将原生 CI、进程强杀、合成对端取消或路径转换当作这些风险已解决的证据。接入真实数据前遵守[安全准入契约](docs/security.md#phase-1c-准入契约)。
 
@@ -394,4 +395,4 @@ Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认�
 
 项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
 
-以上首次开发任务为历史基线。当前 Phase 0 至 1B.1 已验收；下一步为第 11.0 节 Phase 1C.1，待负责人明确批准后，仅使用合成数据启动。真实数据接入仍为 NO-GO。
+以上首次开发任务为历史基线。Phase 1C.1 独立复核和负责人批准已完成。Phase 1C.2 在单独开发分支上仅使用合成数据，完成后停在独立复核门禁。

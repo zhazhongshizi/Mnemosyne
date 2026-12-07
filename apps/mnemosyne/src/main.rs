@@ -21,6 +21,10 @@ use mnemosyne_platform::{
 };
 use mnemosyne_protocol::{CONTROL_PROTOCOL_VERSION, ControlAckResponse};
 use serde::Serialize;
+use uuid::Uuid;
+
+mod identity_cli;
+use identity_cli::IdentityAction;
 
 const DEFAULT_STOP_WAIT_MS: u64 = 3000;
 
@@ -101,8 +105,23 @@ enum Commands {
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Manage projects, workspace bindings and Agent access as the local administrator.
+    Identity {
+        #[command(subcommand)]
+        action: IdentityAction,
+    },
     /// Run the stateless MCP stdio thin bridge connecting stdin/stdout to the local daemon.
     Mcp {
+        /// Public selector returned by identity issue-credential.
+        #[arg(
+            long,
+            required_unless_present = "admin_probe",
+            conflicts_with = "admin_probe"
+        )]
+        agent_credential: Option<Uuid>,
+        /// Explicit privileged diagnostics; for trusted local test operators only.
+        #[arg(long)]
+        admin_probe: bool,
         #[arg(long, default_value_t = 500)]
         connect_timeout_ms: u64,
         #[arg(long, default_value_t = 10000)]
@@ -230,6 +249,8 @@ async fn run(cli: Cli) -> ExitCode {
         Commands::Mcp {
             connect_timeout_ms,
             request_timeout_ms,
+            agent_credential,
+            admin_probe,
         } => {
             // CRITICAL (Phase 1B §5): `mnemosyne mcp` must NEVER emit non-protocol text on stdout.
             let paths = match resolve_and_prepare_paths(
@@ -242,7 +263,15 @@ async fn run(cli: Cli) -> ExitCode {
                     return exit_code_for_platform(&err);
                 }
             };
-            let mut cfg = StdioBridgeConfig::new(paths, policy);
+            let mut cfg = match (agent_credential, admin_probe) {
+                (Some(id), false) => StdioBridgeConfig::agent(
+                    paths,
+                    policy,
+                    mnemosyne_protocol::identity::CredentialId(id),
+                ),
+                (None, true) => StdioBridgeConfig::admin_probe(paths, policy),
+                _ => return ExitCode::FAILURE,
+            };
             cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(50));
             cfg.request_timeout = Duration::from_millis(request_timeout_ms.max(100));
             if let Err(err) = run_stdio_bridge(cfg).await {
@@ -250,6 +279,32 @@ async fn run(cli: Cli) -> ExitCode {
                 return ExitCode::from(1);
             }
             ExitCode::SUCCESS
+        }
+
+        Commands::Identity { action } => {
+            let paths = match resolve_and_prepare_paths(
+                cli.data_dir.as_deref(),
+                cli.runtime_dir.as_deref(),
+            ) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    eprintln!("mnemosyne identity: {err}");
+                    return exit_code_for_platform(&err);
+                }
+            };
+            match ControlClient::new(paths, policy)
+                .identity(&action.into())
+                .await
+            {
+                Ok(result) => {
+                    print_output(cli.json, &result, &result.to_string());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("mnemosyne identity: {err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
 
         Commands::Daemon {

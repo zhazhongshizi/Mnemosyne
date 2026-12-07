@@ -6,7 +6,7 @@ use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, PlatformError, ResolvedPaths, SecretToken,
     read_endpoint_checked,
 };
-use mnemosyne_protocol::EndpointMetadata;
+use mnemosyne_protocol::{EndpointMetadata, identity::CredentialId};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
@@ -25,7 +25,8 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct StdioBridgeConfig {
     pub paths: ResolvedPaths,
-    pub credential_policy: CredentialPolicy,
+    credential_policy: CredentialPolicy,
+    agent_credential: Option<CredentialId>,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub max_frame_bytes: usize,
@@ -34,16 +35,29 @@ pub struct StdioBridgeConfig {
 }
 
 impl StdioBridgeConfig {
-    pub fn new(paths: ResolvedPaths, credential_policy: CredentialPolicy) -> Self {
+    fn new(
+        paths: ResolvedPaths,
+        credential_policy: CredentialPolicy,
+        agent_credential: Option<CredentialId>,
+    ) -> Self {
         Self {
             paths,
             credential_policy,
+            agent_credential,
             connect_timeout: Duration::from_millis(500),
             request_timeout: Duration::from_secs(10),
             max_frame_bytes: 32 * 1024,
             max_reconnect_attempts: 5,
             base_backoff: Duration::from_millis(40),
         }
+    }
+
+    pub fn admin_probe(paths: ResolvedPaths, policy: CredentialPolicy) -> Self {
+        Self::new(paths, policy, None)
+    }
+
+    pub fn agent(paths: ResolvedPaths, policy: CredentialPolicy, id: CredentialId) -> Self {
+        Self::new(paths, policy, Some(id))
     }
 }
 
@@ -222,7 +236,10 @@ where
     };
 
     let process = async {
-        let credentials = CredentialManager::new(&config.paths, config.credential_policy);
+        let credentials = match config.agent_credential {
+            Some(id) => CredentialManager::for_agent(&config.paths, config.credential_policy, id),
+            None => CredentialManager::new(&config.paths, config.credential_policy),
+        };
         let cache = Arc::new(Mutex::new(UpstreamSessionCache::new()));
         let mut frames = FrameReader {
             reader: BufReader::new(reader),
@@ -374,12 +391,15 @@ fn refresh_discovery_and_token(
     cache: &mut UpstreamSessionCache,
 ) -> Result<(EndpointMetadata, Arc<SecretToken>), PlatformError> {
     let endpoint = read_endpoint_checked(&config.paths)?;
-    if endpoint.credential_revoked {
+    if endpoint.credential_revoked && config.agent_credential.is_none() {
         return Err(PlatformError::CredentialNotFound(
             "daemon credential is revoked".to_owned(),
         ));
     }
-    let (token, _) = credentials.load(Some(endpoint.credential_backend))?;
+    let token = match config.agent_credential {
+        Some(id) => credentials.load_agent(id)?,
+        None => credentials.load(Some(endpoint.credential_backend))?.0,
+    };
     let token = Arc::new(token);
     if cache
         .endpoint

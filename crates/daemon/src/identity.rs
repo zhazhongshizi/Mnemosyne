@@ -1,0 +1,269 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicU16, Ordering},
+};
+
+use axum::{
+    Json,
+    extract::{Extension, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use mnemosyne_platform::{
+    CredentialManager, SecretToken, credentials::agent_credential_id,
+    workspace::canonical_workspace,
+};
+use mnemosyne_protocol::{
+    ErrorCode,
+    identity::{AdminIdentityRequest, WorkspaceLocation},
+};
+use mnemosyne_storage::{
+    StorageError,
+    identity::{AuthenticatedAgent, WorkspaceBinding},
+};
+use serde_json::{Value, json};
+
+use crate::{
+    AuthenticatedGeneration, DaemonError, SharedDaemonState, json_error_response, management_busy,
+    stale_management_request,
+};
+
+#[derive(Clone)]
+pub(crate) struct McpAuth {
+    pub agent: Option<AuthenticatedAgent>,
+    status: Arc<AtomicU16>,
+}
+
+impl McpAuth {
+    pub fn new(agent: Option<AuthenticatedAgent>) -> Self {
+        Self {
+            agent,
+            status: Arc::new(AtomicU16::new(0)),
+        }
+    }
+
+    pub fn reject(&self, status: StatusCode) {
+        self.status.store(status.as_u16(), Ordering::Release);
+    }
+
+    pub fn rejection(&self) -> Option<StatusCode> {
+        StatusCode::from_u16(self.status.load(Ordering::Acquire)).ok()
+    }
+}
+
+pub(crate) fn storage_error(error: StorageError) -> Response {
+    let code = DaemonError::Storage(error).code();
+    let (status, message) = match code {
+        ErrorCode::InvalidArgument => (StatusCode::BAD_REQUEST, "invalid identity argument"),
+        ErrorCode::NotFound => (StatusCode::NOT_FOUND, "identity record does not exist"),
+        ErrorCode::Conflict => (
+            StatusCode::CONFLICT,
+            "identity or workspace binding conflicts with existing state",
+        ),
+        ErrorCode::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "storage queue is full"),
+        ErrorCode::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity storage temporarily unavailable",
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "identity storage operation failed",
+        ),
+    };
+    json_error_response(status, code, message)
+}
+
+pub(crate) async fn admin_identity(
+    State(state): State<Arc<SharedDaemonState>>,
+    Extension(generation): Extension<AuthenticatedGeneration>,
+    Json(request): Json<AdminIdentityRequest>,
+) -> Response {
+    let Ok(operation) = state.management.clone().try_lock_owned() else {
+        return management_busy();
+    };
+    if state.management_backend(generation).is_none() {
+        return stale_management_request();
+    }
+    match tokio::spawn(async move {
+        let _operation = operation;
+        match execute_admin(&state, request).await {
+            Ok(value) => Json(value).into_response(),
+            Err(AdminError::Storage(err)) => storage_error(err),
+            Err(AdminError::Rejected(status, code, message)) => {
+                json_error_response(status, code, message)
+            }
+        }
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "identity operation interrupted; outcome unknown",
+        ),
+    }
+}
+
+enum AdminError {
+    Storage(StorageError),
+    Rejected(StatusCode, ErrorCode, &'static str),
+}
+
+impl From<StorageError> for AdminError {
+    fn from(value: StorageError) -> Self {
+        Self::Storage(value)
+    }
+}
+
+async fn normalize(location: WorkspaceLocation) -> Result<WorkspaceBinding, AdminError> {
+    let result = tokio::task::spawn_blocking(move || canonical_workspace(&location))
+        .await
+        .map_err(|_| {
+            AdminError::Rejected(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "workspace validation interrupted",
+            )
+        })?;
+    let path = result.map_err(|_| {
+        AdminError::Rejected(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidArgument,
+            "workspace must be an existing trusted local directory or an explicit mounted WSL path",
+        )
+    })?;
+    Ok(WorkspaceBinding {
+        canonical_path: path.path,
+        object_key: path.object_key,
+        environment: path.environment,
+    })
+}
+
+async fn execute_admin(
+    state: &SharedDaemonState,
+    request: AdminIdentityRequest,
+) -> Result<Value, AdminError> {
+    let storage = &state.storage_handle;
+    let admin = state.admin_principal;
+    let response = match request {
+        AdminIdentityRequest::CreateProject { name } => {
+            json!(storage.create_project(admin, name).await?)
+        }
+        AdminIdentityRequest::GetProject { project_id } => {
+            json!(storage.get_project(project_id).await?)
+        }
+        AdminIdentityRequest::RegisterWorkspace {
+            project_id,
+            location,
+        } => json!(
+            storage
+                .register_workspace(admin, project_id, normalize(location).await?)
+                .await?
+        ),
+        AdminIdentityRequest::LookupWorkspace { location } => {
+            json!(storage.lookup_workspace(normalize(location).await?).await?)
+        }
+        AdminIdentityRequest::UnbindWorkspace { workspace_id } => {
+            storage.unbind_workspace(admin, workspace_id).await?;
+            json!({"workspace_id": workspace_id, "status": "unbound"})
+        }
+        AdminIdentityRequest::CreateAgent => {
+            let (principal_id, agent_id) = storage.create_agent(admin).await?;
+            json!({"principal_id": principal_id, "agent_id": agent_id})
+        }
+        AdminIdentityRequest::IssueCredential {
+            principal_id,
+            ttl_seconds,
+        } => {
+            if !(1..=2_592_000).contains(&ttl_seconds) {
+                return Err(AdminError::Rejected(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::InvalidArgument,
+                    "agent credential lifetime must be between 1 second and 30 days",
+                ));
+            }
+            let token = SecretToken::generate_agent()
+                .map_err(|_| credential_error("agent credential generation failed"))?;
+            let verifier = token.agent_verifier();
+            let credential_id = agent_credential_id(&verifier);
+            let delivery = CredentialManager::for_agent(
+                &state.paths,
+                state.credentials.policy(),
+                credential_id,
+            );
+            let (delivery, backend) = tokio::task::spawn_blocking(move || {
+                delivery
+                    .store_agent(&token)
+                    .map(|backend| (delivery, backend))
+            })
+            .await
+            .map_err(|_| credential_error("agent credential delivery interrupted"))?
+            .map_err(|_| credential_error("agent credential delivery failed"))?;
+            let result = storage
+                .record_agent_credential(
+                    admin,
+                    principal_id,
+                    credential_id,
+                    verifier,
+                    backend,
+                    ttl_seconds,
+                )
+                .await;
+            match result {
+                Ok(expires_at_ms) => {
+                    json!({"credential_id": credential_id, "principal_id": principal_id, "credential_backend": backend, "expires_at_ms": expires_at_ms})
+                }
+                Err(err) => {
+                    if !matches!(
+                        tokio::task::spawn_blocking(move || delivery.revoke(backend)).await,
+                        Ok(Ok(()))
+                    ) {
+                        return Err(credential_error(
+                            "issuance failed and local secret cleanup did not complete",
+                        ));
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+        AdminIdentityRequest::RevokeCredential { credential_id } => {
+            let backend = storage
+                .revoke_agent_credential(admin, credential_id)
+                .await?;
+            let delivery = CredentialManager::for_agent(
+                &state.paths,
+                state.credentials.policy(),
+                credential_id,
+            );
+            if !matches!(
+                tokio::task::spawn_blocking(move || delivery.revoke(backend)).await,
+                Ok(Ok(()))
+            ) {
+                return Err(credential_error(
+                    "agent credential revoked; local secret cleanup did not complete",
+                ));
+            }
+            json!({"credential_id": credential_id, "status": "revoked"})
+        }
+        AdminIdentityRequest::SetGrant {
+            principal_id,
+            project_id,
+            scope,
+        } => {
+            let session_id = storage
+                .set_project_grant(admin, principal_id, project_id, scope)
+                .await?;
+            json!({"principal_id": principal_id, "project_id": project_id, "scope": scope, "session_id": session_id})
+        }
+    };
+    Ok(response)
+}
+
+fn credential_error(message: &'static str) -> AdminError {
+    AdminError::Rejected(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        ErrorCode::Internal,
+        message,
+    )
+}

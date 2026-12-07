@@ -12,6 +12,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod identity;
+
 /// Current schema version for `<runtime_dir>/endpoint.json` discovery metadata.
 pub const ENDPOINT_SCHEMA_VERSION: u32 = 2;
 
@@ -19,10 +21,10 @@ pub const ENDPOINT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_PROTOCOL_MAJOR: u32 = 1;
 
 /// Current minor version of Mnemosyne's internal control & discovery protocol.
-pub const CONTROL_PROTOCOL_MINOR: u32 = 0;
+pub const CONTROL_PROTOCOL_MINOR: u32 = 1;
 
 /// Canonical `"major.minor"` string of Mnemosyne's internal control protocol.
-pub const CONTROL_PROTOCOL_VERSION: &str = "1.0";
+pub const CONTROL_PROTOCOL_VERSION: &str = "1.1";
 
 /// Default MCP Streamable HTTP mount path.
 pub const DEFAULT_MCP_PATH: &str = "/mcp";
@@ -335,7 +337,8 @@ mod tests {
 
     #[test]
     fn version_compatibility_allows_minor_drift_and_rejects_major_mismatch() {
-        let exact = check_version_compatibility("1.0").expect("1.0 valid");
+        let exact =
+            check_version_compatibility(CONTROL_PROTOCOL_VERSION).expect("local version valid");
         assert!(exact.exact_match);
 
         let newer_minor = check_version_compatibility("1.4").expect("1.4 compatible");

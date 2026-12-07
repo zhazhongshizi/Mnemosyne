@@ -24,7 +24,7 @@ pub struct MigrationReport {
     pub applied_versions: Vec<u32>,
 }
 
-/// Minimal Phase 1B daemon lifecycle bootstrap schema (no Phase 1C CRUD tables).
+/// Daemon lifecycle and identity migrations. Memory tables are deferred.
 pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -43,6 +43,11 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "identify_daemon_database",
         sql: "PRAGMA application_id = 0x4d4e454d;",
+    },
+    Migration {
+        version: 3,
+        name: "create_identity_and_authorization",
+        sql: include_str!("identity_v3.sql"),
     },
 ];
 
@@ -133,7 +138,7 @@ fn validate_migration_slice(migrations: &[Migration]) -> Result<u32, StorageErro
     Ok(migrations.last().map_or(0, |m| m.version))
 }
 
-fn now_unix_ms() -> i64 {
+pub(crate) fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

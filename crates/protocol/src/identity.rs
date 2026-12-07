@@ -1,0 +1,110 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+macro_rules! uuid_id {
+    ($($name:ident),+ $(,)?) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub Uuid);
+    )+};
+}
+
+uuid_id!(
+    ProjectId,
+    WorkspaceId,
+    PrincipalId,
+    AgentId,
+    SessionId,
+    CredentialId,
+    MemoryId
+);
+
+/// Starts at 1 for each memory and advances strictly on each committed revision.
+pub type Revision = std::num::NonZeroU64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    Read,
+    Write,
+}
+
+impl Scope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceLocation {
+    pub path: String,
+    pub wsl: Option<WslMount>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WslMount {
+    pub distro: String,
+    pub mount_root: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdminIdentityRequest {
+    CreateProject {
+        name: String,
+    },
+    GetProject {
+        project_id: ProjectId,
+    },
+    RegisterWorkspace {
+        project_id: ProjectId,
+        location: WorkspaceLocation,
+    },
+    LookupWorkspace {
+        location: WorkspaceLocation,
+    },
+    UnbindWorkspace {
+        workspace_id: WorkspaceId,
+    },
+    CreateAgent,
+    IssueCredential {
+        principal_id: PrincipalId,
+        ttl_seconds: u32,
+    },
+    RevokeCredential {
+        credential_id: CredentialId,
+    },
+    SetGrant {
+        principal_id: PrincipalId,
+        project_id: ProjectId,
+        scope: Option<Scope>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub project_id: ProjectId,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub workspace_id: WorkspaceId,
+    pub project_id: ProjectId,
+    pub canonical_path: String,
+    pub environment: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentProject {
+    pub project: ProjectInfo,
+    pub principal_id: PrincipalId,
+    pub agent_id: AgentId,
+    pub session_id: SessionId,
+    pub scope: Scope,
+}

@@ -20,6 +20,7 @@ impl DaemonError {
             Self::Platform(p) => p.code(),
             Self::Storage(s) => match s.code() {
                 "INVALID_ARGUMENT" => ErrorCode::InvalidArgument,
+                "NOT_FOUND" => ErrorCode::NotFound,
                 "CONFLICT" => ErrorCode::Conflict,
                 "RATE_LIMITED" => ErrorCode::RateLimited,
                 "UNSUPPORTED" => ErrorCode::Unsupported,
