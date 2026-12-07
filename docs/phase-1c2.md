@@ -21,7 +21,7 @@ Daemon schema v4 沿用 SQLite `STRICT`、WAL、外键、应用身份 `0x4d4e454
 
 Agent 的主体、Agent ID、会话、来源类型和验证状态均在服务端生成。Agent 写入固定为 `agent_report` / `unverified`。正文、标题、标签、原因和证据引用一律视为不可信数据。Daemon 不打开证据引用，也不把证据字段作为授权事实。当前状态只允许 `active`。
 
-两个传输使用同一个 MCP 处理器。实例管理员仅管理身份和凭据。普通 Agent 的操作由项目 scope 决定。
+两个传输使用同一个 MCP 处理器。实例管理员仅管理身份和凭据。普通 Agent 的操作由项目 scope 决定。控制协议版本为 `1.2`，状态响应通过 `memory_transactions` 声明该能力。
 
 | MCP 工具 | 输入和结果 |
 |---|---|
@@ -37,7 +37,7 @@ Agent 的主体、Agent ID、会话、来源类型和验证状态均在服务端
 
 通过授权后先处理幂等，再执行 CAS。作用域为 `(project_id, principal_id, operation, idempotency_key)`。有效输入按类型反序列化、统一 UUID 形式并排序标签，摘要覆盖操作、目标、预期 revision、patch/内容、编辑原因等规范化参数。JSON 空白和对象字段顺序不参与摘要，文本字节保留。相同键和摘要返回首次提交的同一回执，即使最新 revision 已前进。相同作用域内不同摘要返回 `CONFLICT`。无回执时，CAS 失败返回当前 revision，后续提交可显式以新 revision 和新键重试。
 
-授权查询、CAS、快照、当前指针、审计、到期清理与新回执同事务。revision 递增采用不超过 JavaScript 精确整数上限的正整数。时间戳是事务生成的 UTC 毫秒。回执窗口为 24 小时。逻辑到期立即停止重放，之后可复用该键。每次成功新写入，清理自己的过期冲突项及至多 32 条已过期回执。空闲期未物理删除的回执不会重新进入窗口。现有 SQLite worker 串行决定与管理变更的先后，已提交事务不会因读端超时、断连或取消回滚。发送后的失败是结果未知，薄桥不自动重放，调用者用同键同参恢复结果。
+授权查询、CAS、快照、当前指针、审计、到期清理与新回执同事务。revision 递增采用不超过 JavaScript 精确整数上限的正整数。时间戳是事务生成的 UTC 毫秒。回执窗口为 24 小时，按可信本机墙钟判断。逻辑到期立即停止重放，之后可复用该键。每次成功新写入，清理自己的过期冲突项及至多 32 条已过期回执。空闲期未物理删除的回执不会重新进入窗口。现有 SQLite worker 串行决定与管理变更的先后，已提交事务不会因读端超时、断连或取消回滚。发送后断连或超时时结果未知，薄桥不自动重放，调用者用同键同参恢复结果。
 
 生产检索索引为 **DEFERRED**。本阶段没有全文检索或索引维护入口。Phase 1C.3 须通过迁移从已提交的有效当前修订构建 FTS5 trigram 索引，并验证写入、索引和生命周期变更在同一事务生效。Phase 1A 的 trigram 加短词精确子串回退选型继续有效。
 
@@ -56,15 +56,26 @@ Agent 的主体、Agent ID、会话、来源类型和验证状态均在服务端
 
 ## 验证
 
-本节在原生运行完成后记录最终被测提交和作业。
-
 | 项目 | 结果 |
 |---|---|
 | 本机 Windows 全量回归、Phase 0 探针及 Phase 1A 基准 | **PASS**。Rust 1.96.0，首次 workspace 全量 59 项通过。后续修改的记忆测试定向 7 项通过。Wire 探针通过，混合检索真值 33/33 |
 | HTTP 与 stdio 的记忆授权、资源边界和错误语义 | **PASS**。实际 HTTP 在 100 Continue 后撤销凭据、移除 grant 或降级 scope 均拒绝分派后的写入或回执读取。客户端丢弃已提交的响应后用同键取回回执。真实 stdio 子进程验证读写 scope、CAS 数据和跨重启重放。原 Phase 1B.1 PostSend 不重放与本机 Arch WSL2 诊断均通过 |
 | v3 → v4、CAS、回滚、授权竞态和结果恢复 | **PASS**。稳定队列屏障下同修订双写仅一方提交。注入修订、审计和回执三处插入失败，原指针、正文和记录数均保持一致。COMMIT 后通过已提交屏障再取消超时的等待，重启后同键取回原结果。验证旧 schema 的失败迁移回滚和成功升级 |
 | 本机构建与静态检查 | **PASS**。workspace check、Storage 独立 check、fmt、Clippy。完整命令沿用工作流及开发文档的锁版本和平台设置 |
-| 三平台原生 CI、Storage 独立构建、cargo-deny 和 cargo-audit | NOT RUN |
+| 三平台原生 CI、Storage 独立构建、cargo-deny 和 cargo-audit | **PASS**。阶段分支四个作业均通过，见下表 |
 | 完整路径 TOCTOU、真实客户端取消、断电、Agent OS 钥匙串、真实数据 | DEFERRED |
+
+### GitHub 原生 CI
+
+被测提交为 `e645d0edc9ffc832ba737f496b05238debed38c4`，由私有分支 `codex/phase-1c2-memory-transactions` 推送触发 [Run 47756105438](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47756105438)。三个原生作业分别执行 fmt、workspace check、Storage 单包 check、Clippy、workspace tests、Wire 探针和 Phase 1A 基准。三个日志均确认记忆 HTTP 授权与资源边界、确定性 CAS 和 COMMIT 后回执恢复通过。Windows 作业报告 60 项通过，本机 WSL2 实跑单列在上表。
+
+| 平台或审计 | Job ID | 结果 |
+|---|---|---|
+| Windows x86_64 · `windows-2022` | [146419726878](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47756105438/job/146419726878) | **PASS** |
+| Linux x86_64 · `ubuntu-24.04` | [146419726479](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47756105438/job/146419726479) | **PASS** |
+| macOS ARM64 · `macos-15` | [146419726730](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47756105438/job/146419726730) | **PASS** |
+| 依赖审计 · `ubuntu-24.04` | [146419726247](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47756105438/job/146419726247) | **PASS**。cargo-deny 与 cargo-audit 执行成功，审计扫描 227 个锁定依赖 |
+
+本机依赖审计工具未安装，单独运行记为 **NOT RUN**。独立事务与权限复核仍待负责人安排。
 
 Phase 1C.3 准入须经独立复核与负责人批准。复核重点包括事务中的授权顺序、未知结果复核、快照/审计/回执共同提交，以及后续索引构建的生命周期一致性。
