@@ -311,13 +311,18 @@ async fn data_audit_pointer_and_receipt_rollback_after_partial_failures() {
         .create_memory(f.agent, create(f.project, "initial", "before"))
         .await
         .unwrap();
-    for (table, trigger) in [
-        ("memory_revisions", "before_revision"),
-        ("memory_audit_events", "before_audit"),
-        ("memory_write_receipts", "before_receipt"),
+    for (timing, table, trigger) in [
+        ("BEFORE INSERT", "memory_revisions", "before_revision"),
+        (
+            "BEFORE UPDATE OF current_revision",
+            "memories",
+            "before_pointer",
+        ),
+        ("BEFORE INSERT", "memory_audit_events", "before_audit"),
+        ("BEFORE INSERT", "memory_write_receipts", "before_receipt"),
     ] {
         f.storage.write_tx(move |tx| {
-            tx.execute_batch(&format!("CREATE TEMP TRIGGER {trigger} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END")).map_err(db)
+            tx.execute_batch(&format!("CREATE TEMP TRIGGER {trigger} {timing} ON {table} BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END")).map_err(db)
         }).await.unwrap();
         assert!(matches!(
             f.storage
@@ -962,15 +967,35 @@ async fn internal_erasure_fixture_retains_only_scoped_replay_block_and_minimal_t
         .create_memory(f.agent, create(f.project, "reserved-key", "sample"))
         .await
         .unwrap();
+    let second = f
+        .storage
+        .update_memory(
+            f.agent,
+            edit(
+                f.project,
+                saved.memory_id,
+                saved.revision,
+                "reserved-update-key",
+                "second revision",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.revision.get(), 2);
     let (project, principal, admin) = (f.project, f.principal, f.admin);
     // Fixture-only data teardown. There is no production erasure command or route.
-    f.storage.write_at_security_time(MEMORY_OPTIONS, move |tx, now| {
+    let failed_clear = f.storage.write_at_security_time(MEMORY_OPTIONS, move |tx, now| {
         let project = project.0.to_string();
         let principal = principal.0.to_string();
         let memory = saved.memory_id.0.to_string();
-        let key_mac = crate::replay_guard::fingerprint(tx, &project, &principal, "memory_write", "reserved-key")?;
-        tx.execute("INSERT INTO memory_replay_blocks VALUES (?1, ?2, 'memory_write', ?3, ?4)",
-            params![project, principal, key_mac.as_slice(), now + RECEIPT_TTL_MS]).map_err(db)?;
+        for (operation, key) in [
+            ("memory_write", "reserved-key"),
+            ("memory_update", "reserved-update-key"),
+        ] {
+            let key_mac = crate::replay_guard::fingerprint(tx, &project, &principal, operation, key)?;
+            tx.execute("INSERT INTO memory_replay_blocks VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![project, principal, operation, key_mac.as_slice(), now + RECEIPT_TTL_MS]).map_err(db)?;
+        }
         tx.execute("INSERT INTO memory_erasure_tombstones(project_id, memory_id, actor_id, occurred_at_ms)
             VALUES (?1, ?2, ?3, ?4)", params![project, memory, admin.0.to_string(), now]).map_err(db)?;
         tx.execute("DELETE FROM memory_write_receipts WHERE project_id = ?1 AND memory_id = ?2",
@@ -978,17 +1003,27 @@ async fn internal_erasure_fixture_retains_only_scoped_replay_block_and_minimal_t
         tx.execute("DELETE FROM memories WHERE project_id = ?1 AND memory_id = ?2",
             params![project, memory]).map_err(db)?;
         Ok(())
-    }, None).await.unwrap_err();
+    }, None).await;
+    assert!(matches!(
+        failed_clear,
+        Err(StorageError::ConstraintViolation(_))
+    ));
     // A failed clear commits neither protection rows nor partial destructive work.
-    assert_eq!(f.counts().await, (1, 1, 1, 1));
+    assert_eq!(f.counts().await, (1, 2, 2, 2));
+    assert_eq!(erasure_fixture_counts(&f.storage).await, (0, 0));
 
     f.storage.write_at_security_time(MEMORY_OPTIONS, move |tx, now| {
         let project = project.0.to_string();
         let principal = principal.0.to_string();
         let memory = saved.memory_id.0.to_string();
-        let key_mac = crate::replay_guard::fingerprint(tx, &project, &principal, "memory_write", "reserved-key")?;
-        tx.execute("INSERT INTO memory_replay_blocks VALUES (?1, ?2, 'memory_write', ?3, ?4)",
-            params![project, principal, key_mac.as_slice(), now + RECEIPT_TTL_MS]).map_err(db)?;
+        for (operation, key) in [
+            ("memory_write", "reserved-key"),
+            ("memory_update", "reserved-update-key"),
+        ] {
+            let key_mac = crate::replay_guard::fingerprint(tx, &project, &principal, operation, key)?;
+            tx.execute("INSERT INTO memory_replay_blocks VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![project, principal, operation, key_mac.as_slice(), now + RECEIPT_TTL_MS]).map_err(db)?;
+        }
         tx.execute("INSERT INTO memory_erasure_tombstones(project_id, memory_id, actor_id, occurred_at_ms)
             VALUES (?1, ?2, ?3, ?4)", params![project, memory, admin.0.to_string(), now]).map_err(db)?;
         tx.execute("DELETE FROM memory_write_receipts WHERE project_id = ?1 AND memory_id = ?2",
@@ -1000,7 +1035,7 @@ async fn internal_erasure_fixture_retains_only_scoped_replay_block_and_minimal_t
         let retained: i64 = tx.query_row(
             "SELECT count(*) FROM memory_audit_events WHERE project_id = ?1 AND memory_id = ?2",
             params![project, memory], |r| r.get(0)).map_err(db)?;
-        assert_eq!(retained, 1, "audit no longer blocks revision deletion");
+        assert_eq!(retained, 2, "audit no longer blocks revision deletion");
         tx.execute("DELETE FROM memory_audit_events WHERE project_id = ?1 AND memory_id = ?2",
             params![project, memory]).map_err(db)?;
         Ok(())
@@ -1012,17 +1047,50 @@ async fn internal_erasure_fixture_retains_only_scoped_replay_block_and_minimal_t
         Err(StorageError::Conflict(_))
     ));
     assert_eq!(f.counts().await, (0, 0, 0, 0));
-    let tombstones: i64 = f
+    assert_eq!(erasure_fixture_counts(&f.storage).await, (1, 2));
+
+    // The protection is keyed to the operation, not permanent content dedupe.
+    let recreated = f
         .storage
-        .read(|conn| {
-            conn.query_row("SELECT count(*) FROM memory_erasure_tombstones", [], |r| {
-                r.get(0)
-            })
-            .map_err(db)
-        })
+        .create_memory(f.agent, create(f.project, "fresh-key", "sample"))
         .await
         .unwrap();
-    assert_eq!(tombstones, 1);
+    assert_ne!(saved.memory_id, recreated.memory_id);
+    let edited = f
+        .storage
+        .update_memory(
+            f.agent,
+            edit(
+                f.project,
+                recreated.memory_id,
+                recreated.revision,
+                "reserved-key",
+                "new revision",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.revision.get(), 2);
+
+    let (other_principal, _) = f.storage.create_agent(f.admin).await.unwrap();
+    f.storage
+        .set_project_grant(f.admin, other_principal, f.project, Some(Scope::Write))
+        .await
+        .unwrap();
+    let other_credential = issue(&f.storage, f.admin, other_principal, [4; 32]).await;
+    let other_agent = f
+        .storage
+        .authenticate_agent(other_credential, [4; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    f.storage
+        .create_memory(
+            other_agent,
+            create(f.project, "reserved-key", "other writer"),
+        )
+        .await
+        .unwrap();
 
     // Same caller-selected key does not reserve operations of another authorized project.
     let other = f
@@ -1055,6 +1123,65 @@ async fn internal_erasure_fixture_retains_only_scoped_replay_block_and_minimal_t
         .await
         .unwrap();
     assert_ne!(saved.memory_id, reused.memory_id);
+    f.worker.shutdown().await.unwrap();
+}
+
+async fn erasure_fixture_counts(storage: &StorageHandle) -> (i64, i64) {
+    storage.read(|conn| {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM memory_erasure_tombstones), (SELECT count(*) FROM memory_replay_blocks)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(db)
+    }).await.unwrap()
+}
+
+#[tokio::test]
+async fn ordinary_create_failure_rolls_back_every_row_and_allows_same_key_recovery() {
+    let f = Fixture::new("ordinary-create-failure").await;
+    for (table, trigger) in [
+        ("memory_audit_events", "prevent_create_audit"),
+        ("memory_write_receipts", "prevent_create_receipt"),
+    ] {
+        f.storage
+            .write_tx(move |tx| {
+                tx.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER {trigger} BEFORE INSERT ON {table}
+                BEGIN SELECT RAISE(ABORT, 'synthetic create failure'); END"
+                ))
+                .map_err(db)
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.storage
+                .create_memory(f.agent, create(f.project, "ordinary-key", "sample"))
+                .await,
+            Err(StorageError::ConstraintViolation(_))
+        ));
+        assert_eq!(f.counts().await, (0, 0, 0, 0));
+        f.storage
+            .write_tx(move |tx| {
+                tx.execute_batch(&format!("DROP TRIGGER {trigger}"))
+                    .map_err(db)
+            })
+            .await
+            .unwrap();
+    }
+    let receipt = f
+        .storage
+        .create_memory(f.agent, create(f.project, "ordinary-key", "sample"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.revision, INITIAL_REVISION);
+    assert_eq!(f.counts().await, (1, 1, 1, 1));
+    assert_eq!(
+        f.storage
+            .create_memory(f.agent, create(f.project, "ordinary-key", "sample"))
+            .await
+            .unwrap(),
+        receipt
+    );
     f.worker.shutdown().await.unwrap();
 }
 

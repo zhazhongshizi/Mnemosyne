@@ -122,7 +122,7 @@ impl DaemonMcpHandler {
     }
 
     #[tool(
-        description = "Conditionally commit a patch against expected_revision. Use the same key and request to recover a lost receipt."
+        description = "Conditionally commit a patch against expected_revision. Recover a lost receipt by explicitly resending the original key and identical request only after confirming trustworthy local time and that the original idempotency window is open. Otherwise reconcile the result first; do not automatically retry."
     )]
     async fn memory_update(
         &self,
@@ -241,6 +241,17 @@ fn memory_error(auth: &McpAuth, error: StorageError) -> ErrorData {
     }
 }
 
+fn project_authorization_error(error: StorageError) -> ErrorData {
+    match error {
+        StorageError::ClockUnavailable => ErrorData::new(
+            ErrorCode(-32008),
+            "UNAVAILABLE: trusted local time unavailable",
+            None,
+        ),
+        _ => ErrorData::internal_error("project authorization unavailable", None),
+    }
+}
+
 impl DaemonMcpHandler {
     async fn project_access(
         &self,
@@ -256,7 +267,7 @@ impl DaemonMcpHandler {
                 .storage_handle
                 .authorized_project(agent, ProjectId(id), scope)
                 .await
-                .map_err(|_| ErrorData::internal_error("project authorization unavailable", None))?
+                .map_err(project_authorization_error)?
         } else {
             ProjectAccess::Forbidden
         };
@@ -286,5 +297,24 @@ impl DaemonMcpHandler {
 impl ServerHandler for DaemonMcpHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_auth_clock_unavailable_uses_existing_unavailable_code() {
+        let error = project_authorization_error(StorageError::ClockUnavailable);
+        assert_eq!(error.code, ErrorCode(-32008));
+        assert_eq!(error.message, "UNAVAILABLE: trusted local time unavailable");
+        assert!(error.data.is_none());
+
+        let integrity = project_authorization_error(StorageError::IntegrityFailure(
+            "synthetic storage details".to_owned(),
+        ));
+        assert_eq!(integrity.code, ErrorCode::INTERNAL_ERROR);
+        assert_eq!(integrity.message, "project authorization unavailable");
     }
 }
