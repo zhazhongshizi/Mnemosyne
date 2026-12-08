@@ -425,6 +425,7 @@ struct Activation {
     operation: Uuid,
     digest: [u8; 32],
     generation: i64,
+    floor_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,6 +510,7 @@ impl RecoveryWitness {
                 })
             || Some(activation.generation) != self.generation.checked_add(1)
             || next_floor_ms < self.floor_ms
+            || activation.floor_ms != next_floor_ms
         {
             return Err(invalid("restore does not match the presently usable seal"));
         }
@@ -541,6 +543,7 @@ impl RecoveryWitness {
                 operation,
                 digest: candidate_digest,
                 generation: next_generation,
+                floor_ms: next_floor_ms,
             })
         {
             return Err(invalid(
@@ -595,6 +598,7 @@ fn sealed_startup_and_activation_require_separate_matching_steps() {
         operation: Uuid::new_v4(),
         digest: [2; 32],
         generation: 6,
+        floor_ms: 41,
     };
     let used = sealed.consume_seal(ActiveImage::Healthy).unwrap();
     assert!(
@@ -703,6 +707,42 @@ fn isolated_witness_publication_distinguishes_parent_flush_uncertainty() {
     fs::remove_dir(dir).unwrap();
 }
 
+fn anchor_path_exists_guard(dir: &WitnessDirectory, leaf: &CStr) -> bool {
+    // SAFETY: fixed leaf and verified retained dirfd. O_NOFOLLOW avoids following
+    // any terminal link; errors other than missing are not treated as absence.
+    let fd = unsafe {
+        libc::openat(
+            dir.0.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    match wrap_fd(fd) {
+        Ok(_) => true,
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+    }
+}
+fn hash_child(dir: &WitnessDirectory, name: &CStr) -> [u8; 32] {
+    // SAFETY: fixed named test object and retained directory descriptor.
+    let fd = unsafe {
+        libc::openat(
+            dir.0.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    let mut file = wrap_fd(fd).unwrap();
+    let meta = file.metadata().unwrap();
+    assert!(meta.is_file() && meta.nlink() == 1 && meta.len() < 1024 * 1024);
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(1024 * 1024)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes.len() as u64, meta.len());
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
 #[test]
 #[ignore = "child for the isolated native ext4 recovery fixture"]
 fn native_ext4_pending_witness_child() {
@@ -723,6 +763,25 @@ fn native_ext4_pending_witness_child() {
         .unwrap();
     let phase =
         serde_json::from_str(&std::env::var("MNEMOSYNE_SYNTHETIC_ACTIVATION").unwrap()).unwrap();
+    if std::env::var("MNEMOSYNE_FIXTURE_SWITCH").as_deref() == Ok("yes") {
+        assert!(
+            old.finish(phase).is_ok(),
+            "verified receipt must match pending"
+        );
+        assert_eq!(hash_child(&locked.directory, c"candidate.db"), phase.digest);
+        assert!(!anchor_path_exists_guard(
+            &locked.directory,
+            c"mnemosyne.db"
+        ));
+        let fd = locked.directory.0.as_raw_fd();
+        // SAFETY: fixed validated leaf names inside the locked fixture.
+        assert_eq!(
+            unsafe { libc::renameat(fd, c"candidate.db".as_ptr(), fd, c"mnemosyne.db".as_ptr()) },
+            0
+        );
+        locked.directory.0.sync_all().unwrap();
+        std::process::exit(78);
+    }
     let RecoveryState::Sealed { seal_id, digest } = old.state else {
         panic!("expected fresh seal")
     };
@@ -747,32 +806,12 @@ fn native_ext4_pending_witness_child() {
 #[test]
 #[ignore = "requires documented build of the Storage test binary and a fresh ext4 anchor"]
 fn native_ext4_synthetic_recovery_process_roundtrip() {
-    use sha2::{Digest, Sha256};
     use std::{
         env, fs,
         os::unix::fs::{DirBuilderExt, OpenOptionsExt},
         process::Command,
     };
-    fn hash_child(dir: &WitnessDirectory, name: &CStr) -> [u8; 32] {
-        // SAFETY: fixed named test object and retained directory descriptor.
-        let fd = unsafe {
-            libc::openat(
-                dir.0.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            )
-        };
-        let mut file = wrap_fd(fd).unwrap();
-        let meta = file.metadata().unwrap();
-        assert!(meta.is_file() && meta.nlink() == 1 && meta.len() < 1024 * 1024);
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(1024 * 1024)
-            .read_to_end(&mut bytes)
-            .unwrap();
-        assert_eq!(bytes.len() as u64, meta.len());
-        Sha256::digest(bytes).into()
-    }
+
     let anchor_path = std::path::PathBuf::from(env::var_os("MNEMOSYNE_TEST_EXT4_ANCHOR").unwrap());
     let storage_test =
         std::path::PathBuf::from(env::var_os("MNEMOSYNE_RECOVERY_STORAGE_TEST").unwrap());
@@ -884,24 +923,31 @@ fn native_ext4_synthetic_recovery_process_roundtrip() {
         operation: op,
         digest: hash_child(&held.directory, c"candidate.db"),
         generation: 1,
+        floor_ms: sealed.floor_ms,
     };
+    spawn("inspect_candidate", staged.digest);
+    assert_eq!(hash_child(&held.directory, c"candidate.db"), staged.digest);
     drop(held);
 
-    let exited = Command::new(env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "recovery_witness::native_ext4_pending_witness_child",
-            "--ignored",
-        ])
-        .env("MNEMOSYNE_TEST_EXT4_ANCHOR", &anchor_path)
-        .env("MNEMOSYNE_RECOVERY_LEAF", &leaf)
-        .env("MNEMOSYNE_RECOVERY_FIXTURE_ID", installation.to_string())
-        .env(
-            "MNEMOSYNE_SYNTHETIC_ACTIVATION",
-            serde_json::to_string(&staged).unwrap(),
-        )
-        .output()
-        .unwrap();
+    let child = |switch| {
+        Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "recovery_witness::native_ext4_pending_witness_child",
+                "--ignored",
+            ])
+            .env("MNEMOSYNE_TEST_EXT4_ANCHOR", &anchor_path)
+            .env("MNEMOSYNE_RECOVERY_LEAF", &leaf)
+            .env("MNEMOSYNE_RECOVERY_FIXTURE_ID", installation.to_string())
+            .env(
+                "MNEMOSYNE_SYNTHETIC_ACTIVATION",
+                serde_json::to_string(&staged).unwrap(),
+            )
+            .env("MNEMOSYNE_FIXTURE_SWITCH", switch)
+            .output()
+            .unwrap()
+    };
+    let exited = child("no");
     assert_eq!(exited.status.code(), Some(77), "{exited:?}");
     let held = anchor.open_locked_dir(Path::new(&leaf)).unwrap();
     let pending: RecoveryWitness =
@@ -913,14 +959,18 @@ fn native_ext4_synthetic_recovery_process_roundtrip() {
     );
     assert!(!live.exists());
     assert_eq!(hash_child(&held.directory, c"candidate.db"), staged.digest);
-    // SAFETY: validated live/candidate names in the same held directory; the
-    // destination was absent and the shared fixture lock remains held.
-    let fd = held.directory.0.as_raw_fd();
-    assert_eq!(
-        unsafe { libc::renameat(fd, c"candidate.db".as_ptr(), fd, c"mnemosyne.db".as_ptr()) },
-        0
-    );
-    held.directory.0.sync_all().unwrap();
+    drop(held);
+    let switched = child("yes");
+    assert_eq!(switched.status.code(), Some(78), "{switched:?}");
+    let held = anchor.open_locked_dir(Path::new(&leaf)).unwrap();
+    let pending: RecoveryWitness =
+        serde_json::from_slice(&held.directory.read().unwrap().unwrap()).unwrap();
+    let pending = pending.validated(&held.directory, installation).unwrap();
+    assert_eq!(pending.startup(ActiveImage::Healthy), Startup::Refuse);
+    assert!(live.exists());
+    assert!(!anchor_path_exists_guard(&held.directory, c"candidate.db"));
+    assert_eq!(hash_child(&held.directory, c"mnemosyne.db"), staged.digest);
+    spawn("inspect_active", staged.digest);
     assert_eq!(hash_child(&held.directory, c"mnemosyne.db"), staged.digest);
     let activation = pending.finish(staged).unwrap();
     held.directory

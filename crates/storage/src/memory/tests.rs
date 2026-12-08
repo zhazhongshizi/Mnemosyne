@@ -3636,6 +3636,46 @@ async fn native_ext4_recovery_storage_child() {
         return;
     }
 
+    if matches!(phase.as_str(), "inspect_candidate" | "inspect_active") {
+        let path = if phase == "inspect_candidate" {
+            root.join("candidate.db")
+        } else {
+            active
+        };
+        let expected_digest = env::var("MNEMOSYNE_RECOVERY_DIGEST").unwrap();
+        let digest = |path: &Path| {
+            Sha256::digest(read_fixture(path, 1024 * 1024))
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(digest(&path), expected_digest);
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        assert!(conn.is_readonly("main").unwrap());
+        let receipt = crate::recovery_candidate::status(&conn, op)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (receipt.floor, receipt.generation),
+            (proof.floor, proof.generation + 1)
+        );
+        let actual: (i64, i64) = conn
+            .query_row(
+                "SELECT last_accepted_ms,write_generation FROM security_clock WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (receipt.floor, receipt.generation));
+        drop(conn);
+        assert_eq!(digest(&path), expected_digest);
+        return;
+    }
+
     assert_eq!(phase, "verify");
     assert!(active.is_file());
     let (worker, _) =
