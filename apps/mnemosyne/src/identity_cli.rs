@@ -117,6 +117,22 @@ pub enum IdentityAction {
         #[arg(long, default_value_t = 86_400)]
         ttl_seconds: u32,
     },
+    /// Inspect one issuance without accessing or changing the provider.
+    AgentIssuanceStatus {
+        credential_id: Uuid,
+    },
+    /// Page outstanding issuances and retained cleanup receipts for an Agent.
+    ListAgentIssuances {
+        principal_id: Uuid,
+        #[arg(long)]
+        after_credential_id: Option<Uuid>,
+    },
+    /// Explicitly clean a recorded, unissued ordinary Agent credential slot.
+    CleanupAgentIssuance {
+        credential_id: Uuid,
+        #[arg(long)]
+        confirm: bool,
+    },
     RevokeCredential {
         credential_id: Uuid,
     },
@@ -233,6 +249,23 @@ impl From<IdentityAction> for AdminIdentityRequest {
             } => Self::IssueCredential {
                 principal_id: PrincipalId(principal_id),
                 ttl_seconds,
+            },
+            IdentityAction::AgentIssuanceStatus { credential_id } => Self::AgentIssuanceStatus {
+                credential_id: CredentialId(credential_id),
+            },
+            IdentityAction::ListAgentIssuances {
+                principal_id,
+                after_credential_id,
+            } => Self::ListAgentIssuances {
+                principal_id: PrincipalId(principal_id),
+                after_credential_id: after_credential_id.map(CredentialId),
+            },
+            IdentityAction::CleanupAgentIssuance {
+                credential_id,
+                confirm,
+            } => Self::CleanupAgentIssuance {
+                credential_id: CredentialId(credential_id),
+                confirm,
             },
             IdentityAction::RevokeCredential { credential_id } => Self::RevokeCredential {
                 credential_id: CredentialId(credential_id),

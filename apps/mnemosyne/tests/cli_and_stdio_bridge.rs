@@ -283,6 +283,64 @@ fn workspace_registration_keeps_worktree_and_path_aliases_separate_from_project_
     assert!(await_daemon_exit(&mut daemon).unwrap().success());
 }
 
+#[test]
+fn cli_reconciles_issued_agent_credentials_after_restart_without_reissuing() {
+    let fixture = TempDirGuard::new("agent-issuance");
+    let dir = fixture.0.join("data");
+    let mut daemon = foreground_daemon(&dir, None);
+    let first_instance = await_ready(&mut daemon, &dir, None);
+    let (code, new) = run_cli_json(&dir, &["identity", "create-agent"]);
+    assert_eq!(code, 0);
+    let principal = new["principal_id"].as_str().unwrap();
+    let (code, issued) = run_cli_json(&dir, &["identity", "issue-credential", principal]);
+    assert_eq!(code, 0);
+    let id = issued["credential_id"].as_str().unwrap();
+    assert_eq!(run_cli_json(&dir, &["stop"]).0, 0);
+    assert!(await_daemon_exit(&mut daemon).unwrap().success());
+
+    let mut daemon = foreground_daemon(&dir, None);
+    assert_ne!(await_ready(&mut daemon, &dir, None), first_instance);
+    let (status_code, status) = run_cli_json(&dir, &["identity", "agent-issuance-status", id]);
+    assert_eq!(status_code, 0);
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["principal_id"], principal);
+    assert_eq!(status["credential_backend"], "protected_secret_file");
+    let (list_code, list) = run_cli_json(&dir, &["identity", "list-agent-issuances", principal]);
+    assert_eq!(list_code, 0);
+    assert_eq!(list["items"], json!([]));
+    let (known_code, known) =
+        run_cli_json(&dir, &["identity", "list-agent-credentials", principal]);
+    assert_eq!(known_code, 0);
+    assert_eq!(known["items"].as_array().unwrap().len(), 1);
+    assert_eq!(known["items"][0]["credential_id"], id);
+
+    assert_ne!(
+        run_cli_json(&dir, &["identity", "cleanup-agent-issuance", id]).0,
+        0
+    );
+    assert_ne!(
+        run_cli_json(
+            &dir,
+            &["identity", "cleanup-agent-issuance", id, "--confirm"]
+        )
+        .0,
+        0
+    );
+    let paths = resolve_and_prepare_paths(Some(&dir), None).unwrap();
+    let selector = serde_json::from_value(issued["credential_id"].clone()).unwrap();
+    let slot = CredentialManager::for_agent(&paths, CredentialPolicy::ProtectedFileOnly, selector);
+    assert!(
+        slot.load_agent(selector).is_ok(),
+        "committed slot must remain intact"
+    );
+    assert_eq!(
+        run_cli_json(&dir, &["identity", "revoke-credential", id]).0,
+        0
+    );
+    assert_eq!(run_cli_json(&dir, &["stop"]).0, 0);
+    assert!(await_daemon_exit(&mut daemon).unwrap().success());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_stdio_pins_credential_across_reconnect_revocation_and_slot_replacement() {
     let temp = TempDirGuard::new("agent-stdio");

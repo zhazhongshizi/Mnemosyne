@@ -50,7 +50,7 @@ fn query_workspace(row: &Row<'_>) -> rusqlite::Result<WorkspaceInfo> {
     })
 }
 
-fn db(err: rusqlite::Error) -> StorageError {
+pub(crate) fn db(err: rusqlite::Error) -> StorageError {
     StorageError::from_rusqlite(err)
 }
 
@@ -62,7 +62,7 @@ fn require_record(changed: usize) -> Result<(), StorageError> {
     }
 }
 
-fn audit(
+pub(crate) fn audit(
     tx: &Transaction<'_>,
     admin: PrincipalId,
     action: &str,
@@ -82,6 +82,22 @@ fn audit(
     )
     .map_err(db)?;
     Ok(())
+}
+
+pub(crate) fn insert_agent_credential(
+    tx: &Transaction<'_>,
+    principal: PrincipalId,
+    credential: CredentialId,
+    verifier: [u8; 32],
+    backend: &str,
+    issued: i64,
+    expires: i64,
+) -> Result<(), StorageError> {
+    require_record(tx.execute(
+        "INSERT INTO identity_agent_credentials(credential_id, principal_id, verifier, backend, issued_at_ms, expires_at_ms)
+         SELECT ?1, principal_id, ?3, ?4, ?5, ?6 FROM identity_agents WHERE principal_id = ?2",
+        params![credential.0.to_string(), principal.0.to_string(), verifier.as_slice(), backend, issued, expires],
+    ).map_err(db)?)
 }
 
 fn lookup_workspace(
@@ -336,16 +352,30 @@ impl StorageHandle {
                 ));
             }
         };
-        self.write_at_security_time(self.default_options(), move |tx, issued| {
-            let expires = issued.checked_add(i64::from(ttl_seconds) * 1000).ok_or(StorageError::ClockUnavailable)?;
-            require_record(tx.execute(
-                "INSERT INTO identity_agent_credentials(credential_id, principal_id, verifier, backend, issued_at_ms, expires_at_ms)
-                 SELECT ?1, principal_id, ?3, ?4, ?5, ?6 FROM identity_agents WHERE principal_id = ?2",
-                params![credential.0.to_string(), principal.0.to_string(), verifier.as_slice(), backend, issued, expires],
-            ).map_err(db)?)?;
-            audit(tx, admin, "issue_credential", credential.0, None)?;
-            Ok(expires)
-        }, None).await
+        self.write_at_security_time(
+            self.default_options(),
+            move |tx, issued| {
+                let expires = issued
+                    .checked_add(i64::from(ttl_seconds) * 1000)
+                    .ok_or(StorageError::ClockUnavailable)?;
+                let tracked: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identity_agent_issuances WHERE credential_id = ?1)",
+                [credential.0.to_string()], |row| row.get(0),
+            ).map_err(db)?;
+                if tracked {
+                    return Err(StorageError::Conflict(
+                        "agent credential requires its issuance transaction".into(),
+                    ));
+                }
+                insert_agent_credential(
+                    tx, principal, credential, verifier, backend, issued, expires,
+                )?;
+                audit(tx, admin, "issue_credential", credential.0, None)?;
+                Ok(expires)
+            },
+            None,
+        )
+        .await
     }
 
     pub async fn revoke_agent_credential(

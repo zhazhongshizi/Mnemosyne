@@ -390,7 +390,7 @@ pub(crate) fn lookup_outcome(
 fn versioned_outcome_migration_rollback_does_not_leave_a_partial_store() {
     use crate::{Migration, apply_migrations};
     let mut conn = Connection::open_in_memory().unwrap();
-    let mut steps = DAEMON_BOOTSTRAP_MIGRATIONS.to_vec();
+    let mut steps = DAEMON_BOOTSTRAP_MIGRATIONS[..11].to_vec();
     let last = steps.pop().unwrap();
     apply_migrations(&mut conn, &steps).unwrap();
     let invalid = Migration {
@@ -419,7 +419,7 @@ CREATE TABLE offline_recovery_candidate (fault INT);"
         apply_migrations(&mut conn, DAEMON_BOOTSTRAP_MIGRATIONS)
             .unwrap()
             .applied_versions,
-        [11]
+        [11, 12]
     );
     assert_eq!(status(&conn, Uuid::new_v4()).unwrap(), None);
 }

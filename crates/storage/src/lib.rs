@@ -31,4 +31,6 @@ pub use pragma::{
 pub use recovery_header::is_managed_recovery_database;
 pub use temp_dir::IsolatedTempDir;
 pub use worker::{RequestOptions, StorageConfig, StorageHandle, StorageWorker};
+mod agent_issuance;
 pub mod identity;
+pub use agent_issuance::AgentIssuancePlan;
