@@ -1,7 +1,7 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
-> 版本：v0.2 / 阶段路线更新 · 2026-12-06  
-> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 完成[合成数据独立验收](docs/phase-1c3-final-review.md)并保留历史合并到 `main`。Phase 1D 已进入隔离合成集成，第一批独立复核为 PARTIAL。Windows 双 App 合成主流程已实测，等待增量复核。真实记忆数据、旧快照及线上恢复仍为 NO-GO。
+> 版本：v0.3 / Phase 1E 路线更新 · 2026-12-08  
+> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 已完成合成数据独立验收；Phase 1D 已按 Windows 双官方 CLI、双 Desktop App 的合成交接主流程限定验收并保留历史合并到 `main`，完整原定范围仍为 PARTIAL。合并 CI 补跑后四项通过。负责人已批准 Phase 1E 合成数据安全加固、恢复机制开发与独立验收；任务已委派，尚未完成验收。真实记忆数据、旧快照实际恢复、线上恢复与真实自举仍为 NO-GO。
 >
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
@@ -285,7 +285,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 4：多 Agent 协作 | task/message API、租约、适配器、官方 Headless/ACP/App Server、隔离 worktree、取消 | 一条可复现跨厂商委派与审查；崩溃、重复投递、租约失效、超时、取消、不支持能力均有测试；无自动未授权合并；核心记忆独立于适配器 |
 | 5：管理与发行 | 可选 Tauri、诊断、安装/升级/卸载、签名、发布包与文档 | Tier 1 真机安装、升级、保留数据/卸载测试；CLI 与 GUI 权限一致；明确列出 Tier 2 未验证项 |
 
-### 11.0 Phase 1 子阶段执行路线（2026-12-07 更新）
+### 11.0 Phase 1 子阶段执行路线（2026-12-08 更新）
 
 本节细化原 Phase 1 范围与门禁，不新增 Phase 2–5 功能，不变更已批准 ADR。阶段结束须记录实际测试、被测提交 SHA、CI Run/Job ID、PASS / FAIL / NOT RUN / DEFERRED 和剩余风险；独立复核优先审查上次基线后的增量。不得自行跨越负责人审批门禁。
 
@@ -297,8 +297,8 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 1C.1 · Identity & Authorization | 已验收 | [身份与授权验证](docs/phase-1c1.md)与[Astra 独立复核原文](docs/phase-1c1-review.md) |
 | 1C.2 · Memory Transactions | 已合并；独立审查原件已归档 | [事务契约](docs/phase-1c2.md)、[Claude 原文](docs/phase-1c2-review.md)与[主线合并 CI](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47766295741)。合成数据限定 |
 | 1C.3 · Retrieval & Memory Lifecycle | 合成数据验收通过；已保留历史合并到 `main` | [开发与主线收尾](docs/phase-1c3.md#主线合并收尾)及[最终独立复核](docs/phase-1c3-final-review.md)。真实数据、旧快照及线上恢复 NO-GO |
-| 1D · Dual-client Integration | 第一批独立复核 PARTIAL，Windows 桌面主流程已实测，待增量复核 | 两个官方客户端使用不同普通 Agent 凭据，在隔离合成项目中双向读写、手动 checkpoint、跨会话交接、重启恢复与取消验收 |
-| 1E · Security Acceptance & Self-hosting | 计划 | 独立安全与数据一致性复核、真实数据门禁审定、经负责人授权后以 Mnemosyne 辅助自身开发；门禁未通过只能使用合成数据 |
+| 1D · Dual-client Integration | Windows 合成主流程限定验收、已合并；完整范围 PARTIAL | [独立终审](docs/phase-1d-final-review.md)及[阶段记录](docs/phase-1d.md)；主线合并 `bf8d902`，[CI 47828082479](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479) 第 2 次运行 4/4 PASS；其余组合按延期清单保留 NOT RUN / PARTIAL |
+| 1E · Security Acceptance & Self-hosting | 合成开发已批准（CONDITIONAL GO；任务已委派） | E1 备份防回退；E2 路径、文件系统及凭据；E3 完整性、资源与异常行为；E4 独立终审及自举准备。阶段合并与真实数据、自举、旧快照及线上恢复分别审批 |
 
 #### Phase 1B.1 收尾与未关闭风险
 
@@ -331,6 +331,54 @@ M1b 完整路径 TOCTOU、真实官方客户端取消、断电恢复及其他未
 #### Phase 1D / 1E · 集成与自举门禁
 
 1D 使用官方 Codex 与 Antigravity 实际版本、独立普通 Agent 凭据和隔离合成项目完成第 11.2 节闭环，记录 OS、客户端形态、传输、授权、取消及重启结果。未实测 App/CLI/OS 组合保持 unknown。1E 进行最终安全与事务复核，核查真实数据目录及完整路径 TOCTOU、断电恢复、备份恢复和删除治理等剩余风险；真实数据接入由负责人另行明确批准，之后才允许用真实项目记忆自举。若任何门禁仍不满足，维持合成数据模式。Phase 2–5 不提前实现。
+
+##### Phase 1D 限定范围收尾
+
+2026-12-08 路线更新：负责人已接受 [终审报告](docs/phase-1d-final-review.md) 的限定验收建议。原基线 `caaac3b` 与审查头 `0a5314a05cd6bbc51d178fc0e9d66f7f2870f3e7` 以双亲合并 `bf8d902997d3509a10e02537bdf9efd49fd1ab2b` 保留历史；合并树与被审分支一致。[阶段 CI 47816307616](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47816307616) 对 `e7f1b13` 验证 Windows 81、Linux 80、macOS 80 项 Rust 测试、轨迹测试与依赖审计；桌面记录点 `973268c`，证据归档 `edd0706`，终审头仅新增报告。[合并 CI 47828082479](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479) 首次 macOS 作业取消，第二次运行 Windows（147185133736）、Linux（147185133223）、macOS（147185131983）及依赖审计（147185170025）均 PASS。无需重复官方模型交接测试；其余阶段文档由收尾任务核对更新。
+
+- 已验收：Windows 双 CLI 与双 Desktop App 的合成交接主流程、独立普通 Agent 凭据、项目授权、Git checkpoint、CAS 冲突及意图协调、重启回读、人工拒绝探针、隔离夹具撤权及停机。CLI 结构化轨迹和桌面人工观察/独立回读证据等级不同。
+- 负责人接受延期：Linux/macOS 官方 CLI/App 实机兼容性、App Stop、同会话重连、厂商真实丢回执及派发后取消（含未实测的 Codex 确定性取消）、完整 Desktop 逐调用轨迹及未实测插件包装加载组合。保持 NOT RUN / PARTIAL；三平台核心 CI 不等于三平台官方客户端实测。
+- 第 11.2 节保留原定验收口径。恶意路径、不可信记忆、合成备份恢复及异常终止沿用已有充分核心层证据，剩余缺口纳入 1E；不宣称完整原定 1D 已全部通过。
+
+##### Phase 1E · 执行范围、组织及基线（2026-12-08 批准）
+
+负责人批准在隔离合成环境开展安全加固、恢复机制开发及独立验收。E1–E4 是执行批次，不增加永久阶段编号。真实记忆数据、用户既有历史快照实际恢复、线上恢复及真实项目自举继续 NO-GO；不得提前实施 Phase 2–5。
+
+- 从实际已验收 main 建立独立分支 `codex/phase-1e-security-acceptance`；开工先核对远端、worktree、既有变更与 CI。补齐 PLAN、README、兼容矩阵和阶段记录中尚未完成的 1D 收尾，保留原始报告与脱敏证据；不在 main 开发 1E。
+- 墨菲斯（Dots）协调；Astra High Developer 负责设计、实现、测试、提交，独立 Astra High Reviewer 负责关键设计审查、缺陷复现和增量复核。Developer 是开发分支唯一生产代码写入者，Reviewer 使用独立 checkout/worktree 或固定 SHA，不审自己的代码。常规可逆决策和批准范围内修复可自主进行，最多三轮自动修复及增量复核；重大架构争议、实质性权限扩张或多轮仍未解决的阻塞交负责人，其余独立任务继续。
+- 云端优先复用既有开发环境。需要 Windows 本机、Arch WSL2、钥匙串或 GUI 专项时，负责人允许在其 ASUS TUF 的 Codex 中新建 GPT-6.2 Sol 线程执行相应合成测试；仅给必要权限和隔离夹具，不操作真实数据目录。本机辅助测试不成为第二个并行生产代码写入者。其他不可用平台集中准备最小复测步骤；无法实测如实记录，不冻结无关任务。
+- 完整阅读 PLAN、AGENTS、相关 ADR、security、compatibility 和 1B.1–1D 实施/独立报告，尤其 `phase-1b-hardening-review.md`、`phase-1c1-review.md`、`phase-1c2-review.md`、`phase-1c3-hardening-review.md`、`phase-1c3-final-review.md`、`phase-1d-final-review.md`。
+- 建立 `docs/phase-1e-risk-register.md`，逐项追踪来源、实际影响、既有证据、缺口、处理方案、平台、验收条件和状态；区分真实数据阻塞、旧快照/线上恢复阻塞、特定环境阻塞、合成开发非阻塞及可延期兼容事项。优先复用充分证据，不重复完整历史审查。
+
+##### E1 · 备份防回退与恢复安全（最高优先级）
+
+- 核查既有备份/恢复、迁移、凭据、tombstone 与写入代次；同版本旧 SQLite 快照可能带回已撤销凭据、旧 grant、已 Purge 正文与修订、旧写入代次、幂等回执及时间状态。
+- 设计记忆业务恢复与当前安全状态的明确边界；必要的删除/恢复账本独立于被恢复快照。恢复后旧凭据统一失效并受控重签，旧授权不得未经管理员确认自动恢复；已清除记忆不得重新进入可访问状态。处理时间下界、写入代次、未决请求与幂等记录，禁止自动重放或将未知提交视作未提交。
+- 明确可信状态位置、生命周期、完整性和崩溃一致性；防止跨项目/实例混淆；验证预检、隔离验证、切换、失败回滚及重复恢复。若数据库、独立账本与全部外部可信状态同时回退或丢失，不承诺凭空识别回退，应隔离/拒绝或要求明确管理员处置。不以删除旧回执或重建全部状态冒充完整防回退。
+- 重大持久化调整先经 Reviewer 检查设计与 ADR 影响；超授权重大取舍交负责人。只用新建合成数据库及专门生成的合成备份测试，不使用真实数据或用户既有历史快照。
+
+##### E2 · 路径、文件系统及凭据边界
+
+- 补齐 1B.1 M1b：数据、运行时、备份/恢复目录完整祖先链绑定；检查后打开竞态、Unix symlink、Windows junction/reparse point、文件及目录替换、对象身份、创建/打开/移动/替换/删除、工作区别名及陈旧路径登记。优先采用 OS 句柄/描述符绑定方案，平台差异集中于 PAL；不得将 canonicalize、单次 symlink_metadata 或字符串前缀当作完整 TOCTOU 防护。明确可信本机目录与支持文件系统，不安全组合保守拒绝。
+- 普通 Agent 的 Windows Credential Manager、macOS Keychain、Linux Secret Service 与受保护文件后端专项：签发、读取、轮换、撤销、退出、部分失败与无管理员回退。云端不可用则准备复测，本机可委派 TUF Codex Sol。CI 编译不等于系统钥匙串实测；同一 OS 用户的逻辑授权不等于 OS 级进程隔离。
+
+##### E3 · 数据完整性、资源及异常行为
+
+- 异常终止：复用既有事务/进程测试，补足 COMMIT 前后、回执生成前后、恢复切换中断、独立安全账本/元数据失败、重启后正文/修订/索引/审计/回执一致性及未知结果只读对账。使用确定性故障注入、隔离进程；区分进程强杀、模拟 I/O、VM 断电、实际物理断电，不擅自关闭或损害负责人电脑。
+- 检索隔离：评估共享 FTS5 BM25 统计与耗时的跨项目影响、项目级排名或最小隔离方案，验证诱饵、排序、分页、短词、资源与索引事务。内容隔离不等于统计/时间隔离；按威胁模型明确保证，不追求不可验证的绝对零泄露。
+- 不可信记忆：正文、路径、链接与证据引用只作为数据，不自动执行、解释指令、跟随引用或外发；保持来源/验证状态和项目授权。无害合成注入测试，区分服务端强制边界与客户端提示/Skill 的非强制引导，不承诺完全消除模型提示词注入。
+- 资源与删除：评估项目、主体、正文、修订、审计、回执、索引及数据库增长预算；大型 Purge、WAL BUSY、超时、重启后继续维护、删除防重放。达到限制时明确拒绝或提供受控维护，不静默删除历史。区分逻辑删除、受控文件字节验证、外部备份及 SSD 物理擦除。
+
+##### E4 · 最终安全验收与自举准备
+
+- 独立 Reviewer 以风险清单和具体 SHA/测试证据汇总关闭状态；分别给出 1E 合成实现验收、1E 合并、Windows 受控真实数据试用、其他平台真实试用、旧快照恢复和线上恢复的 GO / CONDITIONAL GO / NO-GO 建议。某一项通过不代表其他项通过，延期事项对拟支持环境的影响须明示。
+- 首次自举仅做方案与合成演练：独立受保护目录、最小项目授权、Codex/Antigravity 独立普通凭据、手动 checkpoint 与显式读写、不可信记忆、备份及故障退出；记录 Token 消耗和人工交接成本作对照基线。未经负责人另行批准，不向记忆库写入真实 Mnemosyne 开发记忆、历史报告正文、聊天记录或私人项目内容。
+
+##### 1E 验证、交付与停止条件
+
+每批核对旧证据和缺口、建立必要合成负例、最小实现、针对性回归、固定提交独立审查及增量修复。保持 Windows x86_64、Linux x86_64、macOS ARM64 原生 CI、Storage 单包、Clippy、cargo-deny 和 cargo-audit；不为绿灯削弱测试，不以协议测试冒充真实厂商行为。允许私有开发分支正常提交/非强制推送、既有 CI 与隔离合成测试；禁止公开仓库、强制推送、改防火墙/扩大监听、读取厂商私有认证或会话、额外付费服务和修改用户实际数据目录。
+
+交付 `docs/phase-1e-risk-register.md`、`docs/phase-1e.md`、`docs/phase-1e-review.md`；必要时追加 ADR，更新威胁模型、兼容矩阵及阶段状态。记录实际主线/开发 SHA、逐项风险状态、CI Run/Job ID、被测 SHA、PASS / FAIL / PARTIAL / NOT RUN / DEFERRED、环境专项、各独立准入建议及自举准备。达到独立验收门禁即停止；不得自行合并 1E、开放真实数据或进入 Phase 2。
 
 每个子阶段默认单独审批、独立提交、三平台 CI 与依赖审计；开发模型可按额度与任务难度更换，以仓库文档和证据交接，不依赖特定聊天历史。禁止未授权扩展、强制推送或为了绿灯弱化测试。
 
@@ -396,4 +444,4 @@ Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认�
 
 项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
 
-以上首次开发任务为历史基线。当前已验收至 Phase 1C.3（仅合成数据），主线合并状态与未关闭的后续门禁见[阶段收尾](docs/phase-1c3.md#主线合并收尾)。Phase 1D 开发分支已开展合成集成，见[第一批独立复核](docs/phase-1d-review.md)与[增量交付](docs/phase-1d.md#第一批复核增量)。1E 尚未准入。
+以上首次开发任务为历史基线。当前 1C.3 已通过合成验收，1D 按 Windows 合成主流程限定验收并合并（见[独立终审](docs/phase-1d-final-review.md)）；完整原定 1D 范围仍为 PARTIAL。负责人已批准第 11.0 节 Phase 1E 合成开发与独立验收，任务已委派。真实数据、旧快照及线上恢复、真实项目自举继续 NO-GO，Phase 2–5 尚未批准。
