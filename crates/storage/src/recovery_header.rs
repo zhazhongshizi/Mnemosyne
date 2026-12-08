@@ -52,7 +52,11 @@ pub fn is_managed_recovery_database(path: &Path) -> Result<bool, StorageError> {
 /// witness. Validation/benchmark databases don't acquire daemon authority
 /// merely because they share a directory.
 pub(crate) fn recovery_witness_for_daemon(path: &Path) -> Result<bool, StorageError> {
-    if path.file_name() != Some(std::ffi::OsStr::new("mnemosyne.db")) {
+    if !path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|leaf| leaf.eq_ignore_ascii_case("mnemosyne.db"))
+    {
         return Ok(false);
     }
     match fs::symlink_metadata(path.with_file_name(".offline-recovery-witness-v1")) {

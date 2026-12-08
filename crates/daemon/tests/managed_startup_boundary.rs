@@ -61,7 +61,7 @@ async fn lone_recovery_witness_does_not_bootstrap_a_missing_database() {
     let witness = paths.data_dir.join(".offline-recovery-witness-v1");
     write_private_file_atomic(&witness, b"synthetic incomplete witness").unwrap();
     let config = DaemonConfig {
-        data_dir: Some(paths.data_dir),
+        data_dir: Some(paths.data_dir.clone()),
         credential_policy: CredentialPolicy::ProtectedFileOnly,
         ..DaemonConfig::default()
     };
@@ -72,6 +72,12 @@ async fn lone_recovery_witness_does_not_bootstrap_a_missing_database() {
         StorageWorker::open(StorageConfig::new(&paths.db_file)),
         Err(StorageError::Conflict(ref detail)) if detail.contains("verified offline admission")
     ));
+    let alternate_spelling = paths.data_dir.join("MNEMOSYNE.DB");
+    assert!(matches!(
+        StorageWorker::open(StorageConfig::new(&alternate_spelling)),
+        Err(StorageError::Conflict(ref detail)) if detail.contains("verified offline admission")
+    ));
+    assert!(!alternate_spelling.exists());
     assert!(!paths.db_file.exists());
     assert!(!paths.endpoint_file.exists());
     assert!(!paths.secret_file.exists());

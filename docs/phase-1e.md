@@ -36,3 +36,5 @@ bash tests/native-ext4-recovery.sh <绝对路径的隔离-ext4-锚点>
 拒绝可能仍会创建普通目录或更新锁诊断；不承诺完全零文件系统写入。官方备份文件输出仍须在未来启用受管流程前清点并禁用写入受管命名空间。
 
 [E1 运行入口未决设计](phase-1e-recovery-decision.md) · [E4 合成自举筹备](phase-1e-synthetic-bootstrap.md)
+
+在目录存在受管见证时，直接 StorageWorker 对 `mnemosyne.db` 的常见 ASCII 大小写形式同样先拒绝；Linux 合成普通拼写变体未创建文件。此范围不等于全部文件系统别名或 VFS 同对象保护，实际受管启动按负责人已批准的 A 继续关闭。
