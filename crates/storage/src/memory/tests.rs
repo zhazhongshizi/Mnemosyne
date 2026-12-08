@@ -3159,3 +3159,206 @@ async fn ordinary_reader_delays_purge_checkpoint_without_undoing_logical_commit(
     );
     worker.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn offline_candidate_transforms_only_the_shadow_and_preserves_purge() {
+    use crate::recovery_candidate::{SealedState, prepare, status};
+
+    let f = Fixture::new("offline-candidate").await;
+    let project_b = f
+        .storage
+        .create_project(f.admin, "B".to_owned())
+        .await
+        .unwrap()
+        .project_id;
+    f.storage
+        .set_project_grant(f.admin, f.principal, project_b, Some(Scope::Write))
+        .await
+        .unwrap();
+    let keep = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(f.project, "candidate-keep", "retained synth marker"),
+        )
+        .await
+        .unwrap();
+    use mnemosyne_protocol::memory::{CheckpointReference, WriteCheckpoint};
+    let checkpoint = f
+        .storage
+        .write_checkpoint(
+            f.agent,
+            WriteCheckpoint {
+                project_id: f.project,
+                idempotency_key: "candidate-checkpoint".to_owned(),
+                write_generation: None,
+                title: "Synthetic handoff".to_owned(),
+                completed: vec!["opaque task completed".to_owned()],
+                remaining: Vec::new(),
+                blockers: Vec::new(),
+                evidence_ref: None,
+                git_sha: Some("a".repeat(40)),
+                references: vec![CheckpointReference {
+                    memory_id: keep.memory_id,
+                    revision: keep.revision,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let erase = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(project_b, "candidate-erase", "removed synth marker"),
+        )
+        .await
+        .unwrap();
+    let deleted = f
+        .storage
+        .delete_memory(f.agent, change(project_b, &erase, "candidate-delete"))
+        .await
+        .unwrap();
+    f.storage
+        .purge_deleted_memory(f.admin, project_b, erase.memory_id, deleted.revision, 0)
+        .await
+        .unwrap();
+    let floor = f
+        .storage
+        .read(|conn| {
+            conn.query_row("SELECT last_accepted_ms FROM security_clock", [], |r| {
+                r.get(0)
+            })
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    let expected = SealedState {
+        operation_id: Uuid::new_v4(),
+        floor,
+        generation: 0,
+    };
+    let snapshot = f._directory.path().join("synthetic-snapshot.db");
+    f.storage.online_backup(&snapshot, 256).await.unwrap();
+    f.worker.shutdown().await.unwrap();
+
+    let candidate = f._directory.path().join("synthetic-candidate.db");
+    std::fs::copy(&snapshot, &candidate).unwrap();
+    let snapshot_before = std::fs::read(&snapshot).unwrap();
+    let mut shadow = Connection::open(&candidate).unwrap();
+    shadow.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    assert!(matches!(
+        prepare(&mut shadow, expected, floor - 1, || Ok(())),
+        Err(StorageError::ClockUnavailable)
+    ));
+    let different_generation = SealedState {
+        generation: 1,
+        ..expected
+    };
+    assert!(matches!(
+        prepare(&mut shadow, different_generation, floor, || Ok(())),
+        Err(StorageError::Conflict(ref msg)) if msg.contains("does not match seal")
+    ));
+    assert!(matches!(
+        prepare(&mut shadow, expected, floor, || Err(
+            StorageError::Cancelled
+        )),
+        Err(StorageError::Cancelled)
+    ));
+    assert!(status(&shadow, expected.operation_id).unwrap().is_none());
+    let baseline: (i64, i64, i64) = shadow
+        .query_row(
+            "SELECT (SELECT count(*) FROM identity_project_grants),
+                (SELECT count(*) FROM identity_agent_credentials WHERE revoked_at_ms IS NULL),
+                (SELECT write_generation FROM security_clock)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(baseline, (2, 1, 0));
+    let receipt = prepare(&mut shadow, expected, floor, || Ok(())).unwrap();
+    assert_eq!(
+        (receipt.grants_removed, receipt.revoked, receipt.generation),
+        (2, 1, 1)
+    );
+    assert!(receipt.receipts_reserved >= 1);
+    assert!(matches!(
+        prepare(&mut shadow, expected, floor, || Ok(())),
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(status(&shadow, Uuid::new_v4()).unwrap().is_none());
+    drop(shadow);
+    let readonly =
+        Connection::open_with_flags(&candidate, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        status(&readonly, expected.operation_id).unwrap(),
+        Some(receipt)
+    );
+    assert_eq!(std::fs::read(&snapshot).unwrap(), snapshot_before);
+    let after: (i64, i64, i64) = readonly
+        .query_row(
+            "SELECT (SELECT count(*) FROM identity_project_grants),
+                (SELECT count(*) FROM identity_agent_credentials WHERE revoked_at_ms IS NULL),
+                (SELECT write_generation FROM security_clock)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(after, (0, 0, 1));
+
+    assert_eq!(
+        readonly
+            .query_row(
+                "SELECT body FROM memory_revisions WHERE memory_id = ?1",
+                [keep.memory_id.0.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        "retained synth marker"
+    );
+    assert!(
+        readonly
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_checkpoint_refs
+                       WHERE checkpoint_memory_id = ?1 AND target_memory_id = ?2)",
+                params![
+                    checkpoint.memory_id.0.to_string(),
+                    keep.memory_id.0.to_string()
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    );
+    let purged = readonly
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM memory_revisions WHERE memory_id = ?1)
+            AND EXISTS (SELECT 1 FROM memory_erasure_tombstones WHERE memory_id = ?1)",
+            [erase.memory_id.0.to_string()],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(purged);
+    assert!(matches!(
+        crate::replay_guard::block_if_reserved(
+            &readonly,
+            &f.project.0.to_string(),
+            &f.principal.0.to_string(),
+            "memory_write",
+            "candidate-keep",
+            floor,
+        ),
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        crate::replay_guard::block_if_reserved(
+            &readonly,
+            &project_b.0.to_string(),
+            &f.principal.0.to_string(),
+            "memory_write",
+            "candidate-erase",
+            floor,
+        ),
+        Err(StorageError::Conflict(_))
+    ));
+}
