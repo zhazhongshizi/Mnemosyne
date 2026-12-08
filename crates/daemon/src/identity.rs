@@ -10,15 +10,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use mnemosyne_platform::{
-    CredentialManager, SecretToken, credentials::agent_credential_id,
+    CredentialManager, SecretToken,
+    credentials::{AgentBackendWriteError, agent_credential_id},
     workspace::canonical_workspace,
 };
 use mnemosyne_protocol::{
-    ErrorCode,
-    identity::{AdminIdentityRequest, WorkspaceLocation},
+    CredentialBackendKind, ErrorCode,
+    identity::{AdminIdentityRequest, CredentialId, PrincipalId, WorkspaceLocation},
 };
 use mnemosyne_storage::{
-    StorageError,
+    AgentIssuancePlan, StorageError, StorageHandle,
     clock_recovery::ClockRecoveryCandidate,
     identity::{AuthenticatedAgent, WorkspaceBinding},
 };
@@ -304,47 +305,68 @@ async fn execute_admin(
             }
             let token = SecretToken::generate_agent()
                 .map_err(|_| credential_error("agent credential generation failed"))?;
-            let verifier = token.agent_verifier();
-            let credential_id = agent_credential_id(&verifier);
+            let credential_id = agent_credential_id(&token.agent_verifier());
+            let (backend, fallback) =
+                CredentialManager::agent_delivery_backends(state.credentials.policy());
             let delivery = CredentialManager::for_agent(
                 &state.paths,
                 state.credentials.policy(),
                 credential_id,
             );
-            let (delivery, backend) = tokio::task::spawn_blocking(move || {
-                delivery
-                    .store_agent(&token)
-                    .map(|backend| (delivery, backend))
-            })
-            .await
-            .map_err(|_| credential_error("agent credential delivery interrupted"))?
-            .map_err(|_| credential_error("agent credential delivery failed"))?;
-            let result = storage
-                .record_agent_credential(
+            let (backend, expires_at_ms) = issue_with_journal(
+                storage,
+                AgentIssuancePlan {
                     admin,
-                    principal_id,
-                    credential_id,
-                    verifier,
+                    principal: principal_id,
+                    credential: credential_id,
+                    data_dir_id: state.paths.data_dir_id.clone(),
                     backend,
                     ttl_seconds,
-                )
-                .await;
-            match result {
-                Ok(expires_at_ms) => {
-                    json!({"credential_id": credential_id, "principal_id": principal_id, "credential_backend": backend, "expires_at_ms": expires_at_ms})
-                }
-                Err(err) => {
-                    if !matches!(
-                        tokio::task::spawn_blocking(move || delivery.revoke(backend)).await,
-                        Ok(Ok(()))
-                    ) {
-                        return Err(credential_error(
-                            "issuance failed and local secret cleanup did not complete",
-                        ));
-                    }
-                    return Err(err.into());
-                }
+                },
+                token,
+                fallback,
+                move |backend, token| delivery.store_agent_at(token, backend),
+            )
+            .await?;
+            json!({"credential_id": credential_id, "principal_id": principal_id,
+                "credential_backend": backend, "expires_at_ms": expires_at_ms})
+        }
+        AdminIdentityRequest::AgentIssuanceStatus { credential_id } => {
+            json!(storage.agent_issuance_status(credential_id).await?)
+        }
+        AdminIdentityRequest::ListAgentIssuances {
+            principal_id,
+            after_credential_id,
+        } => {
+            json!(
+                storage
+                    .list_agent_issuances(principal_id, after_credential_id)
+                    .await?
+            )
+        }
+        AdminIdentityRequest::CleanupAgentIssuance {
+            credential_id,
+            confirm,
+        } => {
+            if !confirm {
+                return Err(AdminError::Rejected(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::InvalidArgument,
+                    "unissued agent slot cleanup requires explicit confirmation",
+                ));
             }
+            let paths = state.paths.clone();
+            cleanup_with_journal(
+                storage,
+                admin,
+                credential_id,
+                paths.data_dir_id.clone(),
+                move |backend| {
+                    CredentialManager::cleanup_unissued_agent(&paths, credential_id, backend)
+                },
+            )
+            .await?;
+            json!(storage.agent_issuance_status(credential_id).await?)
         }
         AdminIdentityRequest::RevokeCredential { credential_id } => {
             let backend = storage
@@ -394,3 +416,84 @@ fn credential_error(message: &'static str) -> AdminError {
         message,
     )
 }
+
+/// Held under the existing management lock by the admin route. The closure
+/// addresses only this ordinary credential's exact pre-recorded backend slot.
+async fn issue_with_journal(
+    storage: &StorageHandle,
+    plan: AgentIssuancePlan,
+    token: SecretToken,
+    fallback: Option<CredentialBackendKind>,
+    deliver: impl Fn(CredentialBackendKind, &SecretToken) -> Result<(), AgentBackendWriteError>
+    + Send
+    + 'static,
+) -> Result<(CredentialBackendKind, i64), AdminError> {
+    let mut backend = plan.backend;
+    let admin = plan.admin;
+    let credential = plan.credential;
+    let verifier = token.agent_verifier();
+    storage.begin_agent_issuance(plan).await?;
+
+    let interrupted = || {
+        credential_error(
+            "agent credential delivery interrupted; reconcile issuance before retrying",
+        )
+    };
+    let (result, deliver, token) =
+        tokio::task::spawn_blocking(move || (deliver(backend, &token), deliver, token))
+            .await
+            .map_err(|_| interrupted())?;
+    let delivered = match (result, fallback) {
+        (Err(AgentBackendWriteError::UnavailableBeforeWrite), Some(alternative)) => {
+            storage
+                .retarget_prewrite_unavailable_agent_issuance(admin, credential)
+                .await?;
+            backend = alternative;
+            tokio::task::spawn_blocking(move || deliver(backend, &token))
+                .await
+                .map_err(|_| interrupted())?
+        }
+        (result, _) => result,
+    };
+    delivered.map_err(|_| {
+        credential_error("agent credential delivery unresolved; reconcile issuance before retrying")
+    })?;
+    // Never compensate a failed/unknown SQLite response with blind deletion.
+    // The status route can find either the committed row or the journal.
+    let expires_at_ms = storage
+        .commit_agent_issuance(admin, credential, verifier, backend)
+        .await?;
+    Ok((backend, expires_at_ms))
+}
+
+async fn cleanup_with_journal(
+    storage: &StorageHandle,
+    admin: PrincipalId,
+    credential: CredentialId,
+    data_dir_id: String,
+    cleanup: impl FnOnce(CredentialBackendKind) -> Result<(), mnemosyne_platform::PlatformError>
+    + Send
+    + 'static,
+) -> Result<(), AdminError> {
+    let Some(backend) = storage
+        .begin_unissued_agent_cleanup(admin, credential, data_dir_id)
+        .await?
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        tokio::task::spawn_blocking(move || cleanup(backend)).await,
+        Ok(Ok(()))
+    ) {
+        return Err(credential_error(
+            "unissued agent slot cleanup is still pending; reconcile before retrying",
+        ));
+    }
+    storage
+        .finish_unissued_agent_cleanup(admin, credential)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod issuance_tests;

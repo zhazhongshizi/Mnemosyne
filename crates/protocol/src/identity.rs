@@ -105,6 +105,17 @@ pub enum AdminIdentityRequest {
         principal_id: PrincipalId,
         ttl_seconds: u32,
     },
+    AgentIssuanceStatus {
+        credential_id: CredentialId,
+    },
+    ListAgentIssuances {
+        principal_id: PrincipalId,
+        after_credential_id: Option<CredentialId>,
+    },
+    CleanupAgentIssuance {
+        credential_id: CredentialId,
+        confirm: bool,
+    },
     ListAgentCredentials {
         principal_id: PrincipalId,
         after_credential_id: Option<CredentialId>,
@@ -166,6 +177,37 @@ pub struct AgentCredentialInfo {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AgentCredentialPage {
     pub items: Vec<AgentCredentialInfo>,
+    pub next_after_credential_id: Option<CredentialId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentIssuanceState {
+    Unknown,
+    Incomplete,
+    Committed,
+    CleanupPending,
+    Cleaned,
+}
+
+/// Admin-only, non-secret metadata. Committed is an issuance outcome, not a
+/// statement that the credential is currently active or that a provider is available.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentIssuanceInfo {
+    pub credential_id: CredentialId,
+    pub principal_id: Option<PrincipalId>,
+    pub credential_backend: Option<crate::CredentialBackendKind>,
+    pub data_dir_id: Option<String>,
+    pub state: AgentIssuanceState,
+    pub started_at_ms: Option<i64>,
+    pub issued_at_ms: Option<i64>,
+    pub expires_at_ms: Option<i64>,
+    pub revoked_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentIssuancePage {
+    pub items: Vec<AgentIssuanceInfo>,
     pub next_after_credential_id: Option<CredentialId>,
 }
 

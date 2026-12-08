@@ -18,6 +18,16 @@ use crate::{
 /// Never read from workspace files, CLI argv, or vendor configurations.
 pub const ENV_AUTH_TOKEN_VAR: &str = "MNEMOSYNE_AUTH_TOKEN";
 
+const AGENT_KEYRING_SERVICE: &str = "mnemosyne-local-agent";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgentBackendWriteError {
+    /// The native provider could not initialize; no slot write was attempted.
+    UnavailableBeforeWrite,
+    /// There is no affirmative proof that a selected slot is still absent.
+    Uncertain,
+}
+
 struct SecretBuffer<T: AsMut<[u8]>>(T);
 
 impl<T: AsMut<[u8]>> Drop for SecretBuffer<T> {
@@ -218,7 +228,7 @@ impl CredentialManager {
     pub fn for_agent(paths: &ResolvedPaths, policy: CredentialPolicy, id: CredentialId) -> Self {
         Self {
             policy,
-            keyring_service: "mnemosyne-local-agent".to_owned(),
+            keyring_service: AGENT_KEYRING_SERVICE.to_owned(),
             keyring_account: format!("{}-{}", paths.data_dir_id, id.0),
             secret_file: paths
                 .data_dir
@@ -227,12 +237,121 @@ impl CredentialManager {
         }
     }
 
-    pub fn store_agent(&self, token: &SecretToken) -> Result<CredentialBackendKind, PlatformError> {
-        if self.policy == CredentialPolicy::AutoSafe && !cfg!(target_os = "linux") {
-            self.write_os_keyring(token)?;
-            return Ok(CredentialBackendKind::OsKeyring);
+    /// The second value permits a file fallback only if provider initialization
+    /// fails before a native write, not for write/read-back ambiguity.
+    pub const fn agent_delivery_backends(
+        policy: CredentialPolicy,
+    ) -> (CredentialBackendKind, Option<CredentialBackendKind>) {
+        match policy {
+            CredentialPolicy::ProtectedFileOnly => {
+                (CredentialBackendKind::ProtectedSecretFile, None)
+            }
+            CredentialPolicy::OsKeyringOnly => (CredentialBackendKind::OsKeyring, None),
+            CredentialPolicy::AutoSafe => (
+                CredentialBackendKind::OsKeyring,
+                if cfg!(target_os = "linux") {
+                    Some(CredentialBackendKind::ProtectedSecretFile)
+                } else {
+                    None
+                },
+            ),
         }
-        self.store_secret(token)
+    }
+
+    pub fn store_agent(&self, token: &SecretToken) -> Result<CredentialBackendKind, PlatformError> {
+        let (backend, fallback) = Self::agent_delivery_backends(self.policy);
+        let failed =
+            |_| PlatformError::InsecureCredentialStorage("agent credential delivery failed".into());
+        match (self.store_agent_at(token, backend), fallback) {
+            (Ok(()), _) => Ok(backend),
+            (Err(AgentBackendWriteError::UnavailableBeforeWrite), Some(alternative)) => {
+                self.store_agent_at(token, alternative).map_err(failed)?;
+                Ok(alternative)
+            }
+            (Err(err), _) => Err(failed(err)),
+        }
+    }
+
+    /// Address exactly the previously recorded ordinary Agent slot/backend.
+    pub fn store_agent_at(
+        &self,
+        token: &SecretToken,
+        backend: CredentialBackendKind,
+    ) -> Result<(), AgentBackendWriteError> {
+        use AgentBackendWriteError::{UnavailableBeforeWrite, Uncertain};
+        if self.keyring_service != AGENT_KEYRING_SERVICE || !token.agent {
+            return Err(Uncertain);
+        }
+        match backend {
+            CredentialBackendKind::OsKeyring => {
+                let entry = keyring::Entry::new(&self.keyring_service, &self.keyring_account)
+                    .map_err(|e| match e {
+                        keyring::Error::NoDefaultStore => UnavailableBeforeWrite,
+                        _ => Uncertain,
+                    })?;
+                Self::write_verified_keyring_entry(&entry, token).map_err(|_| Uncertain)
+            }
+            CredentialBackendKind::ProtectedSecretFile => {
+                self.write_protected_file(token).map_err(|_| Uncertain)?;
+                let stored = self.read_protected_file().map_err(|_| Uncertain)?;
+                if bool::from(token.hex.ct_eq(&stored.hex)) {
+                    Ok(())
+                } else {
+                    Err(Uncertain)
+                }
+            }
+            CredentialBackendKind::EnvOverride => Err(Uncertain),
+        }
+    }
+
+    /// Called only after a durable DB fence proves this recorded ordinary slot
+    /// cannot authorize. Recheck the exact selector before removal. Do not use
+    /// this for administrator rotation or for committed Agent revocation.
+    pub fn cleanup_unissued_agent(
+        paths: &ResolvedPaths,
+        id: CredentialId,
+        backend: CredentialBackendKind,
+    ) -> Result<(), PlatformError> {
+        let slot = Self::for_agent(paths, CredentialPolicy::ProtectedFileOnly, id);
+        let unresolved = || {
+            PlatformError::InsecureCredentialStorage(
+                "unissued agent slot could not be safely reconciled".to_owned(),
+            )
+        };
+        let matches_selector =
+            |token: &SecretToken| agent_credential_id(&token.agent_verifier()) == id;
+        match backend {
+            CredentialBackendKind::OsKeyring => {
+                let entry = keyring::Entry::new(&slot.keyring_service, &slot.keyring_account)
+                    .map_err(|_| unresolved())?;
+                let secret = match entry.get_secret() {
+                    Ok(bytes) => SecretBuffer(bytes),
+                    Err(keyring::Error::NoEntry) => return Ok(()),
+                    Err(_) => return Err(unresolved()),
+                };
+                let token = parse_secret_bytes(&secret.0).map_err(|_| unresolved())?;
+                if !matches_selector(&token) {
+                    return Err(unresolved());
+                }
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                    Err(_) => Err(unresolved()),
+                }
+            }
+            CredentialBackendKind::ProtectedSecretFile => {
+                match fs::symlink_metadata(&slot.secret_file) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(_) => return Err(unresolved()),
+                    Ok(_) => {}
+                }
+                let token = slot.read_protected_file().map_err(|_| unresolved())?;
+                if !matches_selector(&token) {
+                    return Err(unresolved());
+                }
+                slot.revoke(backend)
+            }
+            CredentialBackendKind::EnvOverride => Err(unresolved()),
+        }
     }
 
     pub fn load_agent(&self, id: CredentialId) -> Result<SecretToken, PlatformError> {
@@ -424,6 +543,13 @@ impl CredentialManager {
             keyring::Entry::new(&self.keyring_service, &self.keyring_account).map_err(|_| {
                 PlatformError::InsecureCredentialStorage("OS keyring unavailable".to_owned())
             })?;
+        Self::write_verified_keyring_entry(&entry, token)
+    }
+
+    fn write_verified_keyring_entry(
+        entry: &keyring::Entry,
+        token: &SecretToken,
+    ) -> Result<(), PlatformError> {
         entry.set_secret(&token.hex).map_err(|_| {
             PlatformError::InsecureCredentialStorage("OS keyring write failed".to_owned())
         })?;

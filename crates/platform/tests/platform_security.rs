@@ -493,3 +493,27 @@ fn isolated_native_keyring_read_child() {
         _ => panic!("invalid expected synthetic slot state"),
     }
 }
+
+#[test]
+fn exact_unissued_agent_file_cleanup_leaves_other_synthetic_slots_alone() {
+    use mnemosyne_platform::credentials::agent_credential_id;
+    let temp = TempDirGuard::new("unissued-agent-file");
+    let paths = resolve_and_prepare_paths(Some(&temp.0.join("data")), None).unwrap();
+    let admin = CredentialManager::new(&paths, CredentialPolicy::ProtectedFileOnly);
+    let (admin_token, backend) = admin.initialize_or_rotate(true).unwrap();
+    let first = SecretToken::generate_agent().unwrap();
+    let neighboring = SecretToken::generate_agent().unwrap();
+    let first_id = agent_credential_id(&first.agent_verifier());
+    let neighbor_id = agent_credential_id(&neighboring.agent_verifier());
+    let first_slot =
+        CredentialManager::for_agent(&paths, CredentialPolicy::ProtectedFileOnly, first_id);
+    let neighbor =
+        CredentialManager::for_agent(&paths, CredentialPolicy::ProtectedFileOnly, neighbor_id);
+    first_slot.store_agent_at(&first, backend).unwrap();
+    neighbor.store_agent_at(&neighboring, backend).unwrap();
+    CredentialManager::cleanup_unissued_agent(&paths, first_id, backend).unwrap();
+    assert!(first_slot.load_agent(first_id).is_err());
+    CredentialManager::cleanup_unissued_agent(&paths, first_id, backend).unwrap();
+    assert_eq!(neighbor.load_agent(neighbor_id).unwrap(), neighboring);
+    assert_eq!(admin.load(Some(backend)).unwrap().0, admin_token);
+}
