@@ -3744,3 +3744,77 @@ async fn native_ext4_recovery_storage_child() {
     ));
     worker.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn utf8_request_budget_rejects_without_consuming_key_or_writing_history() {
+    use mnemosyne_protocol::memory::SearchMemory;
+
+    let f = Fixture::new("utf8-resource-budget").await;
+    let before = f.counts().await;
+    let too_many_bytes = "字".repeat(MAX_BODY_BYTES / "字".len() + 1);
+    assert!(too_many_bytes.len() > MAX_BODY_BYTES);
+    assert!(too_many_bytes.chars().count() < MAX_BODY_BYTES);
+    assert!(matches!(
+        f.storage
+            .create_memory(f.agent, create(f.project, "budget-key", &too_many_bytes))
+            .await,
+        Err(StorageError::InvalidArgument(_))
+    ));
+    assert_eq!(f.counts().await, before);
+
+    let bounded =
+        "字".repeat(MAX_BODY_BYTES / "字".len()) + &"a".repeat(MAX_BODY_BYTES % "字".len());
+    assert_eq!(bounded.len(), MAX_BODY_BYTES);
+    let saved = f
+        .storage
+        .create_memory(f.agent, create(f.project, "budget-key", &bounded))
+        .await
+        .unwrap();
+    let same = f
+        .storage
+        .create_memory(f.agent, create(f.project, "budget-key", &bounded))
+        .await
+        .unwrap();
+    assert_eq!(same, saved);
+    let after = f.counts().await;
+    assert_eq!(
+        after,
+        (before.0 + 1, before.1 + 1, before.2 + 1, before.3 + 1)
+    );
+
+    for (query, limit) in [
+        ("字".repeat(43), Some(1)),
+        ("字".repeat(3), Some(MAX_PAGE_SIZE + 1)),
+    ] {
+        let search = f
+            .storage
+            .search_memories(
+                f.agent,
+                SearchMemory {
+                    project_id: f.project,
+                    query,
+                    cursor: None,
+                    limit,
+                },
+            )
+            .await;
+        assert!(matches!(search, Err(StorageError::InvalidArgument(_))));
+    }
+    let search = f
+        .storage
+        .search_memories(
+            f.agent,
+            SearchMemory {
+                project_id: f.project,
+                query: "字".repeat(3),
+                cursor: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.items.len(), 1);
+    assert_eq!(search.items[0].memory_id, saved.memory_id);
+    assert_eq!(f.counts().await, after);
+    f.worker.shutdown().await.unwrap();
+}

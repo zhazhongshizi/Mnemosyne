@@ -34,3 +34,5 @@ bash tests/native-ext4-recovery.sh <绝对路径的隔离-ext4-锚点>
 
 工作区正常搬移后的管理查找/登记由当前 HTTP 控制层返回通用 409。管理员需保存原工作区 ID，确认确实搬移后，用原 ID 显式解绑，再把新路径绑定到预期项目；不依路径或新目录推断权限。对已搬移的同一对象不自动改库，也不允许另一项目覆盖原登记。此次证据来自 Linux 原生目录搬移、PAL 规范化与 Storage 契约回归；实际 HTTP/CLI 演练、Windows 联接和 WSL 映射实机及完整路径 TOCTOU 仍 NOT RUN。
 拒绝可能仍会创建普通目录或更新锁诊断；不承诺完全零文件系统写入。官方备份文件输出仍须在未来启用受管流程前清点并禁用写入受管命名空间。
+
+[E1 运行入口未决设计](phase-1e-recovery-decision.md) · [E4 合成自举筹备](phase-1e-synthetic-bootstrap.md)

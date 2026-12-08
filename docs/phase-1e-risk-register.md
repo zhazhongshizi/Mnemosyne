@@ -26,3 +26,13 @@
 ### E2.1 目录搬移 · 有限加固
 
 在 Linux x86_64 / Rust 1.96.0 通过 `cargo test --offline --locked -p mnemosyne-daemon --test workspace_relocation`。同一目录对象实际搬移到新路径后，管理员查询与重复登记都请求先解绑旧工作区再显式绑定当前路径，不会返回陈旧路径、自动改库或改变项目归属。搬移期间其他项目不能登记同一对象；显式本项目解绑、再绑定通过。该测试不证明全祖先链 TOCTOU；Windows 目录联接/WSL 的实机专项仍待复核，三平台着重核对本次原生回归。
+
+### E3 独立增量：引用惰性与排名风险
+
+Linux x86_64 / Rust 1.96.0，`cargo test --offline --locked -p mnemosyne-daemon --test daemon_security_and_lifecycle opaque_synthetic_evidence_does_not_contact_its_listener` **PASS（1/1）**。真实合成 HTTP MCP 写、读、人工审核及检索保留来源/审核状态区分，返回选定数量的结果；在整个受测 daemon 生命周期中没有连接测试自己新建的纯本机回环监听器。此项只证明受测 URL 在这些实际请求中未被 daemon 自动解引用；不推及任意正文、文件/命令执行、第三方模型或所有注入场景。
+
+现行共享 FTS5 按项目和 active 范围过滤，但没有隔离 BM25 的全库统计，耗时也不独立。若必须保持 [ADR-003](adr/003-storage.md) 的 SQLite BM25 边界，最清楚的方案是同库每项目独立 FTS 索引以保留业务事务原子性；还需限定项目和 schema 数量、无副作用的索引迁移和重建预算、可确定的项目索引命名及恢复 preflight 对动态 schema 的精确核验。将通用 vocab 或当前项目过滤直接视作精确项目 BM25 是不成立的。改用确定性项目内排序会改变已接受 ADR，需要单独决定。本批不改变排名或声称零时序泄露。
+
+当前请求、查询和单条字段有边界，但不是项目/主体的持续磁盘预算。未设置覆盖正文、历史、审计、回执、索引的持久总额；任何未来限额需要定义超额时明确拒绝或由管理员执行维护，不能隐式删历史。资源总额治理继续 PARTIAL。
+
+同一 Linux 基线的 `cargo test --offline --locked -p mnemosyne-storage utf8_request_budget_rejects_without_consuming_key_or_writing_history` **PASS（1/1）**：按 UTF-8 字节拒绝超额正文、查询和页大小，拒绝的写调用不占用幂等键、不增加正文/修订/审计/回执；用原键和刚好 4096 字节合成正文可合法提交及对账。这证明的是单请求契约，不是持续磁盘配额或性能上界。
