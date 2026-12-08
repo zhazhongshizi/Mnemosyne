@@ -1,26 +1,26 @@
 # Phase 1E · 风险登记
 
-开发基线：`962bcb2382c7af498bb11ab8426be2aaf4978f0e`，PLAN v0.3。仅限隔离的新建合成库、合成备份及专用凭据。本登记不是最终验收，**真实数据、既有历史快照、线上恢复、真实自举仍为 NO-GO**。
+开发基线：`962bcb2382c7af498bb11ab8426be2aaf4978f0e`，PLAN v0.3。仅限隔离的新建合成库、合成备份及专用凭据。本登记归集开发证据，固定审查目标为 `7ece556adaf0e97de147146c868616f9b6c43e77`；最终意见见[独立终审](phase-1e-final-review.md)，**真实数据、既有历史快照、线上恢复、真实自举仍为 NO-GO**。
 
 | 风险／历史来源 | 实际影响与已有证据 | Phase 1E 处理及验收标准 | 平台范围／状态 |
 | --- | --- | --- | --- |
-| E1 · [1C.1 终审 High](phase-1c1-review.md)、[1C.3 终审 §2.7](phase-1c3-final-review.md) | 旧同版本合法快照可能带回撤销凭据、陈旧授权、Purge 内容、写代次、回执及时间状态。旧预检只能证明结构兼容。 | 禁止 daemon 目标库原始页覆盖。按 [ADR-008 提案](adr/008-offline-recovery.md)验证同安装独立见证、受限离线封存、撤旧授权与代次、非平凡正向恢复、边缘拒绝和不明结果只读对账。无独立可信状态不能宣称识别整体回退。 | 通用原始覆盖拒绝已做合成回归；受限候选与故障证据待补。真实数据、旧快照、线上恢复门禁 |
-| E2.1 · [1B.1 终审 M1b](phase-1b-hardening-review.md)、[1C.1 工作区检查](phase-1c1-review.md) | 私有叶、NOFOLLOW 和别名回归不能证明祖先、权限检查、同对象打开/替换全部绑定；目录移动可能仍显示旧登记。 | 保护受信目录锚点，在 PAL 验证实际对象和完整祖先链；分别核对数据/运行/备份和恢复边界、Windows reparse、Unix symlink、工作区别名。支持范围外安全拒绝。 | Tier 1 各自验证；非默认挂载和 WSL 不借用本地文件系统结论。PARTIAL，拟支持真实路径的门禁 |
-| E2.2 · [1C.1 凭据审查](phase-1c1-review.md)、[1C.3 终审 §3](phase-1c3-final-review.md) | 已有验证值、撤销与保护文件的合成覆盖；真实钥匙串、凭据生命周期和签发未知结果仍有专项缺口。 | Windows Credential Manager、macOS Keychain、Linux Secret Service、保护文件分别验证签发、读取、轮换、撤销和部分失效；普通 Agent 不回退 admin。 | 真实桌面钥匙串专项 NOT RUN；原生编译不能替代。受支持真实环境的门禁 |
-| E3.1 · [1C.2 §7](phase-1c2-review.md)、[1C.3 §3](phase-1c3-final-review.md) | SQLite/请求事务故障和合成重启已有证据；切换、COMMIT 结果不明、恢复见证更新中断、真实断电仍不同。 | 验证正文、修订、索引、审计和回执一致性；恢复各边界只读核对，不猜回滚、不自动重放；区分进程退出、合成 I/O 和实际断电。 | 核心 PARTIAL；真实断电 NOT RUN，恢复与真实接入门禁 |
+| E1 · [1C.1 终审 High](phase-1c1-review.md)、[1C.3 终审 §2.7](phase-1c3-final-review.md) | 旧同版本合法快照可能带回撤销凭据、陈旧授权、Purge 内容、写代次、回执及时间状态。旧预检只能证明结构兼容。 | 禁止 daemon 目标库原始页覆盖。按 [ADR-008 提案](adr/008-offline-recovery.md)验证同安装独立见证、受限离线封存、撤旧授权与代次、非平凡正向恢复、边缘拒绝和不明结果只读对账。无独立可信状态不能宣称识别整体回退。 | PARTIAL：通用原始覆盖和实际受管启动拒绝；隔离 Linux ext4 候选与两个中断窗口有合成证据。无实际受管恢复。真实数据、旧快照、线上恢复门禁 |
+| E2.1 · [1B.1 终审 M1b](phase-1b-hardening-review.md)、[1C.1 工作区检查](phase-1c1-review.md) | 私有叶、NOFOLLOW 和别名回归不能证明祖先、权限检查、同对象打开/替换全部绑定；目录移动可能仍显示旧登记。 | 保护受信目录锚点，在 PAL 验证实际对象和完整祖先链；分别核对数据/运行/备份和恢复边界、Windows reparse、Unix symlink、工作区别名。支持范围外安全拒绝。 | PARTIAL：Windows 同句柄 ACL 定向实测、Linux 工作区目录搬移验证。目录项替换、完整祖先链、非默认挂载和 WSL 不沿用局部证据。真实路径门禁 |
+| E2.2 · [1C.1 凭据审查](phase-1c1-review.md)、[1C.3 终审 §3](phase-1c3-final-review.md) | 已有验证值、撤销与保护文件的合成覆盖；真实钥匙串、凭据生命周期和签发未知结果仍有专项缺口。 | Windows Credential Manager、macOS Keychain、Linux Secret Service、保护文件分别验证签发、读取、轮换、撤销和部分失效；普通 Agent 不回退 admin。 | PARTIAL：Windows TUF 的 `OsKeyringOnly` 合成隔离专项在历史 `17d1096` PASS；macOS Keychain、Linux Secret Service 的实际后端仍 NOT RUN。原生编译不能替代 |
+| E3.1 · [1C.2 §7](phase-1c2-review.md)、[1C.3 §3](phase-1c3-final-review.md) | SQLite/请求事务故障和合成重启已有证据；切换、COMMIT 结果不明、恢复见证更新中断、真实断电仍不同。 | 验证正文、修订、索引、审计和回执一致性；恢复各边界只读核对，不猜回滚、不自动重放；区分进程退出、合成 I/O 和实际断电。 | PARTIAL：Purge 事务与普通读者阻塞 WAL 后的实际合成进程退出回归已在固定原生矩阵通过；实际断电、设备故障与真实厂商回执 NOT RUN |
 | E3.2 · [1C.3 §2.2](phase-1c3-final-review.md) | 项目条件在排序与分页前，但全局 BM25 统计可能影响项目内排序，查询耗时受数据库整体状态影响。 | 定义排名和时序保证；用隔离合成语料核实候选、排序、资源、分页和短词。逻辑隔离不等于统计或时序隔离。 | Tier 1 PARTIAL；合成开发可继续，真实支持范围待定 |
-| E3.3 · [1C.3 §3](phase-1c3-final-review.md)、[1D 终审](phase-1d-final-review.md) | 来源与人工审核分离，核心不自动执行正文或跟随证据；模型行为不是强制安全边界。 | 核查返回的 provenance，用无害合成文本验证不触发外部动作；不承诺消除模型提示注入。 | 核心证据可沿用，新增 NOT RUN；受控真实试用前确定约束 |
-| E3.4 · [1C.2 Low](phase-1c2-review.md)、[1C.3 §2.5–6](phase-1c3-final-review.md) | 单次/查询/队列有界不等于库内增长有界。已有大型合成清除、WAL BUSY 后续回归；不能证明外部备份或物理介质清除。 | 度量项目和主体的正文、修订、索引、审计、回执预算；明确拒绝或人工维护，不静默裁历史；持续区分逻辑清除和介质擦除。 | 三平台 PARTIAL，真实容量与介质治理门禁 |
-| E4 · [1D 最终复核](phase-1d-final-review.md) | Windows 双官方 CLI/双 Desktop 合成主流程验收；真实客户端边缘证据保留。 | Linux/macOS 官方 CLI 与 Desktop、App Stop、同会话重连、真实派发后取消/丢回执、完整逐调用轨迹、未测包装分别登记；不复跑已有充分证据的模型。 | DEFERRED / NOT RUN / PARTIAL，不阻塞合成开发 |
+| E3.3 · [1C.3 §3](phase-1c3-final-review.md)、[1D 终审](phase-1d-final-review.md) | 来源与人工审核分离，核心不自动执行正文或跟随证据；模型行为不是强制安全边界。 | 核查返回的 provenance，用无害合成文本验证不触发外部动作；不承诺消除模型提示注入。 | 限定增量 PASS：合成本机 HTTP 惰性证据引用回归；真实客户端注入/其他引用类型不外推，继续受控真实试用门禁 |
+| E3.4 · [1C.2 Low](phase-1c2-review.md)、[1C.3 §2.5–6](phase-1c3-final-review.md) | 单次/查询/队列有界不等于库内增长有界。已有大型合成清除、WAL BUSY 后续回归；不能证明外部备份或物理介质清除。 | 度量项目和主体的正文、修订、索引、审计、回执预算；明确拒绝或人工维护，不静默裁历史；持续区分逻辑清除和介质擦除。 | PARTIAL：项目 8192 条保留修订的准入门限通过固定 CI，不是磁盘/主体配额；设备与物理介质治理仍未验证 |
+| E4 · [1D 最终复核](phase-1d-final-review.md) | Windows 双官方 CLI/双 Desktop 合成主流程验收；真实客户端边缘证据保留。 | Linux/macOS 官方 CLI 与 Desktop、App Stop、同会话重连、真实派发后取消/丢回执、完整逐调用轨迹、未测包装分别登记；不复跑已有充分证据的模型。 | 历史无模型协议交接限定 PASS；最小授权与启动结果未知的清理不是该证据；真客户端边缘仍按 1D 延期范围 NOT RUN / PARTIAL |
 
-本批云端证据：Linux x86_64 / Rust 1.96.0，`cargo test --offline --locked -p mnemosyne-storage` 共 **45 PASS**，含 x2 daemon 快照拒绝、迁移后重启检查及合成验证库正向恢复。此处没有三平台结果、旧快照实际恢复或真实数据结果。
+早期批次云端证据（不同于最终固定 CI）：Linux x86_64 / Rust 1.96.0，`cargo test --offline --locked -p mnemosyne-storage` 共 **45 PASS**，含 x2 daemon 快照拒绝、迁移后重启检查及合成验证库正向恢复。此处没有三平台结果、旧快照实际恢复或真实数据结果。
 
 ### E1 后续证据：候选与见证，不是启用恢复
 
 - **v11 是实际 schema 迁移**。使用隔离 SQLite 库验证 v10→v11 失败回滚、重试成功；候选准备仍为测试专用，不启用 daemon/CLI/网络恢复。准备收据与实际激活结果严格区分。
-- 候选只接受精确已见证映像下的预期时间下界和代次，按版本检查完整 schema；测试外层见证、来自受审政策的时间和确切封存字节匹配尚待接通。候选 SQL 使用 256 MiB、15 秒、50,000 个安全记账行的保守限制；外层文件读取/摘要同样需要有界。由当前 active 修订在隔离事务中重建 FTS，而非只检查索引成员关系。旧授权、凭据与请求代次不继承。
+- 候选只接受精确已见证映像下的预期时间下界和代次，按版本检查完整 schema；候选与确切封存字节及见证的衔接已有隔离 ext4 夹具证据；真实运行时与受审时间政策尚未接通。候选 SQL 使用 256 MiB、15 秒、50,000 个安全记账行的保守限制；外层文件读取/摘要同样需要有界。由当前 active 修订在隔离事务中重建 FTS，而非只检查索引成员关系。旧授权、凭据与请求代次不继承。
 - 无正文结果通过项目、主体、操作与键 HMAC、历史代次来定位；只保留尚可能有效且仍是 active 的已提交目标，在当前仍 active 时才返回。Purge 随目标修订删除状态行。未来读状态入口必须重验当前身份/项目授权和可信时间；没有状态统一按未知或不可用处理，不自动重复提交。
-- Linux 见证原语测试了严格路径打开、受保护的固定对象、先同步内容再重命名并同步父目录。合成目录同步故障以“不确定”结束；不能据此证明物理断电、Windows/macOS 能力或 SQLite 及整个运行目录的 M1b。见证绑定、daemon 开机阻断、文件切换与独立激活证明仍待落地。
+- Linux 见证原语测试了严格路径打开、受保护的固定对象、先同步内容再重命名并同步父目录。合成目录同步故障以“不确定”结束；不能据此证明物理断电、Windows/macOS 能力或 SQLite 及整个运行目录的 M1b。两次切换中断后保守处理已有测试夹具证明，也已在实际普通启动增加拒绝门禁；仍缺受管启动接入、运行时 VFS 对象绑定与真实激活证明。
 - 云端 Linux / Rust 1.96.0：Storage 47/47；之后补测同一候选用例中的正常删除/Purge 级联清理，PASS。Linux 单项见证试验 PASS。受影响两包 Clippy PASS（添加最后一项测试断言前）；三平台以当前代码 CI 为准。
 
 ### E2.1 目录搬移 · 有限加固
@@ -46,4 +46,12 @@ Linux x86_64 / Rust 1.96.0，`cargo test --offline --locked -p mnemosyne-daemon 
 
 这是项目级写入准入，不是主体公平配额或全库空间治理。审计、回执、索引、项目总数、WAL 峰值、真实磁盘满时的保留空间仍独立待验证。触顶前应人工规划容量；超额项目仍可读、核对回执及执行原有维护，不能把容量拒绝误作丢回执或队列暂满。共享 BM25 排名及真实数据/恢复门禁不变。
 
-云端 Linux x86_64 / Rust 1.96.0：`retained_project_revision_capacity_preserves_replay_privacy_actions_and_other_projects`、`synthetic_purge_streams_a_large_target_history_and_reserves_each_writers_keys` 及 Daemon 的映射单元测试 `project_revision_capacity_is_not_queue_backpressure_or_transport_rejection` 均通过。第一个测试用合成历史验证达到真实 8192 行、同键回读、拒绝不耗键/CAS、跨项目写、超限归档和软删除、受控 Purge 与只读察看结果、失效凭据拒绝及腾出容量后明确提交。仅验证 Storage 与错误映射；此增量的其他原生平台、官方客户端及新的端到端传输均未运行。
+云端 Linux x86_64 / Rust 1.96.0：`retained_project_revision_capacity_preserves_replay_privacy_actions_and_other_projects`、`synthetic_purge_streams_a_large_target_history_and_reserves_each_writers_keys` 及 Daemon 的映射单元测试 `project_revision_capacity_is_not_queue_backpressure_or_transport_rejection` 均通过。第一个测试用合成历史验证达到真实 8192 行、同键回读、拒绝不耗键/CAS、跨项目写、超限归档和软删除、受控 Purge 与只读察看结果、失效凭据拒绝及腾出容量后明确提交。上述是开发时的 Linux 定向证据。后续固定提交 `7ece556` 在三平台原生 CI 的工作区测试、独立 Storage 检查和协议 smoke 均通过；并不代表新增的真实厂商客户端、该限额的独立端到端触顶或新的网络互操作实测。
+
+
+### 当前固定证据与剩余门禁
+
+- 固定 `7ece556` 的 Windows x86_64、Linux x86_64、macOS ARM64 与依赖审计见[阶段记录](phase-1e.md#固定提交与-ci-证据)。旧失败、修补和重跑分别绑定实际提交，不以当前绿灯抹去旧失败。
+- Windows 同句柄 ACL 是 TUF 在 `18971f9` 加精确 E2 单补丁的 5/5；另一轮历史 `17d1096` 的 `OsKeyringOnly` 与显式 Arch WSL2 Interop 是两项不同实机证据。不得将历史原生后端、覆盖范围或清理标志归给当前 SHA，也不得以 PATH/ACL PASS 关闭 M1b。
+- 异常终止只证明合成 Storage 进程退出后墓碑、清除、防重放、对照记录与显式 WAL 维护语义，不等于物理断电、设备故障、厂商实际丢回执或恢复。共享 BM25 统计、计时侧差异、项目/主体全盘资源配额仍开放；不同信任域暂不共库。拟支持时另行审查项目专属索引或修改排序及 ADR。
+- 实际受管恢复保持拒绝（A）。真实数据、旧快照、线上恢复及真实项目自举 NO-GO；合成实现与合并的建议均为 CONDITIONAL GO，合成整体 PARTIAL、未获批准合并；不因流水线通过而自动批准。新目录真实试用门槛见[独立终审](phase-1e-final-review.md#4-受控新目录的后续门槛不要求先开启-e1)。

@@ -24,7 +24,7 @@ cargo test --offline --locked -p mnemosyne-platform --test platform_security req
 ```powershell
 wsl --list --verbose
 $env:MNEMOSYNE_WSL_TEST_DISTRO = '<上一步精确显示的 Arch WSL2 名称>'
-cargo test --offline --locked -p mnemosyne --test wsl2_interop win_wsl2_interop::wsl2_guest_invokes_windows_native_stdio_bridge_and_shares_daemon_instance -- --exact --nocapture
+cargo test --offline --locked -p mnemosyne-cli --test wsl2_interop win_wsl2_interop::wsl2_guest_invokes_windows_native_stdio_bridge_and_shares_daemon_instance -- --exact --nocapture
 Remove-Item Env:MNEMOSYNE_WSL_TEST_DISTRO
 ```
 

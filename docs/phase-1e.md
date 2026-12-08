@@ -1,6 +1,6 @@
-# Phase 1E · 安全验收与自举准备（开发中）
+# Phase 1E · 安全验收与自举准备（E4 独立终审）
 
-本轮基线 `962bcb2382c7af498bb11ab8426be2aaf4978f0e`。风险与历史证据见[登记](phase-1e-risk-register.md)。这些证据仅用新建的合成库和凭据。Phase 1E 未验收、未合并。真实记忆、既有快照、线上恢复和真实自举继续 **NO-GO**。
+开发基线及当前 main 为 `962bcb2382c7af498bb11ab8426be2aaf4978f0e`。固定 E4 审查对象为 `7ece556adaf0e97de147146c868616f9b6c43e77`，其 CI 已通过，[独立终审](phase-1e-final-review.md)建议限定合成范围 **CONDITIONAL GO**，整体 **PARTIAL**；合并为有条件建议，须等负责人另行批准，尚未执行。风险与历史证据见[登记](phase-1e-risk-register.md)。这些证据仅用新建的合成库和凭据。真实记忆、既有快照、线上恢复和真实自举继续 **NO-GO**。
 
 ## E1 已验证的有限合成流程
 
@@ -39,8 +39,34 @@ bash tests/native-ext4-recovery.sh <绝对路径的隔离-ext4-锚点>
 
 在目录存在受管见证时，直接 StorageWorker 对 `mnemosyne.db` 的常见 ASCII 大小写形式同样先拒绝；Linux 合成普通拼写变体未创建文件。此范围不等于全部文件系统别名或 VFS 同对象保护，实际受管启动按负责人已批准的 A 继续关闭。
 
-**E4 模型无关合成协议演练 PASS**。从当前源码构建实际 CLI，以 `--rehearse-1e` 执行明确手动 checkpoint 交接、独立观察和隔离清理；模型调用 0。不报告人均节省人工或用量，未涉及正式客户端、真实自举或任何恢复。复现命令、操作计数和界限见[演练记录](phase-1e-synthetic-bootstrap.md)。
+**E4 历史模型无关合成协议演练 PASS**。从演练实现版本构建实际 CLI，以 `--rehearse-1e` 执行明确手动 checkpoint 交接、独立观察和隔离清理；模型调用 0。不报告人均节省人工或用量，未涉及正式客户端、真实自举或任何恢复。复现命令、操作计数和界限见[演练记录](phase-1e-synthetic-bootstrap.md)。
 
 ### E3 · 合成 Purge 提交后进程中断
 
-Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage --test crash_recovery committed_purge_remains_reconcilable_after_process_exit -- --exact` PASS。在独立合成子进程内，正常 SQLite 只读快照使已提交 Purge 的 WAL TRUNCATE 返回 BUSY，随后进程在保持两个句柄且未返回业务结果的情况下直接退出。父进程重开前确认 WAL 有未截断帧；重开后，墓碑只读核对、删除后的正文/修订/索引/回执缺失、唯一 Purge 审计、旧键拒绝、同项目对照记忆及再次截断均得到验证，没有重做 Purge。该测试补充已验收的优雅停机版本，不代表物理断电、文件系统故障、HTTP/客户端实际丢回执、其他原生平台、真实快照恢复或设备擦除。
+Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage --test crash_recovery committed_purge_remains_reconcilable_after_process_exit -- --exact` PASS。在独立合成子进程内，正常 SQLite 只读快照使已提交 Purge 的 WAL TRUNCATE 返回 BUSY，随后进程在保持两个句柄且未返回业务结果的情况下直接退出。父进程重开前确认 WAL 有未截断帧；重开后，墓碑只读核对、删除后的正文/修订/索引/回执缺失、唯一 Purge 审计、旧键拒绝、同项目对照记忆及再次截断均得到验证，没有重做 Purge。该 Linux 开发证据补充已验收的优雅停机版本。固定提交的三平台工作区测试后来分别运行通过；这不代表物理断电、文件系统故障、HTTP/客户端实际丢回执、真实快照恢复或设备擦除。
+
+
+## 固定提交与 CI 证据
+
+保留早期私有阶段冻结复核：例如同为 `18971f9` 的 [47986717244](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47986717244) 各作业无可核验的测试步骤。当时未获得测试证据；下表公开后重新跑出的基线不能倒填为早期私有运行 PASS。
+
+| 被测提交 | 原生运行证据 | 范围 |
+|---|---|---|
+| `18971f9d7995a0e3d9e7941704f2f073482d5345` | [47994305463](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47994305463) 4/4 PASS | 本批 E2/E3 联合增量前的基线；不替代后续代码验收 |
+| `684154f9ba1c652da734884fefff33dada1e95f5` | [47995311552](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47995311552) Windows、Linux、审计通过；macOS [Job 147237119639](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47995311552/job/147237119639) FAIL | 新的合成 Purge 重启测试在 macOS 临时路径别名的只读打开收到 SQLite 1550，未达到进程中断场景 |
+| `7ece556adaf0e97de147146c868616f9b6c43e77` | [47998247492](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492) 4/4 PASS | 只规范化刚创建的合成夹具路径，保留 `NOFOLLOW`、进程退出、维护与重启断言，未改生产代码 |
+
+最终原生 Jobs：[Linux x86_64 147246790894](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246790894)、[macOS ARM64 147246791252](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791252)、[Windows x86_64 147246791265](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791265)。格式、工作区/Storage 单包检查、Clippy、Rust 工作区测试、Wire/轨迹测试、普通合成 stdio 工作流和存储基准均通过。[审计 147246791356](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791356) 的 `cargo-deny`、`cargo-audit` 均通过。标准 CI 的普通合成 stdio 工作流不是 `--rehearse-1e` 演练或真实厂商客户端。[独立日志复核](phase-1e-final-review.md#2-可追溯证据)核对 Windows 94、Linux 96、macOS 93 项 Rust 测试通过，并在 macOS 实际确认合成 Purge 重启用例通过。
+
+## E2 · 补充本机证据
+
+- Windows TUF 以 `18971f9` 加精确 E2 单补丁（SHA-256 `9fc9e94491715e251f65e0bcc86016239204101bbf84f0e212a0f03648fa166f`）验证 5/5：普通长路径写替换、非受保护的继承 DACL 拒绝，以及三个相关启动/生命周期回归。设置 ACL 与写入指向同一个临时文件句柄；关闭后，普通路径复验/重命名仍不证明整个祖先链或 SQLite 主库与日志的对象绑定。
+- 另一轮历史 TUF `17d10962bd35c6d70fdebe371ab2f946d94a78ea` 的真实 Windows Credential Manager `OsKeyringOnly` 与显式 Arch WSL2 跨环境 Interop 合成专项分别 PASS。这是对应历史源码和夹具的证据，不是当前 SHA 的后端验证、二次清理标记验证或任意 Windows/WSL 配置支持；macOS Keychain、Linux Secret Service 实际后端未执行。专项范围见[原生复测说明](phase-1e-native-probes.md)。
+- 真实路径支持、完整 M1b、未验文件系统组合、实际受管恢复均未因此放行。E1 的[关闭决策 A](phase-1e-recovery-decision.md)不变。
+
+
+### 终审后续边界
+
+- E2 的文件句柄仅绑定 Windows 普通临时叶的 ACL/写入，不绑定受控制的运行根到最终叶，更不绑定 SQLite 主库、WAL、SHM 和锁的实际生命周期。E1 继续 **PARTIAL，A 保持关闭**。
+- E3 的 8192 行为每项目保留修订软门槛，并非字节、主体、全库、索引或紧急维护空间配额。归档/软删可追加历史，早先结果未知不能由一次容量拒绝推定。共享 FTS5 BM25 与时序不隔离，不同信任域暂不共库。
+- 空白新目录的未来普通真实试用仍须另行批准并先满足[路径、目标凭据后端和单项目手工预算门槛](phase-1e-final-review.md#4-受控新目录的后续门槛不要求先开启-e1)，不启用任何恢复。Windows、Linux、macOS 真实试用各自 NO-GO；真实旧快照、线上恢复和真实自举仍 NO-GO。无新合成或真实自举操作，无 Phase 2 授权。
