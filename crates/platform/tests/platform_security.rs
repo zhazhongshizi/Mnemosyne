@@ -301,6 +301,40 @@ fn protected_paths_reject_untrusted_ancestors_and_linked_file_objects() {
     ));
 }
 
+#[test]
+fn private_file_publication_and_replacement_in_an_ordinary_long_directory() {
+    let temp = TempDirGuard::new("private-file-long-directory");
+    let mut parent = temp.0.clone();
+    for index in 0..3 {
+        parent.push(format!("long-{index}-{}", "ordinary".repeat(8)));
+        ensure_private_dir(&parent).unwrap();
+    }
+    let path = parent.join("fixture.json");
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        assert!(path.as_os_str().encode_wide().count() > 260);
+    }
+
+    for payload in [b"synthetic first".as_slice(), b"synthetic replacement"] {
+        mnemosyne_platform::write_private_file_atomic(&path, payload).unwrap();
+        mnemosyne_platform::verify_private_file(&path).unwrap();
+        assert_eq!(
+            mnemosyne_platform::read_private_file_checked(&path, 64).unwrap(),
+            payload,
+        );
+    }
+    let mut published = fs::read_dir(parent).unwrap();
+    assert_eq!(
+        published.next().unwrap().unwrap().file_name(),
+        "fixture.json"
+    );
+    assert!(
+        published.next().is_none(),
+        "unexpected leftover temporary file"
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn opened_credential_rejects_inherited_dacl_even_inside_a_private_directory() {

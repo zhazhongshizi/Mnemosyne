@@ -133,6 +133,243 @@ fn edit(
 }
 
 #[tokio::test]
+async fn retained_project_revision_capacity_preserves_replay_privacy_actions_and_other_projects() {
+    let f = Fixture::new("revision-capacity").await;
+    let first = f
+        .storage
+        .create_memory(f.agent, create(f.project, "history-seed", "original"))
+        .await
+        .unwrap();
+
+    // Seed synthetic retained history beside the real writes below. The
+    // fixture does not synthesize old audit/receipt rows or test their limits.
+    // Advance the current pointer and index within the same seed transaction.
+    let near_limit = PROJECT_REVISION_LIMIT - 1;
+    f.storage.write_tx(move |tx| {
+        let project = f.project.0.to_string();
+        let target = first.memory_id.0.to_string();
+        tx.execute(
+            "WITH RECURSIVE revisions(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM revisions WHERE n < ?3)
+             INSERT INTO memory_revisions(project_id, memory_id, revision, title, body, tags_json,
+                 evidence_ref, reason, principal_id, agent_id, session_id, source_kind,
+                 verification_status, committed_at_ms, lifecycle_status)
+             SELECT project_id, memory_id, n, title, body, tags_json, evidence_ref, 'Synthetic seed',
+                 principal_id, agent_id, session_id, source_kind, verification_status, committed_at_ms,
+                 lifecycle_status FROM memory_revisions JOIN revisions
+                 WHERE project_id = ?1 AND memory_id = ?2 AND revision = 1",
+            params![project, target, near_limit],
+        ).map_err(db)?;
+        tx.execute(
+            "UPDATE memories SET current_revision = ?3 WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, target, near_limit],
+        ).map_err(db)?;
+        search::maintain(tx, &project, &target)
+    }).await.unwrap();
+
+    let at_limit = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(f.project, "last-allowed", "last synthetic row"),
+        )
+        .await
+        .unwrap();
+    let deferred = || create(f.project, "available-after-maintenance", "new intent");
+    let full = StorageError::ProjectRevisionCapacity {
+        limit: PROJECT_REVISION_LIMIT,
+    };
+    let checkpoint_request = WriteCheckpoint {
+        project_id: f.project,
+        idempotency_key: "blocked-checkpoint".to_owned(),
+        write_generation: None,
+        title: "Synthetic handoff".to_owned(),
+        completed: vec!["completed test step".to_owned()],
+        remaining: vec![],
+        blockers: vec![],
+        evidence_ref: None,
+        git_sha: None,
+        references: vec![],
+    };
+    let before = f.counts().await;
+    assert_eq!(before, (2, i64::from(PROJECT_REVISION_LIMIT), 2, 2));
+    assert_eq!(
+        f.storage
+            .create_memory(f.agent, deferred())
+            .await
+            .unwrap_err(),
+        full
+    );
+    assert_eq!(
+        f.storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    at_limit.memory_id,
+                    at_limit.revision,
+                    "blocked-edit",
+                    "changed"
+                )
+            )
+            .await
+            .unwrap_err(),
+        full,
+    );
+    assert_eq!(
+        f.storage
+            .write_checkpoint(f.agent, checkpoint_request)
+            .await
+            .unwrap_err(),
+        full,
+    );
+    assert_eq!(
+        f.storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    first.memory_id,
+                    Revision::MIN,
+                    "stale-edit",
+                    "wrong base"
+                )
+            )
+            .await
+            .unwrap_err(),
+        StorageError::RevisionConflict {
+            current_revision: Revision::new(u64::from(near_limit)).unwrap(),
+        },
+    );
+    assert_eq!(
+        f.storage
+            .create_memory(
+                f.agent,
+                create(f.project, "last-allowed", "last synthetic row"),
+            )
+            .await
+            .unwrap(),
+        at_limit,
+    );
+    assert_eq!(f.counts().await, before);
+
+    let (reader, _) = f.storage.create_agent(f.admin).await.unwrap();
+    f.storage
+        .set_project_grant(f.admin, reader, f.project, Some(Scope::Read))
+        .await
+        .unwrap();
+    let reader_id = issue(&f.storage, f.admin, reader, [8; 32]).await;
+    let reader_identity = f
+        .storage
+        .authenticate_agent(reader_id, [8; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .create_memory(reader_identity, deferred())
+            .await
+            .unwrap_err(),
+        StorageError::Forbidden,
+    );
+    f.storage
+        .revoke_agent_credential(f.admin, reader_id)
+        .await
+        .unwrap();
+    assert!(
+        f.storage
+            .authenticate_agent(reader_id, [8; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        f.storage
+            .create_memory(reader_identity, deferred())
+            .await
+            .unwrap_err(),
+        StorageError::Unauthenticated,
+    );
+
+    let other = f
+        .storage
+        .create_project(f.admin, "B".to_owned())
+        .await
+        .unwrap()
+        .project_id;
+    f.storage
+        .set_project_grant(f.admin, f.principal, other, Some(Scope::Write))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .create_memory(f.agent, create(other, "other-project", "unrelated"))
+            .await
+            .unwrap()
+            .revision,
+        Revision::MIN,
+    );
+
+    let archived = f
+        .storage
+        .archive_memory(f.agent, change(f.project, &at_limit, "quota-archive"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .reactivate_memory(f.agent, change(f.project, &archived, "quota-reactivate"))
+            .await
+            .unwrap_err(),
+        full,
+    );
+    let deleted = f
+        .storage
+        .delete_memory(f.agent, change(f.project, &archived, "quota-delete"))
+        .await
+        .unwrap();
+    assert_eq!(f.counts().await.1, i64::from(PROJECT_REVISION_LIMIT) + 3);
+    assert!(
+        f.storage
+            .memory_purge_status(f.project, at_limit.memory_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let outcome = f
+        .storage
+        .purge_deleted_memory(f.admin, f.project, deleted.memory_id, deleted.revision, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .memory_purge_status(f.project, at_limit.memory_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .memory_id,
+        outcome.memory_id,
+    );
+    assert!(matches!(
+        f.storage
+            .create_memory(
+                f.agent,
+                create(f.project, "last-allowed", "last synthetic row")
+            )
+            .await,
+        Err(StorageError::Conflict(_)),
+    ));
+    assert_eq!(
+        f.storage
+            .create_memory(f.agent, deferred())
+            .await
+            .unwrap()
+            .revision,
+        Revision::MIN
+    );
+    assert_eq!(f.counts().await.1, i64::from(PROJECT_REVISION_LIMIT) + 1);
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cas_competition_and_idempotent_replay_use_the_same_atomic_write() {
     let f = Fixture::new("memory-cas").await;
     let initial = f

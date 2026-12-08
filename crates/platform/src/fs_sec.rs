@@ -227,6 +227,7 @@ pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Pla
         .unwrap_or_else(|| "secret".to_owned());
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
 
+    let mut created_temp = false;
     let write_res: Result<(), PlatformError> = (|| {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -237,13 +238,22 @@ pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Pla
             opts.mode(0o600);
         }
 
+        #[cfg(windows)]
+        win_acl::private_temp_file_options(&mut opts);
+
         let mut file = opts.open(&temp_path).map_err(|e| PlatformError::Io {
             context: format!("open temporary private file {}", temp_path.display()),
             detail: e.to_string(),
         })?;
+        created_temp = true;
 
         #[cfg(windows)]
-        win_acl::apply_user_only_dacl(&temp_path, false)?;
+        {
+            // Apply and check the ACL on this exact created object before any
+            // payload, without resolving the name a second time for ACL setup.
+            win_acl::apply_user_only_file_dacl(&file, &temp_path)?;
+            verify_open_object(&temp_path, &file, false, true)?;
+        }
 
         file.write_all(contents).map_err(|e| PlatformError::Io {
             context: format!("write temporary private file {}", temp_path.display()),
@@ -264,7 +274,8 @@ pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Pla
         Ok(())
     })();
 
-    if write_res.is_err() {
+    // A failed create_new gives us no authority to remove that name.
+    if created_temp && write_res.is_err() {
         let _ = fs::remove_file(&temp_path);
     }
     write_res
@@ -424,27 +435,32 @@ mod win_acl {
     use std::{
         ffi::OsStr,
         fs,
-        os::windows::{ffi::OsStrExt, io::AsRawHandle},
+        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
         path::Path,
         ptr,
     };
 
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FALSE, HANDLE, HLOCAL, LocalFree,
+            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FALSE, GENERIC_WRITE, HANDLE, HLOCAL,
+            LocalFree,
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
                 GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+                SetSecurityInfo,
             },
             DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorControl,
             GetSecurityDescriptorDacl, GetTokenInformation, INHERIT_ONLY_ACE,
             OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
             PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
-        Storage::FileSystem::CreateDirectoryW,
+        Storage::FileSystem::{
+            CreateDirectoryW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+            READ_CONTROL, WRITE_DAC,
+        },
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
 
@@ -577,7 +593,12 @@ mod win_acl {
         Ok(LocalFreeGuard(sd))
     }
 
-    fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), PlatformError> {
+    fn apply_sddl_dacl(
+        path: &Path,
+        api: &str,
+        sddl: &str,
+        apply: impl FnOnce(*const ACL) -> u32,
+    ) -> Result<(), PlatformError> {
         let sd_guard = sddl_descriptor(sddl)?;
         let sd = sd_guard.0;
 
@@ -595,34 +616,47 @@ mod win_acl {
             });
         }
 
-        let path_wide = to_wide_nul(path.as_os_str());
-        // SAFETY: `path_wide` is NUL-terminated and `dacl` remains valid while `sd_guard` lives.
-        let status = unsafe {
-            SetNamedSecurityInfoW(
-                path_wide.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null(),
-            )
-        };
+        let status = apply(dacl);
         if status != ERROR_SUCCESS {
             return Err(PlatformError::Io {
-                context: format!("SetNamedSecurityInfoW on {}", path.display()),
+                context: format!("{api} on {}", path.display()),
                 detail: format!("Win32 error code {status}"),
             });
         }
         Ok(())
     }
 
-    pub(super) fn apply_user_only_dacl(path: &Path, is_dir: bool) -> Result<(), PlatformError> {
+    pub(super) fn private_temp_file_options(opts: &mut fs::OpenOptions) {
+        // OpenOptions::access_mode overrides write(true)'s default access mask.
+        // Permit ACL mutation, owner/DACL and object metadata readback on the
+        // retained handle. Exclude another writer/deleter while it is held.
+        opts.access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    pub(super) fn apply_user_only_file_dacl(
+        file: &fs::File,
+        path: &Path,
+    ) -> Result<(), PlatformError> {
         let user_sid = current_user_sid_string()?;
-        let inherit = if is_dir { "OICI" } else { "" };
-        let sddl =
-            format!("D:PAI(A;{inherit};FA;;;{user_sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)");
-        apply_sddl_dacl(path, &sddl)
+        let sddl = format!("D:PAI(A;;FA;;;{user_sid})(A;;FA;;;SY)(A;;FA;;;BA)");
+        apply_sddl_dacl(path, "SetSecurityInfo", &sddl, |dacl| {
+            // SAFETY: `file` retains the live handle with WRITE_DAC; the
+            // enclosing helper keeps the descriptor owning `dacl` alive
+            // through this synchronous call. No owner/group/SACL is changed.
+            unsafe {
+                SetSecurityInfo(
+                    file.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    dacl,
+                    ptr::null(),
+                )
+            }
+        })
     }
 
     pub(super) fn create_private_dir(path: &Path) -> Result<(), PlatformError> {
@@ -674,7 +708,23 @@ mod win_acl {
         let sddl = format!(
             "D:PAI(A;{inherit};FA;;;{user_sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)(A;{inherit};FR;;;WD)"
         );
-        apply_sddl_dacl(path, &sddl)
+        // Deliberately loosen only the named synthetic object in this test helper.
+        let path_wide = to_wide_nul(path.as_os_str());
+        apply_sddl_dacl(path, "SetNamedSecurityInfoW", &sddl, |dacl| {
+            // SAFETY: The NUL-terminated path and descriptor owning the DACL
+            // outlive the synchronous call.
+            unsafe {
+                SetNamedSecurityInfoW(
+                    path_wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    dacl,
+                    ptr::null(),
+                )
+            }
+        })
     }
 
     pub(super) fn verify_user_only_dacl(

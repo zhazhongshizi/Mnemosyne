@@ -36,3 +36,14 @@ Linux x86_64 / Rust 1.96.0，`cargo test --offline --locked -p mnemosyne-daemon 
 当前请求、查询和单条字段有边界，但不是项目/主体的持续磁盘预算。未设置覆盖正文、历史、审计、回执、索引的持久总额；任何未来限额需要定义超额时明确拒绝或由管理员执行维护，不能隐式删历史。资源总额治理继续 PARTIAL。
 
 同一 Linux 基线的 `cargo test --offline --locked -p mnemosyne-storage utf8_request_budget_rejects_without_consuming_key_or_writing_history` **PASS（1/1）**：按 UTF-8 字节拒绝超额正文、查询和页大小，拒绝的写调用不占用幂等键、不增加正文/修订/审计/回执；用原键和刚好 4096 字节合成正文可合法提交及对账。这证明的是单请求契约，不是持续磁盘配额或性能上界。
+
+
+### E3.4 · 项目修订容量（有限保护）
+
+普通新建、修改、手动 checkpoint 与重新激活，在既有写事务内检查该项目是否已保留 **8192 条修订**。按 SQLite 项目索引探查第 8192 条，而非统计全库；归档和软删除历史也计入。已有的 4102 条修订 Purge 回归低于此上限。8192 条按每条正文 4096 字节约为 32 MiB 正文量级，只用于解释初始保守阈值，**不是字节或磁盘上限**。
+
+同事务内先验授权、代次、有效的原请求回执及适用的 CAS，再判定容量。达到上限后拒绝本次普通写入；本次未提交业务记录且不占用幂等键，安全时钟下界仍可能按原有逻辑推进。这不代表更早的丢回执请求未提交；仍适用的已成功回执可以回读。管理员凭据撤销及经确认的 Purge 不受该门限阻挡，归档、软删除也可继续，因此允许受控超额以保留隐私操作。只在管理员明确请求并符合原有 Purge 条件时删除，不自动删历史或建议自动重试；归档/软删除并不会腾出修订容量。
+
+这是项目级写入准入，不是主体公平配额或全库空间治理。审计、回执、索引、项目总数、WAL 峰值、真实磁盘满时的保留空间仍独立待验证。触顶前应人工规划容量；超额项目仍可读、核对回执及执行原有维护，不能把容量拒绝误作丢回执或队列暂满。共享 BM25 排名及真实数据/恢复门禁不变。
+
+云端 Linux x86_64 / Rust 1.96.0：`retained_project_revision_capacity_preserves_replay_privacy_actions_and_other_projects`、`synthetic_purge_streams_a_large_target_history_and_reserves_each_writers_keys` 及 Daemon 的映射单元测试 `project_revision_capacity_is_not_queue_backpressure_or_transport_rejection` 均通过。第一个测试用合成历史验证达到真实 8192 行、同键回读、拒绝不耗键/CAS、跨项目写、超限归档和软删除、受控 Purge 与只读察看结果、失效凭据拒绝及腾出容量后明确提交。仅验证 Storage 与错误映射；此增量的其他原生平台、官方客户端及新的端到端传输均未运行。

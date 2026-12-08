@@ -40,3 +40,7 @@ bash tests/native-ext4-recovery.sh <绝对路径的隔离-ext4-锚点>
 在目录存在受管见证时，直接 StorageWorker 对 `mnemosyne.db` 的常见 ASCII 大小写形式同样先拒绝；Linux 合成普通拼写变体未创建文件。此范围不等于全部文件系统别名或 VFS 同对象保护，实际受管启动按负责人已批准的 A 继续关闭。
 
 **E4 模型无关合成协议演练 PASS**。从当前源码构建实际 CLI，以 `--rehearse-1e` 执行明确手动 checkpoint 交接、独立观察和隔离清理；模型调用 0。不报告人均节省人工或用量，未涉及正式客户端、真实自举或任何恢复。复现命令、操作计数和界限见[演练记录](phase-1e-synthetic-bootstrap.md)。
+
+### E3 · 合成 Purge 提交后进程中断
+
+Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage --test crash_recovery committed_purge_remains_reconcilable_after_process_exit -- --exact` PASS。在独立合成子进程内，正常 SQLite 只读快照使已提交 Purge 的 WAL TRUNCATE 返回 BUSY，随后进程在保持两个句柄且未返回业务结果的情况下直接退出。父进程重开前确认 WAL 有未截断帧；重开后，墓碑只读核对、删除后的正文/修订/索引/回执缺失、唯一 Purge 审计、旧键拒绝、同项目对照记忆及再次截断均得到验证，没有重做 Purge。该测试补充已验收的优雅停机版本，不代表物理断电、文件系统故障、HTTP/客户端实际丢回执、其他原生平台、真实快照恢复或设备擦除。
