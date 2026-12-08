@@ -1,7 +1,7 @@
 use std::fs;
 
 use mnemosyne_daemon::{DaemonConfig, DaemonError, RunningDaemon};
-use mnemosyne_platform::{CredentialPolicy, resolve_and_prepare_paths};
+use mnemosyne_platform::{CredentialPolicy, resolve_and_prepare_paths, write_private_file_atomic};
 use mnemosyne_storage::{
     DAEMON_BOOTSTRAP_MIGRATIONS, IsolatedTempDir, StorageConfig, StorageError, StorageWorker,
 };
@@ -54,9 +54,12 @@ async fn managed_header_survives_relocation_and_requires_admission() {
 #[tokio::test]
 async fn lone_recovery_witness_does_not_bootstrap_a_missing_database() {
     let fixture = IsolatedTempDir::new("managed-missing-db-boundary").unwrap();
-    let paths = resolve_and_prepare_paths(Some(fixture.path()), None).unwrap();
+    // Let PAL create a new protected child (the generic temp root can
+    // inherit a non-protected DACL on a Windows runner).
+    let data = fixture.path().join("data");
+    let paths = resolve_and_prepare_paths(Some(&data), None).unwrap();
     let witness = paths.data_dir.join(".offline-recovery-witness-v1");
-    fs::write(&witness, b"synthetic incomplete witness").unwrap();
+    write_private_file_atomic(&witness, b"synthetic incomplete witness").unwrap();
     let config = DaemonConfig {
         data_dir: Some(paths.data_dir),
         credential_policy: CredentialPolicy::ProtectedFileOnly,
@@ -79,7 +82,7 @@ async fn lone_recovery_witness_does_not_bootstrap_a_missing_database() {
 async fn ordinary_daemon_reopens_without_recovery_enrollment() {
     let fixture = IsolatedTempDir::new("ordinary-header-legacy").unwrap();
     let config = DaemonConfig {
-        data_dir: Some(fixture.path().to_path_buf()),
+        data_dir: Some(fixture.path().join("legacy-data")),
         credential_policy: CredentialPolicy::ProtectedFileOnly,
         ..DaemonConfig::default()
     };
