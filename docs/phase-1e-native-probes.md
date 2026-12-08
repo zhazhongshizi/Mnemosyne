@@ -31,3 +31,5 @@ Remove-Item Env:MNEMOSYNE_WSL_TEST_DISTRO
 先确认列表中的目标确为 Arch、Version 2；显式模式仅测试该名称，不退到默认发行版。目标需已有 WSLInterop、wslpath 和 python3；不要自行安装、修改 WSL 配置或关闭其他发行版。PASS 需要指定发行版的结构化 `WSL2 INTEROP REPORT`（无凭据）、相同 synthetic daemon instance、原生路径映射、干净 stdio EOF 进程退出及临时 daemon 停止。既有测试使用隔离 fixture 的明确 admin 诊断及保护文件，不证明普通 Agent 后端、厂商模型、真实数据或 mirrored 模式支持；对宿主 NAT 检查与现有设置冲突时如实说明，不改变系统设置。
 
 仅回传 OS/架构、固定 SHA、实际执行命令、所用后端名、所选发行版及 Version 2、PASS/FAIL/NOT RUN、测试计数与清理状态。不要回传凭据、临时文件全文或其他发行版清单。
+
+本测试的新收尾先安装对唯一合成路径的停机保护，再执行 Windows daemon 启动；正常结束需确认 `stop` 回复原实例 ID 与 `stopped`（`WSL2 FIXTURE CLEANUP STOP VERIFIED`）。应急停止不能确认时保留该唯一合成目录，报告该状态；不删除活跃试验目录或影响其他实例。较早运行没有此标志时只能以独立停机证据报告清理，不能按新夹具误记。
