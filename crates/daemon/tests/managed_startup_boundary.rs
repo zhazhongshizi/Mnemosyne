@@ -65,6 +65,10 @@ async fn lone_recovery_witness_does_not_bootstrap_a_missing_database() {
     assert!(matches!(RunningDaemon::start(config).await,
         Err(DaemonError::Storage(StorageError::Conflict(ref detail)))
             if detail.contains("verified offline admission")));
+    assert!(matches!(
+        StorageWorker::open(StorageConfig::new(&paths.db_file)),
+        Err(StorageError::Conflict(ref detail)) if detail.contains("verified offline admission")
+    ));
     assert!(!paths.db_file.exists());
     assert!(!paths.endpoint_file.exists());
     assert!(!paths.secret_file.exists());

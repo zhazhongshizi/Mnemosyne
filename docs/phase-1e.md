@@ -28,8 +28,9 @@ bash tests/native-ext4-recovery.sh <绝对路径的隔离-ext4-锚点>
 
 当前版本在 Daemon 持有对应排他锁后、处理端点及建立 SQLite worker 前，识别本机恢复见证或 SQLite 文件中的受管应用标记。存在任一信号即拒绝走普通启动，StorageWorker 独立拒绝直接打开受管标记库；通用备份恢复仍只接受合成验证库。持久标记用于区分格式，不单独证明安装身份，也不宣告恢复支持。
 
-故障路径通过 Linux x86_64 / Rust 1.96.0 的 `cargo test --offline --locked -p mnemosyne-daemon --test managed_startup_boundary`：无见证的测试受管库搬移后仍安全拒绝，原 DB 字节不变、不产生新 SQLite sidecar；单独见证无法新建数据库、端点或凭据；普通未受管 Daemon 启停重开不受影响。当前尚无真实受管入组或打开流程。未来只允许新建隔离合成目录，安装 UUID 须同时绑定 SQLite 与独立见证，并核验稳定管理员、读出的时间下界和代次。旧版本可能在拒绝陌生 application ID 之前尝试打开 SQLite/WAL，不能在受管路径使用旧程序或其他执行器；不声称对已安装旧版本可补上门禁。若受管标记、目录见证及其他可信状态同时毁损，不能仅靠现存路径认出是哪次安装。
+故障路径通过 Linux x86_64 / Rust 1.96.0 的 `cargo test --offline --locked -p mnemosyne-daemon --test managed_startup_boundary`：无见证的测试受管库搬移后仍安全拒绝，原 DB 字节不变、不产生新 SQLite sidecar；单独见证既无法让 Daemon 新建数据库、端点或凭据，也无法让直接 StorageWorker 从已知 Daemon 库路径创建新库；普通未受管 Daemon 启停重开不受影响。当前尚无真实受管入组或打开流程。未来只允许新建隔离合成目录，安装 UUID 须同时绑定 SQLite 与独立见证，并核验稳定管理员、读出的时间下界和代次。旧版本可能在拒绝陌生 application ID 之前尝试打开 SQLite/WAL，不能在受管路径使用旧程序或其他执行器；不声称对已安装旧版本可补上门禁。若受管标记、目录见证及其他可信状态同时毁损，不能仅靠现存路径认出是哪次安装。
 
 ### E2 操作说明
 
 工作区正常搬移后的管理查找/登记由当前 HTTP 控制层返回通用 409。管理员需保存原工作区 ID，确认确实搬移后，用原 ID 显式解绑，再把新路径绑定到预期项目；不依路径或新目录推断权限。对已搬移的同一对象不自动改库，也不允许另一项目覆盖原登记。此次证据来自 Linux 原生目录搬移、PAL 规范化与 Storage 契约回归；实际 HTTP/CLI 演练、Windows 联接和 WSL 映射实机及完整路径 TOCTOU 仍 NOT RUN。
+拒绝可能仍会创建普通目录或更新锁诊断；不承诺完全零文件系统写入。官方备份文件输出仍须在未来启用受管流程前清点并禁用写入受管命名空间。

@@ -47,3 +47,17 @@ pub fn is_managed_recovery_database(path: &Path) -> Result<bool, StorageError> {
         Err(err) => Err(StorageError::Io(err.to_string())),
     }
 }
+
+/// Only the daemon's canonical image name is adjacent to the recovery
+/// witness. Validation/benchmark databases don't acquire daemon authority
+/// merely because they share a directory.
+pub(crate) fn recovery_witness_for_daemon(path: &Path) -> Result<bool, StorageError> {
+    if path.file_name() != Some(std::ffi::OsStr::new("mnemosyne.db")) {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path.with_file_name(".offline-recovery-witness-v1")) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(StorageError::Io(err.to_string())),
+    }
+}

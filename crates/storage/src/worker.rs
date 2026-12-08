@@ -332,7 +332,9 @@ impl StorageWorker {
 
         let canonical_path = canonical_db_identity(&config.db_path)?;
         let ownership_guard = DbOwnershipGuard::acquire(canonical_path.clone())?;
-        if crate::is_managed_recovery_database(&canonical_path)? {
+        if crate::recovery_header::recovery_witness_for_daemon(&canonical_path)?
+            || crate::is_managed_recovery_database(&canonical_path)?
+        {
             return Err(StorageError::Conflict(
                 "managed recovery database needs verified offline admission".to_owned(),
             ));
