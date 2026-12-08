@@ -3166,7 +3166,9 @@ async fn offline_candidate_transforms_only_the_shadow_and_preserves_purge() {
         OldOutcome, OutcomeScope, SealedState, lookup_outcome, prepare, status,
     };
 
-    let f = Fixture::new("offline-candidate").await;
+    let clock = TestClock::new();
+    let start = clock.wall();
+    let f = Fixture::new_with_clock("offline-candidate", clock.clone()).await;
     let project_b = f
         .storage
         .create_project(f.admin, "B".to_owned())
@@ -3397,7 +3399,10 @@ async fn offline_candidate_transforms_only_the_shadow_and_preserves_purge() {
     ));
     drop(readonly);
     // Exercise the real lifecycle path on the isolated test candidate only.
-    let (worker, _) = StorageWorker::open(StorageConfig::new(&candidate)).unwrap();
+    let later = Duration::from_secs(2 * 60 * 60);
+    clock.at(start + later, later);
+    let (worker, _) =
+        StorageWorker::open_with_clock(StorageConfig::new(&candidate), (), clock).unwrap();
     let storage = worker.handle();
     storage
         .set_project_grant(f.admin, f.principal, f.project, Some(Scope::Write))
@@ -3426,6 +3431,18 @@ async fn offline_candidate_transforms_only_the_shadow_and_preserves_purge() {
                 )
                 .map_err(db)?;
             assert_eq!(stale, 0);
+            assert!(matches!(
+                crate::replay_guard::block_if_reserved(
+                    conn,
+                    &f.project.0.to_string(),
+                    &f.principal.0.to_string(),
+                    "memory_write",
+                    "candidate-keep",
+                    floor + 86_400_001,
+                ),
+                Err(StorageError::Conflict(_))
+            ));
+
             Ok(())
         })
         .await
