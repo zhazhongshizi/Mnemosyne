@@ -13,6 +13,7 @@ pub mod migration;
 pub mod pragma;
 #[cfg(test)]
 mod recovery_candidate;
+mod recovery_header;
 mod replay_guard;
 pub mod temp_dir;
 pub mod worker;
@@ -27,6 +28,7 @@ pub use pragma::{
     HealthReport, SqliteCapabilities, WalCheckpointStats, configure_connection, inspect_health,
     wal_checkpoint_truncate,
 };
+pub use recovery_header::is_managed_recovery_database;
 pub use temp_dir::IsolatedTempDir;
 pub use worker::{RequestOptions, StorageConfig, StorageHandle, StorageWorker};
 pub mod identity;
