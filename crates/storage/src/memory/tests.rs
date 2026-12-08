@@ -3449,3 +3449,258 @@ async fn offline_candidate_transforms_only_the_shadow_and_preserves_purge() {
         .unwrap();
     worker.shutdown().await.unwrap();
 }
+
+/// Child stages used only by the native Linux PAL integration fixture.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a newly-created locked offline recovery fixture"]
+async fn native_ext4_recovery_storage_child() {
+    use mnemosyne_protocol::memory::{CheckpointReference, WriteCheckpoint};
+    use sha2::{Digest, Sha256};
+    use std::{
+        env, fs,
+        io::Read,
+        path::{Path, PathBuf},
+    };
+
+    fn read_fixture(path: &Path, limit: u64) -> Vec<u8> {
+        let f = fs::File::open(path).unwrap();
+        let meta = f.metadata().unwrap();
+        assert!(meta.is_file() && meta.len() < limit);
+        let mut bytes = Vec::new();
+        f.take(limit).read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len() as u64, meta.len());
+        bytes
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Proof {
+        floor: i64,
+        generation: i64,
+        admin: PrincipalId,
+        project: ProjectId,
+        principal: PrincipalId,
+        credential: CredentialId,
+        keep: MemoryId,
+        erase: MemoryId,
+        checkpoint: MemoryId,
+    }
+    let root = PathBuf::from(env::var_os("MNEMOSYNE_RECOVERY_FIXTURE").unwrap());
+    assert!(
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .starts_with("mnemosyne-e1-ext4-")
+    );
+    let external_id = env::var("MNEMOSYNE_RECOVERY_FIXTURE_ID").unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("fixture.id")).unwrap(),
+        external_id
+    );
+    let active = root.join("mnemosyne.db");
+    let model = root.join("synthetic-proof.json");
+    let clock = TestClock::new();
+
+    let phase = env::var("MNEMOSYNE_FIXTURE_PHASE").unwrap();
+    if phase == "seed" {
+        assert!(!active.exists());
+        let (worker, _) =
+            StorageWorker::open_with_clock(StorageConfig::new(&active), (), clock).unwrap();
+        let s = worker.handle();
+        s.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
+        let admin = s.initialize_admin_principal().await.unwrap();
+        let project = s
+            .create_project(admin, "synthetic A".to_owned())
+            .await
+            .unwrap()
+            .project_id;
+        let other = s
+            .create_project(admin, "synthetic B".to_owned())
+            .await
+            .unwrap()
+            .project_id;
+        let (principal, _) = s.create_agent(admin).await.unwrap();
+        s.set_project_grant(admin, principal, project, Some(Scope::Write))
+            .await
+            .unwrap();
+        s.set_project_grant(admin, principal, other, Some(Scope::Write))
+            .await
+            .unwrap();
+        let credential = issue(&s, admin, principal, [9; 32]).await;
+        let agent = s
+            .authenticate_agent(credential, [9; 32])
+            .await
+            .unwrap()
+            .unwrap();
+        let keep = s
+            .create_memory(
+                agent,
+                create(
+                    project,
+                    "synthetic-sealed-keep",
+                    "retained ext4 test marker",
+                ),
+            )
+            .await
+            .unwrap();
+        let erase = s
+            .create_memory(
+                agent,
+                create(other, "synthetic-sealed-erase", "erased ext4 test marker"),
+            )
+            .await
+            .unwrap();
+        let deleted = s
+            .delete_memory(agent, change(other, &erase, "synthetic-sealed-delete"))
+            .await
+            .unwrap();
+        s.purge_deleted_memory(admin, other, erase.memory_id, deleted.revision, 0)
+            .await
+            .unwrap();
+        let handoff = s
+            .write_checkpoint(
+                agent,
+                WriteCheckpoint {
+                    project_id: project,
+                    idempotency_key: "synthetic-sealed-checkpoint".to_owned(),
+                    write_generation: None,
+                    title: "Synthetic ext4".to_owned(),
+                    completed: vec!["synthetic evidence".to_owned()],
+                    remaining: Vec::new(),
+                    blockers: Vec::new(),
+                    evidence_ref: None,
+                    git_sha: Some("a".repeat(40)),
+                    references: vec![CheckpointReference {
+                        memory_id: keep.memory_id,
+                        revision: keep.revision,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let (floor, generation) = s.read(|conn| {
+            conn.query_row("SELECT last_accepted_ms, write_generation FROM security_clock WHERE singleton = 1",
+                [], |r| Ok((r.get(0)?,r.get(1)?))).map_err(db)
+        }).await.unwrap();
+        let proof = Proof {
+            floor,
+            generation,
+            admin,
+            project,
+            principal,
+            credential,
+            keep: keep.memory_id,
+            erase: erase.memory_id,
+            checkpoint: handoff.memory_id,
+        };
+        worker.shutdown().await.unwrap();
+        fs::write(&model, serde_json::to_vec(&proof).unwrap()).unwrap();
+        return;
+    }
+
+    let proof: Proof = serde_json::from_slice(&read_fixture(&model, 16 * 1024)).unwrap();
+    let op = Uuid::parse_str(&env::var("MNEMOSYNE_RECOVERY_OPERATION").unwrap()).unwrap();
+    if phase == "prepare" {
+        assert!(!active.exists());
+        let donor = root.join("sealed.db");
+        let bytes = read_fixture(&donor, 1024 * 1024);
+        assert_eq!(
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>(),
+            env::var("MNEMOSYNE_RECOVERY_DIGEST").unwrap()
+        );
+        let candidate = root.join("candidate.db");
+        use std::io::Write;
+        {
+            let mut out = fs::File::create_new(&candidate).unwrap();
+            out.write_all(&bytes).unwrap();
+            out.sync_all().unwrap();
+        }
+        let mut shadow = Connection::open(&candidate).unwrap();
+        shadow
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        let expected = crate::recovery_candidate::SealedState {
+            operation_id: op,
+            floor: proof.floor,
+            generation: proof.generation,
+        };
+        let staged =
+            crate::recovery_candidate::prepare(&mut shadow, expected, proof.floor, || Ok(()))
+                .unwrap();
+        assert_eq!(staged.generation, 1);
+        drop(shadow);
+        fs::File::open(&candidate).unwrap().sync_all().unwrap();
+        return;
+    }
+
+    assert_eq!(phase, "verify");
+    assert!(active.is_file());
+    let (worker, _) =
+        StorageWorker::open_with_clock(StorageConfig::new(&active), (), clock).unwrap();
+    let store = worker.handle();
+    assert!(
+        store
+            .authenticate_agent(proof.credential, [9; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let fresh = issue(&store, proof.admin, proof.principal, [5; 32]).await;
+    let agent = store
+        .authenticate_agent(fresh, [5; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let get = || GetMemory {
+        project_id: proof.project,
+        memory_id: proof.keep,
+        revision: None,
+    };
+    assert!(matches!(
+        store.get_memory(agent, get()).await,
+        Err(StorageError::Forbidden)
+    ));
+    store
+        .set_project_grant(
+            proof.admin,
+            proof.principal,
+            proof.project,
+            Some(Scope::Write),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_memory(agent, get()).await.unwrap().content.body,
+        "retained ext4 test marker"
+    );
+    store.read(move |conn| {
+        assert_eq!(crate::recovery_candidate::status(conn, op)?.unwrap().generation, 1);
+        let found: (bool,bool) = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memory_checkpoint_refs WHERE checkpoint_memory_id=?1 AND target_memory_id=?2),
+             EXISTS (SELECT 1 FROM memory_revisions WHERE memory_id=?3)", params![
+                 proof.checkpoint.0.to_string(), proof.keep.0.to_string(), proof.erase.0.to_string()],
+            |r| Ok((r.get(0)?,r.get(1)?))).map_err(db)?;
+        assert_eq!(found, (true,false));
+        Ok(())
+    }).await.unwrap();
+
+    assert!(matches!(
+        store
+            .create_memory(
+                agent,
+                create(proof.project, "synthetic-sealed-keep", "stale call")
+            )
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    let mut retained_key = create(proof.project, "synthetic-sealed-keep", "stale call");
+    retained_key.write_generation = Some(1);
+    assert!(matches!(
+        store.create_memory(agent, retained_key).await,
+        Err(StorageError::Conflict(_))
+    ));
+    worker.shutdown().await.unwrap();
+}
