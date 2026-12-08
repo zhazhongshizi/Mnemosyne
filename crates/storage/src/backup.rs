@@ -191,7 +191,10 @@ pub(crate) fn backup_readonly_concurrent(
 
 type SchemaObject = (String, String, String, Option<String>);
 
-fn schema_objects(conn: &Connection, limit: i64) -> Result<Vec<SchemaObject>, StorageError> {
+pub(crate) fn schema_objects(
+    conn: &Connection,
+    limit: i64,
+) -> Result<Vec<SchemaObject>, StorageError> {
     let mut stmt = conn
         .prepare(
             "SELECT type, name, tbl_name, sql FROM sqlite_schema

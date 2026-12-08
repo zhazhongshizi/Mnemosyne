@@ -84,6 +84,11 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
         name: "preserve_audit_event_sequence",
         sql: include_str!("memory_audit_sequence_v10.sql"),
     },
+    Migration {
+        version: 11,
+        name: "version_offline_recovery_evidence",
+        sql: include_str!("offline_recovery_v11.sql"),
+    },
 ];
 
 /// Minimal Phase 1A validation schema exercising foreign keys, revisions, idempotency, and FTS5.

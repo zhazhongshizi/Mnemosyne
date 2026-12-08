@@ -751,7 +751,7 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9, 10, 11]);
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -1513,7 +1513,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
             .await
             .unwrap()
             .applied_versions,
-        [10]
+        [10, 11]
     );
     assert_eq!(
         store
@@ -1525,7 +1525,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
     store
         .read(|conn| {
             let health = crate::inspect_health(conn)?;
-            assert_eq!(health.user_version, 10);
+            assert_eq!(health.user_version, 11);
             assert_eq!(health.foreign_key_violations, 0);
             let preserved: (i64, i64, i64) = conn
                 .query_row(
@@ -3162,7 +3162,9 @@ async fn ordinary_reader_delays_purge_checkpoint_without_undoing_logical_commit(
 
 #[tokio::test]
 async fn offline_candidate_transforms_only_the_shadow_and_preserves_purge() {
-    use crate::recovery_candidate::{SealedState, prepare, status};
+    use crate::recovery_candidate::{
+        OldOutcome, OutcomeScope, SealedState, lookup_outcome, prepare, status,
+    };
 
     let f = Fixture::new("offline-candidate").await;
     let project_b = f
@@ -3339,6 +3341,38 @@ async fn offline_candidate_transforms_only_the_shadow_and_preserves_purge() {
         )
         .unwrap();
     assert!(purged);
+    let project_a_text = f.project.0.to_string();
+    let project_b_text = project_b.0.to_string();
+    let principal_text = f.principal.0.to_string();
+    let lookup = |project, key, observed_at| {
+        lookup_outcome(
+            &readonly,
+            OutcomeScope {
+                project,
+                principal: &principal_text,
+                operation: "memory_write",
+                key,
+                sealed_generation: 0,
+            },
+            observed_at,
+        )
+        .unwrap()
+    };
+    assert!(matches!(lookup(&project_a_text, "candidate-keep", floor),
+        OldOutcome::Committed { memory_id, revision: 1, .. } if memory_id == keep.memory_id.0.to_string()));
+    assert_eq!(
+        lookup(&project_b_text, "candidate-erase", floor),
+        OldOutcome::UnknownOrUnavailable
+    );
+    assert_eq!(
+        lookup(&project_b_text, "candidate-keep", floor),
+        OldOutcome::UnknownOrUnavailable
+    );
+    assert_eq!(
+        lookup(&project_a_text, "candidate-keep", floor + 86_400_000),
+        OldOutcome::UnknownOrUnavailable
+    );
+
     assert!(matches!(
         crate::replay_guard::block_if_reserved(
             &readonly,
@@ -3361,4 +3395,40 @@ async fn offline_candidate_transforms_only_the_shadow_and_preserves_purge() {
         ),
         Err(StorageError::Conflict(_))
     ));
+    drop(readonly);
+    // Exercise the real lifecycle path on the isolated test candidate only.
+    let (worker, _) = StorageWorker::open(StorageConfig::new(&candidate)).unwrap();
+    let storage = worker.handle();
+    storage
+        .set_project_grant(f.admin, f.principal, f.project, Some(Scope::Write))
+        .await
+        .unwrap();
+    let credential = issue(&storage, f.admin, f.principal, [5; 32]).await;
+    let agent = storage
+        .authenticate_agent(credential, [5; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let mut remove = change(f.project, &keep, "candidate-later-delete");
+    remove.write_generation = Some(1);
+    let deleted = storage.delete_memory(agent, remove).await.unwrap();
+    storage
+        .purge_deleted_memory(f.admin, f.project, keep.memory_id, deleted.revision, 1)
+        .await
+        .unwrap();
+    storage
+        .read(move |conn| {
+            let stale: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM offline_recovery_outcomes WHERE memory_id = ?1",
+                    [keep.memory_id.0.to_string()],
+                    |r| r.get(0),
+                )
+                .map_err(db)?;
+            assert_eq!(stale, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    worker.shutdown().await.unwrap();
 }
