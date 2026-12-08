@@ -1,6 +1,6 @@
 # Mnemosyne
 
-Mnemosyne 让不同厂商的 Agent 在用户授权下共享本地项目记忆。[Phase 1C.3](docs/phase-1c3.md)已独立通过合成数据验收，并保留历史合并到 `main`。本阶段覆盖项目隔离检索、记忆归档／删除、证据核验、手动 checkpoint 和受控长停恢复。[Phase 1D](docs/phase-1d.md)在独立分支验证两套官方客户端访问同一 Daemon，Windows 双 App 合成主流程已实测，第一批独立复核仍为 PARTIAL，待增量复核。真实数据、旧快照及线上恢复仍为 **NO-GO**。
+Mnemosyne 让不同厂商的 Agent 在用户授权下共享本地项目记忆。[Phase 1C.3](docs/phase-1c3.md)已独立通过合成数据验收，并保留历史合并到 `main`。本阶段覆盖项目隔离检索、记忆归档／删除、证据核验、手动 checkpoint 和受控长停恢复。Phase 1D 已[完成限定范围验收](docs/phase-1d.md#主线合并收尾)并保留历史合并到 `main`：Windows 双官方 CLI 与双 Desktop App 的合成记忆交接主流程通过；其余平台与边缘场景仍为 NOT RUN / PARTIAL。真实数据、旧快照及线上恢复仍为 **NO-GO**。
 
 - [Phase 1C.3 独立终审](docs/phase-1c3-final-review.md) · [主线合并收尾](docs/phase-1c3.md#主线合并收尾)
 - [Phase 1C.2 记忆事务](docs/phase-1c2.md) · [Claude 独立审查原件](docs/phase-1c2-review.md) · [Phase 1C.1 项目身份与授权](docs/phase-1c1.md) · [1C.1 独立复核](docs/phase-1c1-review.md)

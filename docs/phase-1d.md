@@ -97,3 +97,11 @@ Phase 1C.3 独立终审中的备份防回退、旧授权和凭据失效治理、
 - 首轮 Codex 写入任务和 checkpoint。Antigravity 在新会话中通过 MCP 恢复任务，写入合成结果与第二个 checkpoint。A 只读观察者核对两个 checkpoint 的 Git SHA、引用、来源以及随机标记和计算结果。Daemon 重启后，观察者复查结果、checkpoint 与实例变化。全新 Codex 会话更新结果后，核对历史为修订 2／Codex、修订 1／Antigravity。
 - 清理回执及脚本记录确认撤销三个凭据、移除 A 授权并停止隔离 Daemon。归档含操作者记录与脚本读回，原始截图、任务内容、账号及本机路径留在归档之外。[脱敏 JSON 证据](evidence/phase-1d-desktop-windows.json)
 - App Stop、同一会话内重连、厂商真实丢回执及桌面逐调用结构化轨迹仍待验证。第一批独立复核的 PARTIAL 决定仍有效，等待增量复核。
+
+## 主线合并收尾
+
+限定验收范围为 Windows 双官方 CLI 与双 Desktop App 的合成数据主流程。保留[第一批独立审查](phase-1d-review.md)、[最终独立复核](phase-1d-final-review.md)和两份脱敏证据，不要求重跑既有模型交接。经负责人批准，已审查的 `0a5314a05cd6bbc51d178fc0e9d66f7f2870f3e7` 通过 [PR #3](https://github.com/zhazhongshizi/Mnemosyne/pull/3) 保留历史合并为 `bf8d902997d3509a10e02537bdf9efd49fd1ab2b`，合并树与已审查分支一致。
+
+[合并 CI 47828082479](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479) 对该合并 SHA 首次运行的 macOS 作业被取消；第 2 次运行 [Windows x86_64 147185133736](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479/job/147185133736)、[Linux x86_64 147185133223](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479/job/147185133223)、[macOS ARM64 147185131983](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479/job/147185131983) 及 [cargo-deny / cargo-audit 147185170025](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479/job/147185170025) 均 PASS。原生 CI 不代表对应平台官方客户端实测。
+
+Linux/macOS 官方 CLI 与 Desktop App、App Stop、同会话重连、厂商真实丢回执与派发后取消、未实测插件包装组合保持 NOT RUN；完整 Desktop 逐调用轨迹保持 PARTIAL。恶意路径、不可信记忆、合成备份及异常终止的核心测试保留，剩余缺口转入 1E。1E 只获准开展合成数据加固；真实数据、实际旧快照及线上恢复仍为 NO-GO。

@@ -62,3 +62,7 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 取消、断连、写入对账及三平台 CI 的详细验证范围见 [Phase 1D](phase-1d.md)。
 
 第一批复核增量为 Windows CLI 增加按 call ID 的审批、次数、业务结果及调用参数核对。存档仅使用合成环境中的脱敏别名与验证结果。Windows 双 App 的项目级挂载、人工拒绝及合成模型交接另有[桌面实测证据](phase-1d.md#windows-桌面实测证据)。见[第一批独立复核](phase-1d-review.md)和[增量验收](phase-1d.md#第一批复核增量)。
+
+### 限定范围验收与延期项
+
+Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台原生 CI 不是三平台官方客户端实测。Linux/macOS 官方 CLI 与 Desktop App、App Stop、同会话重连、厂商真实丢回执、派发后取消与未实测插件包装组合保持 NOT RUN；完整 Desktop 逐调用轨迹为 PARTIAL（现有 UI 观察与服务端回读不等于结构化轨迹）。恶意路径、不可信记忆、合成备份及异常终止的核心层有效证据保留，剩余缺口进入 Phase 1E。真实数据、实际旧快照及线上恢复维持 NO-GO。见[独立终审](phase-1d-final-review.md)与[主线合并收尾](phase-1d.md#主线合并收尾)。
