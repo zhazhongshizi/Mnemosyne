@@ -10,6 +10,8 @@ pub mod fs_sec;
 pub mod lock;
 pub mod paths;
 pub mod process;
+#[cfg(all(test, target_os = "linux"))]
+mod recovery_witness;
 pub mod workspace;
 pub mod wsl;
 
