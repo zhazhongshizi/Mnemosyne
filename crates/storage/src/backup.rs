@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::{
     error::StorageError,
     migration::{
-        DAEMON_APPLICATION_ID, DAEMON_BOOTSTRAP_MIGRATIONS, VALIDATION_APPLICATION_ID,
-        VALIDATION_MIGRATIONS, application_id, apply_migrations, validate_migration_ledger,
+        VALIDATION_APPLICATION_ID, VALIDATION_MIGRATIONS, application_id, apply_migrations,
+        validate_migration_ledger,
     },
     pragma::{HealthReport, canonical_db_identity, inspect_health},
 };
@@ -207,12 +207,21 @@ fn schema_objects(conn: &Connection, limit: i64) -> Result<Vec<SchemaObject>, St
 }
 
 /// Preflights a pinned read-only snapshot, then copies its committed pages using the Online Backup API.
-/// Older or untagged backups require an explicit offline upgrade before becoming eligible.
+/// Only the synthetic validation database may be page-replaced. Daemon security state requires
+/// a separately guarded offline recovery procedure.
 pub(crate) fn restore_connection_from_file(
     dst_conn: &mut Connection,
     dst_canonical: &Path,
     backup_path: &Path,
 ) -> Result<HealthReport, StorageError> {
+    let expected_id = application_id(dst_conn)?;
+    if expected_id != VALIDATION_APPLICATION_ID {
+        return Err(StorageError::InvalidArgument(
+            "raw snapshot restore is only available for synthetic validation databases".to_owned(),
+        ));
+    }
+    let migrations = VALIDATION_MIGRATIONS;
+
     if !fs::symlink_metadata(backup_path).is_ok_and(|metadata| metadata.is_file()) {
         return Err(StorageError::InvalidArgument(format!(
             "backup path must name an existing regular file: {}",
@@ -240,16 +249,6 @@ pub(crate) fn restore_connection_from_file(
     let snapshot = src_conn
         .transaction()
         .map_err(StorageError::from_rusqlite)?;
-    let expected_id = application_id(dst_conn)?;
-    let migrations = match expected_id {
-        DAEMON_APPLICATION_ID => DAEMON_BOOTSTRAP_MIGRATIONS,
-        VALIDATION_APPLICATION_ID => VALIDATION_MIGRATIONS,
-        _ => {
-            return Err(StorageError::InvalidArgument(
-                "restore destination has no supported application identity".to_owned(),
-            ));
-        }
-    };
     if application_id(&snapshot)? != expected_id {
         return Err(StorageError::InvalidArgument(
             "backup application identity does not match the destination".to_owned(),

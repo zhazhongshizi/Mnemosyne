@@ -987,7 +987,8 @@ impl StorageHandle {
         .map_err(|e| StorageError::Io(format!("concurrent backup task join error: {e}")))?
     }
 
-    /// Validates `backup_path` and restores its contents into the live database on the worker thread.
+    /// Restores a structurally verified snapshot into a synthetic validation database.
+    /// This never page-replaces the daemon's business or security state.
     pub async fn restore_from_backup(
         &self,
         backup_path: impl Into<PathBuf>,
