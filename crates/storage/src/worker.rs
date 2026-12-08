@@ -332,6 +332,13 @@ impl StorageWorker {
 
         let canonical_path = canonical_db_identity(&config.db_path)?;
         let ownership_guard = DbOwnershipGuard::acquire(canonical_path.clone())?;
+        if crate::recovery_header::recovery_witness_for_daemon(&canonical_path)?
+            || crate::is_managed_recovery_database(&canonical_path)?
+        {
+            return Err(StorageError::Conflict(
+                "managed recovery database needs verified offline admission".to_owned(),
+            ));
+        }
 
         let (tx, mut rx) = mpsc::channel(config.queue_capacity);
         let admission = Arc::new(Admission {
@@ -987,7 +994,8 @@ impl StorageHandle {
         .map_err(|e| StorageError::Io(format!("concurrent backup task join error: {e}")))?
     }
 
-    /// Validates `backup_path` and restores its contents into the live database on the worker thread.
+    /// Restores a structurally verified snapshot into a synthetic validation database.
+    /// This never page-replaces the daemon's business or security state.
     pub async fn restore_from_backup(
         &self,
         backup_path: impl Into<PathBuf>,

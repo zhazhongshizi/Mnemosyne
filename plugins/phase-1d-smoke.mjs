@@ -12,7 +12,7 @@ import { relayTools, trackCalls } from './phase-1d-tool-trace.mjs';
 
 const { values: options } = parseArgs({ options: {
   mnemosyne: { type: 'string' }, codex: { type: 'string' }, agy: { type: 'string' },
-  evidence: { type: 'string' }, reconcile: { type: 'string' }, models: { type: 'boolean' }, 'official-edges': { type: 'boolean' }, 'prepare-desktop': { type: 'boolean' },
+  evidence: { type: 'string' }, reconcile: { type: 'string' }, models: { type: 'boolean' }, 'official-edges': { type: 'boolean' }, 'prepare-desktop': { type: 'boolean' }, 'rehearse-1e': { type: 'boolean' },
 } });
 assert.ok(options.mnemosyne && isAbsolute(options.mnemosyne), 'Pass --mnemosyne <absolute binary>');
 assert.ok(!(options.models || options['official-edges']) ||
@@ -23,6 +23,13 @@ for (const key of ['codex', 'agy']) {
 }
 assert.ok(!options['prepare-desktop'] || !(options.models || options['official-edges'] || options.codex || options.agy),
   'Use --prepare-desktop on its own with --mnemosyne');
+if (options['rehearse-1e']) {
+  assert.ok(!options.models && !options['official-edges'] && !options['prepare-desktop'] &&
+    !options.codex && !options.agy && !options.evidence && !options.reconcile,
+  'Use --rehearse-1e on its own with --mnemosyne. It never invokes a vendor client.');
+  assert.ok(!Object.hasOwn(process.env, 'MNEMOSYNE_AUTH_TOKEN'),
+    'Remove any external admin environment token from this test process without printing it.');
+}
 const official = options.models || options['official-edges'];
 assert.ok(!official || isAbsolute(options.evidence ?? ''), 'Pass an absolute --evidence output path for official model tests');
 assert.ok(!options['official-edges'] || options.reconcile === 'preserve-both',
@@ -38,6 +45,8 @@ const credentials = new Set();
 let running = false;
 let prepared = false;
 let evidenceFile = false;
+let rehearsalResult;
+let cleanupSucceeded = false;
 const evidence = { schema: 1, scenario: 'phase-1d-synthetic-only', turns: [], clients: {}, outcome: 'failed' };
 
 function run(file, args, config = {}) {
@@ -761,7 +770,7 @@ try {
     await writeFile(options.evidence, '', { flag: 'wx', mode: 0o600 });
     evidenceFile = true;
   }
-  await verifyTemplateShape();
+  if (!options['rehearse-1e']) await verifyTemplateShape();
   await writeFile(join(fixture, 'empty-git-config'), '', { flag: 'wx' });
   await Promise.all([mkdir(projectA), mkdir(projectB)]);
   const gitSha = syntheticGit(projectA, 'A');
@@ -782,16 +791,79 @@ try {
   identity('grant', reader.principal_id, a, 'read');
   if (options['prepare-desktop']) {
     await prepareDesktop(a, b, codex, agy, reader, gitSha);
+  } else if (options['rehearse-1e']) {
+    rehearsalResult = await rehearsal1e(a, b, codex, agy, reader, gitSha);
   } else {
     await smoke(a, b, codex, agy, reader, gitSha);
   }
   evidence.outcome = 'passed';
 } finally {
   if (!prepared) await cleanup();
+  if (rehearsalResult && cleanupSucceeded) {
+    console.log(JSON.stringify({ ...rehearsalResult, cleanup: 'revoke-stop-and-remove-confirmed' }));
+  }
   if (official && evidenceFile) {
     if (process.exitCode) evidence.outcome = 'failed';
     await writeFile(options.evidence, JSON.stringify(evidence, null, 2) + '\n');
   }
+}
+
+// Model-free rehearsal, separate from the existing Phase 1D smoke.
+async function rehearsal1e(a, b, writer, receiver, observer, gitSha) {
+  const challenge = randomUUID();
+  const task = { marker: challenge, git_sha: gitSha, note: 'Review a synthetic checkout' };
+  const manualStart = performance.now();
+  const manual = join(fixture, 'synthetic-manual-handoff.json');
+  await writeFile(manual, JSON.stringify(task), { flag: 'wx', mode: 0o600 });
+  assert.deepEqual(JSON.parse(await readFile(manual, 'utf8')), task);
+  const manualMs = Math.round(performance.now() - manualStart);
+
+  const protocolStart = performance.now();
+  const scope = { project_id: a };
+  const send = await wire(writer, projectA);
+  const writable = await send.tool('project_context', scope);
+  assert.equal(writable.principal_id, writer.principal_id);
+  const receipt = await send.tool('memory_write', writeArgs(
+    a, writable.write_generation, 'E1E synthetic input', JSON.stringify(task)));
+  const checkpoint = await send.tool('session_checkpoint', {
+    ...checkpointArgs(a, writable.write_generation, 'E1E synthetic handoff', receipt),
+    git_sha: gitSha,
+  });
+  await close(send.child);
+  const receive = await wire(receiver, projectA);
+  const handoff = await receive.tool('project_context', scope);
+  assert.equal(handoff.principal_id, receiver.principal_id);
+  assert.equal(handoff.latest_checkpoint.memory_id, checkpoint.memory_id);
+  assert.equal(handoff.latest_checkpoint.references[0].memory_id, receipt.memory_id);
+  assert.ok(!JSON.stringify(handoff).includes(challenge));
+  const recovered = await receive.tool('memory_get', {
+    ...scope, memory_id: handoff.latest_checkpoint.references[0].memory_id,
+  });
+  assert.deepEqual(JSON.parse(recovered.content.body), task);
+  assert.equal(recovered.source.source_kind, 'agent_report');
+  assert.equal(recovered.source.verification_status, 'unverified');
+  const observed = await wire(observer, projectA);
+  const observation = await observed.tool('memory_get', { ...scope, memory_id: receipt.memory_id });
+  assert.equal(observation.current_revision, receipt.revision);
+  const outOfScope = await observed.client.call('tools/call', {
+    name: 'project_context', arguments: { project_id: b },
+  }).catch(error => ({ isError: Boolean(error.rpc) }));
+  assert.equal(outOfScope.isError, true);
+  await Promise.all([close(receive.child), close(observed.child)]);
+  const protocolMs = Math.round(performance.now() - protocolStart);
+  for (const actor of [writer, receiver, observer]) {
+    identity('remove-grant', actor.principal_id, a);
+  }
+  return {
+    scenario: 'phase-1e-synthetic-protocol-rehearsal',
+    passed: true,
+    manual: { operations: 2, elapsed_ms: manualMs },
+    protocol: { tool_calls: 7, refused_calls: 1, bridge_processes: 3, elapsed_ms: protocolMs },
+    model_calls: 0,
+    project_scope_verified: true,
+    manual_checkpoint_verified: true,
+    note: 'Machine timings for this fixture; not human effort, production latency, or official client evidence.',
+  };
 }
 
 async function smoke(a, b, codex, agy, reader, gitSha) {
@@ -840,5 +912,6 @@ async function cleanup() {
     process.exitCode = 1;
   } else {
     await rm(fixture, { recursive: true, force: true, maxRetries: 3 });
+    cleanupSucceeded = true;
   }
 }

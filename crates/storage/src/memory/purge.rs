@@ -67,6 +67,18 @@ impl StorageHandle {
                     ).map_err(db)?;
                 }
             }
+            // A staged recovery stores known prior outcomes separately, without
+            // raw keys. Reserve still-live keys before the revision cascade removes
+            // the body-free status row. No expired or other target row is revived.
+            tx.execute(
+                "INSERT INTO memory_replay_blocks(project_id, principal_id, operation, key_mac, expires_at_ms)
+                 SELECT project_id, principal_id, operation, key_mac, ?1
+                   FROM offline_recovery_outcomes
+                  WHERE project_id = ?2 AND memory_id = ?3 AND expires_at_ms > ?4
+                 ON CONFLICT(project_id, principal_id, operation, key_mac)
+                 DO UPDATE SET expires_at_ms = max(expires_at_ms, excluded.expires_at_ms)",
+                params![until, project, memory, now],
+            ).map_err(db)?;
             search::remove(tx, &project, &memory)?;
             tx.execute("DELETE FROM memory_write_receipts WHERE project_id = ?1 AND memory_id = ?2",
                 params![project, memory]).map_err(db)?;

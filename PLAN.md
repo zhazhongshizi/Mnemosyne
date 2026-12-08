@@ -1,7 +1,7 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
 > 版本：v0.3 / Phase 1E 路线更新 · 2026-12-08  
-> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 已完成合成数据独立验收；Phase 1D 已按 Windows 双官方 CLI、双 Desktop App 的合成交接主流程限定验收并保留历史合并到 `main`，完整原定范围仍为 PARTIAL。合并 CI 补跑后四项通过。负责人已批准 Phase 1E 合成数据安全加固、恢复机制开发与独立验收；任务已委派，尚未完成验收。真实记忆数据、旧快照实际恢复、线上恢复与真实自举仍为 NO-GO。
+> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 已完成合成数据独立验收；Phase 1D 已按 Windows 双官方 CLI、双 Desktop App 的合成交接主流程限定验收并保留历史合并到 `main`，完整原定范围仍为 PARTIAL。合并 CI 补跑后四项通过。Phase 1E 合成分支 `7ece556` 的原生 CI 四项通过，已完成[固定提交独立终审](docs/phase-1e-final-review.md)，仅建议限定合成范围 CONDITIONAL GO，阶段仍 PARTIAL，未合并。运行时受管恢复按 A 保持关闭。见[Phase 1E 阶段记录](docs/phase-1e.md)。真实记忆数据、旧快照实际恢复、线上恢复与真实自举仍为 NO-GO。
 >
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
@@ -298,7 +298,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 1C.2 · Memory Transactions | 已合并；独立审查原件已归档 | [事务契约](docs/phase-1c2.md)、[Claude 原文](docs/phase-1c2-review.md)与[主线合并 CI](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47766295741)。合成数据限定 |
 | 1C.3 · Retrieval & Memory Lifecycle | 合成数据验收通过；已保留历史合并到 `main` | [开发与主线收尾](docs/phase-1c3.md#主线合并收尾)及[最终独立复核](docs/phase-1c3-final-review.md)。真实数据、旧快照及线上恢复 NO-GO |
 | 1D · Dual-client Integration | Windows 合成主流程限定验收、已合并；完整范围 PARTIAL | [独立终审](docs/phase-1d-final-review.md)及[阶段记录](docs/phase-1d.md)；主线合并 `bf8d902`，[CI 47828082479](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479) 第 2 次运行 4/4 PASS；其余组合按延期清单保留 NOT RUN / PARTIAL |
-| 1E · Security Acceptance & Self-hosting | 合成开发已批准（CONDITIONAL GO；任务已委派） | E1 备份防回退；E2 路径、文件系统及凭据；E3 完整性、资源与异常行为；E4 独立终审及自举准备。阶段合并与真实数据、自举、旧快照及线上恢复分别审批 |
+| 1E · Security Acceptance & Self-hosting | `7ece556` → [CI 47998247492](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492) 四项 PASS；[独立终审](docs/phase-1e-final-review.md)：限定合成 CONDITIONAL GO，整体 PARTIAL，未合并 | E1 PARTIAL（实际受管恢复保持拒绝）；E2/E3 有限定范围证据，剩余门禁见[Phase 1E 阶段记录](docs/phase-1e.md)及[风险登记](docs/phase-1e-risk-register.md)。合成验收、合并、真实试用、旧快照、线上恢复和自举分别审批 |
 
 #### Phase 1B.1 收尾与未关闭风险
 
@@ -374,11 +374,27 @@ M1b 完整路径 TOCTOU、真实官方客户端取消、断电恢复及其他未
 - 独立 Reviewer 以风险清单和具体 SHA/测试证据汇总关闭状态；分别给出 1E 合成实现验收、1E 合并、Windows 受控真实数据试用、其他平台真实试用、旧快照恢复和线上恢复的 GO / CONDITIONAL GO / NO-GO 建议。某一项通过不代表其他项通过，延期事项对拟支持环境的影响须明示。
 - 首次自举仅做方案与合成演练：独立受保护目录、最小项目授权、Codex/Antigravity 独立普通凭据、手动 checkpoint 与显式读写、不可信记忆、备份及故障退出；记录 Token 消耗和人工交接成本作对照基线。未经负责人另行批准，不向记忆库写入真实 Mnemosyne 开发记忆、历史报告正文、聊天记录或私人项目内容。
 
+##### E4 · 固定提交独立终审结论
+
+对 `7ece556`，[独立终审](docs/phase-1e-final-review.md#1-七项独立建议)与标准 CI 分别记录审核和运行证据。以下为建议及门禁，不代替负责人授权：
+
+| 事项 | 结论与边界 |
+|---|---|
+| 1E 合成实现 | **CONDITIONAL GO / PARTIAL**；仅限定合成加固。A 不变，实际受管恢复保持关闭。 |
+| 1E 合并 | **CONDITIONAL GO（建议）**；同一审查源码或仅文档增量，经负责人另行批准才可合并；尚未执行。 |
+| Windows 受控真实试用 | **NO-GO**；新目录的实际 NTFS 根、祖先、普通运行对象连续性和拟用凭据后端故障证据尚缺。 |
+| Linux/macOS 受控真实试用 | **各自 NO-GO**；分别验证目标文件系统/路径及拟用后端，不能沿用 CI 或 Windows 的实际 keyring 证据。 |
+| 历史快照实际恢复 | **NO-GO**；无符合当前受信见证的历史恢复授权或可用运行入口。 |
+| 线上恢复 | **NO-GO**；尚无 SQLite 主库、WAL、SHM 与锁的运行时对象绑定。 |
+| 首次真实项目自举 | **NO-GO**；仅完成历史无模型合成演练和操作准备，不导入真实项目或历史数据。 |
+
+[新目录普通试用的后续门槛](docs/phase-1e-final-review.md#4-受控新目录的后续门槛不要求先开启-e1)不要求先开启 E1，也不代表消除完整路径 TOCTOU。真实接入和后续阶段仍须分别批准。
+
 ##### 1E 验证、交付与停止条件
 
-每批核对旧证据和缺口、建立必要合成负例、最小实现、针对性回归、固定提交独立审查及增量修复。保持 Windows x86_64、Linux x86_64、macOS ARM64 原生 CI、Storage 单包、Clippy、cargo-deny 和 cargo-audit；不为绿灯削弱测试，不以协议测试冒充真实厂商行为。允许私有开发分支正常提交/非强制推送、既有 CI 与隔离合成测试；禁止公开仓库、强制推送、改防火墙/扩大监听、读取厂商私有认证或会话、额外付费服务和修改用户实际数据目录。
+每批核对旧证据和缺口、建立必要合成负例、最小实现、针对性回归、固定提交独立审查及增量修复。保持 Windows x86_64、Linux x86_64、macOS ARM64 原生 CI、Storage 单包、Clippy、cargo-deny 和 cargo-audit；不为绿灯削弱测试，不以协议测试冒充真实厂商行为。仅按负责人当次明确授权，在既有 Mnemosyne 仓库和指定开发分支正常提交/非强制推送、使用标准 CI 和隔离合成测试。负责人已单独批准公开**此仓库**；不授权创建其他公开仓库、公开镜像或未经批准的外发。禁止强制推送、改防火墙/扩大监听、读取厂商私有认证或会话、额外付费服务和修改用户实际数据目录。
 
-交付 `docs/phase-1e-risk-register.md`、`docs/phase-1e.md`、`docs/phase-1e-review.md`；必要时追加 ADR，更新威胁模型、兼容矩阵及阶段状态。记录实际主线/开发 SHA、逐项风险状态、CI Run/Job ID、被测 SHA、PASS / FAIL / PARTIAL / NOT RUN / DEFERRED、环境专项、各独立准入建议及自举准备。达到独立验收门禁即停止；不得自行合并 1E、开放真实数据或进入 Phase 2。
+交付 `docs/phase-1e-risk-register.md`、`docs/phase-1e.md`、`docs/phase-1e-final-review.md`；必要时追加 ADR，更新威胁模型、兼容矩阵及阶段状态。记录实际主线/开发 SHA、逐项风险状态、CI Run/Job ID、被测 SHA、PASS / FAIL / PARTIAL / NOT RUN / DEFERRED、环境专项、各独立准入建议及自举准备。达到独立验收门禁即停止；不得自行合并 1E、开放真实数据或进入 Phase 2。
 
 每个子阶段默认单独审批、独立提交、三平台 CI 与依赖审计；开发模型可按额度与任务难度更换，以仓库文档和证据交接，不依赖特定聊天历史。禁止未授权扩展、强制推送或为了绿灯弱化测试。
 
@@ -444,4 +460,4 @@ Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认�
 
 项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
 
-以上首次开发任务为历史基线。当前 1C.3 已通过合成验收，1D 按 Windows 合成主流程限定验收并合并（见[独立终审](docs/phase-1d-final-review.md)）；完整原定 1D 范围仍为 PARTIAL。负责人已批准第 11.0 节 Phase 1E 合成开发与独立验收，任务已委派。真实数据、旧快照及线上恢复、真实项目自举继续 NO-GO，Phase 2–5 尚未批准。
+以上首次开发任务为历史基线。当前 1C.3 已通过合成验收，1D 按 Windows 合成主流程限定验收并合并（见[独立终审](docs/phase-1d-final-review.md)）；完整原定 1D 范围仍为 PARTIAL。第 11.0 节 Phase 1E 已进行合成开发，已完成固定提交 `7ece556` 的 E4 独立终审，仍是限定合成 PARTIAL，证据与未关闭项见[Phase 1E 阶段记录](docs/phase-1e.md)。真实数据、旧快照及线上恢复、真实项目自举继续 NO-GO，Phase 2–5 尚未批准。

@@ -13,6 +13,7 @@
 #[cfg(windows)]
 mod win_wsl2_interop {
     use std::{
+        cell::Cell,
         env, fs,
         path::{Path, PathBuf},
         process::Command,
@@ -28,16 +29,19 @@ mod win_wsl2_interop {
         PathBuf::from(env!("CARGO_BIN_EXE_mnemosyne"))
     }
 
-    struct TempDirGuard(PathBuf);
+    struct TempDirGuard(PathBuf, Cell<bool>);
     impl TempDirGuard {
         fn new() -> Self {
             let p = env::temp_dir().join(format!("mnemosyne-wsl2-interop-{}", Uuid::new_v4()));
             ensure_private_dir(&p).expect("create temp dir");
-            Self(p)
+            Self(p, Cell::new(false))
         }
     }
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
+            if self.1.get() {
+                return;
+            }
             for i in 0..5_u64 {
                 if !self.0.exists() || fs::remove_dir_all(&self.0).is_ok() {
                     break;
@@ -48,7 +52,22 @@ mod win_wsl2_interop {
     }
 
     fn probe_wsl_distro() -> Option<String> {
-        for candidate in [Some("archlinux"), None] {
+        let chosen = env::var("MNEMOSYNE_WSL_TEST_DISTRO").ok();
+        if let Some(distro) = chosen.as_deref() {
+            assert!(
+                !distro.is_empty()
+                    && distro.len() <= 128
+                    && distro
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)),
+                "explicit WSL test distribution name is invalid"
+            );
+        }
+        let candidates = match chosen.as_deref() {
+            Some(distro) => vec![Some(distro)],
+            None => vec![Some("archlinux"), None],
+        };
+        for candidate in candidates {
             let mut cmd = Command::new("wsl");
             if let Some(d) = candidate {
                 cmd.args(["-d", d]);
@@ -63,15 +82,23 @@ mod win_wsl2_interop {
                 && out.status.success()
             {
                 let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !name.is_empty() {
+                if !name.is_empty()
+                    && chosen
+                        .as_deref()
+                        .is_none_or(|distro| name.eq_ignore_ascii_case(distro))
+                {
                     return Some(name);
                 }
             }
         }
+        assert!(
+            chosen.is_none(),
+            "explicit WSL test distribution unavailable or lacks Interop, wslpath or python3"
+        );
         None
     }
 
-    fn run_win_cli(data_dir: &Path, args: &[&str]) -> (i32, Value) {
+    fn try_win_cli(data_dir: &Path, args: &[&str]) -> std::io::Result<(i32, Value)> {
         let out = Command::new(bin_path())
             .arg("--data-dir")
             .arg(data_dir)
@@ -79,11 +106,14 @@ mod win_wsl2_interop {
             .arg("file")
             .arg("--json")
             .args(args)
-            .output()
-            .expect("invoke Windows mnemosyne.exe");
+            .output()?;
         let code = out.status.code().unwrap_or(-1);
         let json = serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null);
-        (code, json)
+        Ok((code, json))
+    }
+
+    fn run_win_cli(data_dir: &Path, args: &[&str]) -> (i32, Value) {
+        try_win_cli(data_dir, args).expect("invoke Windows mnemosyne.exe")
     }
 
     #[test]
@@ -98,6 +128,33 @@ mod win_wsl2_interop {
         let temp = TempDirGuard::new();
         let win_data_dir = temp.0.join("host_data");
 
+        // Arm before start, so a lost/malformed start result cannot leak even
+        // the synthetic daemon. On cleanup ambiguity preserve this sole fixture.
+        struct StopDaemonGuard<'a> {
+            data: PathBuf,
+            preserve_fixture: &'a Cell<bool>,
+            armed: bool,
+        }
+        impl Drop for StopDaemonGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let confirmed = matches!(
+                        try_win_cli(&self.data, &["stop"]),
+                        Ok((0, ref value)) if value["status"] == "stopped" || value["status"] == "not_running"
+                    );
+                    if !confirmed {
+                        self.preserve_fixture.set(true);
+                        eprintln!("WSL2 FIXTURE CLEANUP UNKNOWN: synthetic directory retained");
+                    }
+                }
+            }
+        }
+        let mut stop_guard = StopDaemonGuard {
+            data: win_data_dir.clone(),
+            preserve_fixture: &temp.1,
+            armed: true,
+        };
+
         // 1. Start Windows host singleton Daemon (bound strictly to Windows 127.0.0.1)
         let (start_code, start_json) = run_win_cli(&win_data_dir, &["start"]);
         assert_eq!(start_code, 0, "start Windows daemon: {start_json}");
@@ -109,15 +166,6 @@ mod win_wsl2_interop {
             .as_str()
             .expect("host http_addr")
             .to_owned();
-
-        // Ensure we stop the Windows daemon even if an assertion below fails
-        struct StopDaemonGuard(PathBuf);
-        impl Drop for StopDaemonGuard {
-            fn drop(&mut self) {
-                let _ = run_win_cli(&self.0, &["stop"]);
-            }
-        }
-        let _stop_guard = StopDaemonGuard(win_data_dir.clone());
 
         // 2. Verify PAL path translation matches `wslpath -u` inside the real WSL2 distro!
         let win_exe = bin_path();
@@ -278,5 +326,14 @@ print(json.dumps({
             Some(0),
             "Windows mnemosyne.exe mcp child process must terminate cleanly on WSL2 stdin EOF"
         );
+        let (stop_rc, stopped) = run_win_cli(&win_data_dir, &["stop"]);
+        assert_eq!(stop_rc, 0, "synthetic Windows daemon stop failed");
+        assert_eq!(stopped["status"], "stopped");
+        assert_eq!(
+            stopped["instance_id"].as_str(),
+            Some(host_instance_id.as_str())
+        );
+        stop_guard.armed = false;
+        eprintln!("WSL2 FIXTURE CLEANUP STOP VERIFIED");
     }
 }

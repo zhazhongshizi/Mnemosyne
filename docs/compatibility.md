@@ -1,10 +1,10 @@
 # 平台与客户端兼容性
 
-核对日期 2026-12-06。遵循 [ADR-001](adr/001-platform.md) 与 [ADR-005](adr/005-adapters.md)：`PASS` / `supported` 仅覆盖该行已取得真实运行证据的系统、客户端形态与精确版本；未经目标环境实测的能力一律保持 `unknown`（测试记录标 `NOT RUN`），严禁根据厂商文档或相似客户端推断“已通过”。
+历史探针核对日期 2026-12-06；Phase 1E 固定增量核对见文末。遵循 [ADR-001](adr/001-platform.md) 与 [ADR-005](adr/005-adapters.md)：`PASS` / `supported` 仅覆盖该行已取得真实运行证据的系统、客户端形态与精确版本；未经目标环境实测的能力一律保持 `unknown`（测试记录标 `NOT RUN`），严禁根据厂商文档或相似客户端推断“已通过”。
 
 ## 平台矩阵
 
-Phase 1B.1 的 Windows、Linux、macOS 原生检查和 Windows + Arch Linux WSL2 证据见 [Phase 1B.1 验收记录](phase-1b-hardening.md#验证结果)。以下行保留既有阶段基线。
+Phase 1B.1 的 Windows、Linux、macOS 原生检查和 Windows + Arch Linux WSL2 证据见 [Phase 1B.1 验收记录](phase-1b-hardening.md#验证结果)。以下行保留既有阶段基线；窗口期之后的厂商实测见 Phase 1D 小节，最新核心 CI 见 Phase 1E 小节。
 
 Phase 1C.1 原生身份检查、路径映射与 Agent 传输结果单列于[本阶段验收记录](phase-1c1.md#验证)。官方客户端用普通 Agent 凭据接入保持 `unknown`，纳入 Phase 1D。
 
@@ -18,7 +18,9 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 | Windows ARM64、Linux ARM64、macOS x86_64 | Tier 2 | NOT RUN（实验性） | `unknown`（NOT RUN） |
 | WSL2 | 同环境和 Windows 跨环境分别验证 | **跨环境 Interop 薄桥 PASS**：Windows 11 25H2 + Arch Linux WSL2（`6.18.33.2-microsoft-standard-WSL2`，NAT 隔离已复核）经 `WSLInterop` 调用宿主 `mnemosyne.exe mcp` 返回同一 Daemon UUID 且 PAL 路径映射与 `wslpath -u` 一致（详见 [Phase 1B 报告](phase-1b.md)）；WSL2 内部纯 Linux 原生构建保持 `NOT RUN` | `unknown`（WSL2 内官方客户端实测 NOT RUN） |
 
-## 厂商接入实测证据
+## 厂商接入历史探针证据（Phase 1D 前）
+
+下表保留首次工具探针所达到的范围；早期 Desktop `unknown` 不覆盖其后 [Phase 1D Windows 双 App 合成实测](#phase-1d--记忆业务工具合成数据)。
 
 | 形态与实测版本 | 协议、认证和操作 | 验证范围与证据状态 |
 |---|---|---|
@@ -31,7 +33,9 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 
 本项目不读取厂商凭据来判定账户状态。上述两个官方 runtime 的测试按顺序访问同一个存活的 Rust 进程。[复测命令](development.md)
 
-## 客户端能力状态与降级矩阵（ADR-005）
+## 客户端能力与降级矩阵（ADR-005，历史探针）
+
+已单独实测并扩大的范围以下方 Phase 1D 业务矩阵为准；账号、自动 Hooks 和应用外接管不因业务主流程通过而得到验证。
 
 | 客户端 / 环境 | MCP 工具调用 | Plugin / Rule / Skill | 自动 Hooks | ACP / App Server / Headless（Phase 4 范围） | 缺失或失败时的标准降级路径 |
 |---|---|---|---|---|---|
@@ -66,3 +70,18 @@ Phase 1C.2 的 HTTP 与 stdio 验证使用隔离测试进程。原生 CI 和测�
 ### 限定范围验收与延期项
 
 Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台原生 CI 不是三平台官方客户端实测。Linux/macOS 官方 CLI 与 Desktop App、App Stop、同会话重连、厂商真实丢回执、派发后取消与未实测插件包装组合保持 NOT RUN；完整 Desktop 逐调用轨迹为 PARTIAL（现有 UI 观察与服务端回读不等于结构化轨迹）。恶意路径、不可信记忆、合成备份及异常终止的核心层有效证据保留，剩余缺口进入 Phase 1E。真实数据、实际旧快照及线上恢复维持 NO-GO。见[独立终审](phase-1d-final-review.md)与[主线合并收尾](phase-1d.md#主线合并收尾)。
+
+
+## Phase 1E · 固定核心证据（2026-12-08）
+
+被测 SHA `7ece556adaf0e97de147146c868616f9b6c43e77`，[CI 47998247492](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492) 为固定代码的 4/4，不是合并 main 或新厂商验收。
+
+| 环境 | 确认的能力 | 未验证或不在范围 |
+|---|---|---|
+| Windows x86_64 · `windows-2022` | [原生 Job 147246791265](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791265) PASS；工作区、Storage 单包、Wire、合成 stdio | 不复跑厂商 App/CLI；完整祖先和 junction/TOCTOU 不由该检查关闭 |
+| Linux x86_64 · `ubuntu-24.04` | [原生 Job 147246790894](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246790894) PASS；另有隔离 ext4 见证的专用合成证据 | 官方 CLI/桌面、Secret Service 实际后端、物理断电和真实恢复 NOT RUN |
+| macOS ARM64 · `macos-15` | [原生 Job 147246791252](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791252) PASS；合成 Purge 重启夹具已规范化刚创建的本机测试目录，未移除 `NOFOLLOW` | 官方 CLI/桌面、Keychain 实际后端及真实恢复 NOT RUN |
+| Windows TUF 定向 ACL | `18971f9` 加精确 E2 单补丁，历史 5/5 PASS，包括长路径、继承 DACL 和三项启动/生命周期用例 | 不是当前 SHA 的 TUF 全量结果；不证明路径祖先或 SQLite 主库/WAL/SHM 绑定 |
+| Windows TUF 原生凭据 / Windows↔Arch WSL2 | 历史 `17d1096` 的 `OsKeyringOnly` 合成凭据隔离、显式 Arch 跨环境 Interop 分别 PASS | 不等同于当前 SHA 实测、WSL 内 Linux 原生构建、同期普通 Agent 互操作或厂商客户端 |
+
+[审计 Job 147246791356](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791356) 的 `cargo-deny`、`cargo-audit` 均 PASS。Phase 1D 的真机兼容性及延期口径保持不变。[Phase 1E 独立终审](phase-1e-final-review.md)不放行任何平台的真实试用；实际受管恢复拒绝和各证据的范围见[阶段记录](phase-1e.md)。

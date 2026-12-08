@@ -30,7 +30,7 @@ async fn daemon_v2_upgrade_preserves_ledger_and_identity_writes_are_atomic() {
     let storage = worker.handle();
     let migration = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(migration.initial_version, 2);
-    assert_eq!(migration.applied_versions, [3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(migration.applied_versions, [3, 4, 5, 6, 7, 8, 9, 10, 11]);
     let admin = storage.initialize_admin_principal().await.unwrap();
     assert_eq!(admin, storage.initialize_admin_principal().await.unwrap());
     // Failing the audit foreign key must roll back the project insert as well.
@@ -125,10 +125,16 @@ async fn daemon_v2_upgrade_preserves_ledger_and_identity_writes_are_atomic() {
         ProjectAccess::Unauthenticated
     ));
 
-    assert!(storage.restore_from_backup(&old_backup).await.is_err());
-    let new_backup = temp.path().join("v4.db");
-    storage.online_backup(&new_backup, 256).await.unwrap();
-    storage.restore_from_backup(&new_backup).await.unwrap();
+    let current_backup = temp.path().join("current.db");
+    storage.online_backup(&current_backup, 256).await.unwrap();
+    for snapshot in [old_backup, current_backup] {
+        let error = storage.restore_from_backup(snapshot).await.unwrap_err();
+        assert!(
+            matches!(error, StorageError::InvalidArgument(ref message)
+                if message.contains("synthetic validation databases")),
+            "{error}"
+        );
+    }
     worker.shutdown().await.unwrap();
 
     let (worker, _) = StorageWorker::open(config).unwrap();

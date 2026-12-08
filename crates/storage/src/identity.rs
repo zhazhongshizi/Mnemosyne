@@ -100,6 +100,12 @@ fn lookup_workspace(
             "workspace path now names a different directory; unbind it before registration"
                 .to_owned(),
         )),
+        Some((workspace, _)) if workspace.canonical_path != location.canonical_path => {
+            Err(StorageError::Conflict(
+                "workspace directory moved; unbind the old registration and bind the current path"
+                    .to_owned(),
+            ))
+        }
         _ => Ok(found.map(|(workspace, _)| workspace)),
     }
 }

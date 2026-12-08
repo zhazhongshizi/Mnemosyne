@@ -21,6 +21,9 @@ pub enum StorageError {
     Backpressure {
         queue_capacity: usize,
     },
+    ProjectRevisionCapacity {
+        limit: u32,
+    },
     QueueTimeout {
         waited: Duration,
     },
@@ -66,7 +69,7 @@ impl StorageError {
             Self::DatabaseAlreadyOwned(_) | Self::ConstraintViolation(_) | Self::Conflict(_) => {
                 "CONFLICT"
             }
-            Self::Backpressure { .. } => "RATE_LIMITED",
+            Self::Backpressure { .. } | Self::ProjectRevisionCapacity { .. } => "RATE_LIMITED",
             Self::QueueTimeout { .. }
             | Self::ExecutionTimeout { .. }
             | Self::ClockUnavailable
@@ -137,6 +140,9 @@ impl fmt::Display for StorageError {
                     f,
                     "storage request rejected by bounded queue backpressure (capacity={queue_capacity})"
                 )
+            }
+            Self::ProjectRevisionCapacity { limit } => {
+                write!(f, "retained project revision limit reached (limit={limit})")
             }
             Self::QueueTimeout { waited } => {
                 write!(

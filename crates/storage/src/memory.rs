@@ -30,6 +30,9 @@ const MEMORY_OPTIONS: RequestOptions = RequestOptions {
 const RECEIPT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const INITIAL_REVISION: Revision = Revision::MIN;
+// A soft admission ceiling on retained project revisions, not a byte quota.
+// Leave data-reducing transitions and admin maintenance eligible at capacity.
+const PROJECT_REVISION_LIMIT: u32 = 8192;
 
 mod checkpoint;
 mod evidence;
@@ -329,6 +332,29 @@ fn write_revision(
     Ok(())
 }
 
+fn ensure_project_revision_capacity(
+    tx: &Transaction<'_>,
+    project: &str,
+) -> Result<(), StorageError> {
+    // The primary key begins with project_id. Probe the Nth retained row
+    // via that index instead of scanning/counting all projects or history.
+    let full: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM memory_revisions WHERE project_id = ?1 LIMIT 1 OFFSET ?2
+            )",
+            params![project, PROJECT_REVISION_LIMIT - 1],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if full {
+        return Err(StorageError::ProjectRevisionCapacity {
+            limit: PROJECT_REVISION_LIMIT,
+        });
+    }
+    Ok(())
+}
+
 fn apply_mutation(
     tx: &Transaction<'_>,
     agent: AuthenticatedAgent,
@@ -377,6 +403,7 @@ fn apply_mutation(
     let key = key.to_owned();
     let receipt = match mutation {
         Mutation::Create(request) => {
+            ensure_project_revision_capacity(tx, &project)?;
             let receipt = MemoryReceipt {
                 memory_id: MemoryId(Uuid::new_v4()),
                 revision: INITIAL_REVISION,
@@ -439,6 +466,7 @@ fn apply_mutation(
             if content == record.content {
                 return Err(invalid("memory patch does not change content"));
             }
+            ensure_project_revision_capacity(tx, &project)?;
             let receipt = MemoryReceipt {
                 memory_id: request.memory_id,
                 revision,
@@ -461,7 +489,10 @@ fn apply_mutation(
             }
             receipt
         }
-        Mutation::Checkpoint(request) => checkpoint::save(tx, &grant, request, now)?,
+        Mutation::Checkpoint(request) => {
+            ensure_project_revision_capacity(tx, &project)?;
+            checkpoint::save(tx, &grant, request, now)?
+        }
         Mutation::Transition(action, request) => {
             let record = read_memory(
                 tx,
@@ -486,6 +517,9 @@ fn apply_mutation(
                 .checked_add(1)
                 .filter(|revision| revision.get() <= MAX_REVISION)
                 .ok_or_else(|| StorageError::Conflict("revision sequence exhausted".to_owned()))?;
+            if matches!(action, Transition::Reactivate) {
+                ensure_project_revision_capacity(tx, &project)?;
+            }
             let receipt = MemoryReceipt {
                 memory_id: request.memory_id,
                 revision,

@@ -301,6 +301,40 @@ fn protected_paths_reject_untrusted_ancestors_and_linked_file_objects() {
     ));
 }
 
+#[test]
+fn private_file_publication_and_replacement_in_an_ordinary_long_directory() {
+    let temp = TempDirGuard::new("private-file-long-directory");
+    let mut parent = temp.0.clone();
+    for index in 0..3 {
+        parent.push(format!("long-{index}-{}", "ordinary".repeat(8)));
+        ensure_private_dir(&parent).unwrap();
+    }
+    let path = parent.join("fixture.json");
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        assert!(path.as_os_str().encode_wide().count() > 260);
+    }
+
+    for payload in [b"synthetic first".as_slice(), b"synthetic replacement"] {
+        mnemosyne_platform::write_private_file_atomic(&path, payload).unwrap();
+        mnemosyne_platform::verify_private_file(&path).unwrap();
+        assert_eq!(
+            mnemosyne_platform::read_private_file_checked(&path, 64).unwrap(),
+            payload,
+        );
+    }
+    let mut published = fs::read_dir(parent).unwrap();
+    assert_eq!(
+        published.next().unwrap().unwrap().file_name(),
+        "fixture.json"
+    );
+    assert!(
+        published.next().is_none(),
+        "unexpected leftover temporary file"
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn opened_credential_rejects_inherited_dacl_even_inside_a_private_directory() {
@@ -316,4 +350,146 @@ fn opened_credential_rejects_inherited_dacl_even_inside_a_private_directory() {
         mnemosyne_platform::read_private_file_checked(&path, 64).unwrap(),
         b"protected fixture"
     );
+}
+
+#[test]
+#[ignore = "requires an explicitly authorized native interactive OS credential store"]
+fn required_native_keyring_uses_isolated_agent_slots_without_fallback() {
+    use mnemosyne_platform::{ENV_AUTH_TOKEN_VAR, credentials::agent_credential_id};
+    use mnemosyne_protocol::identity::CredentialId;
+
+    assert!(
+        env::var_os(ENV_AUTH_TOKEN_VAR).is_none(),
+        "unset the external admin token in this test process only; do not print it"
+    );
+    let temp = TempDirGuard::new("synthetic-os-keyring");
+    let mut paths = resolve_and_prepare_paths(Some(&temp.0.join("data")), None).unwrap();
+    // Explicit random synthetic admin namespace. Agent targets use the
+    // normal application service, but their per-instance digest and selectors
+    // are freshly generated solely for this test.
+    paths.keyring_service = format!("mnemosyne-test-synthetic-{}", Uuid::new_v4());
+    paths.keyring_account = Uuid::new_v4().to_string();
+    let admin = CredentialManager::new(&paths, CredentialPolicy::OsKeyringOnly);
+    let first = SecretToken::generate_agent().unwrap();
+    let fresh = SecretToken::generate_agent().unwrap();
+    let first_id = agent_credential_id(&first.agent_verifier());
+    let fresh_id = agent_credential_id(&fresh.agent_verifier());
+    assert_ne!(first_id, fresh_id);
+    let first_slot =
+        CredentialManager::for_agent(&paths, CredentialPolicy::OsKeyringOnly, first_id);
+    let fresh_slot =
+        CredentialManager::for_agent(&paths, CredentialPolicy::OsKeyringOnly, fresh_id);
+    struct Revoke(Vec<CredentialManager>);
+    impl Drop for Revoke {
+        fn drop(&mut self) {
+            for manager in &self.0 {
+                let _ = manager.revoke(CredentialBackendKind::OsKeyring);
+            }
+        }
+    }
+    let cleanup = Revoke(vec![admin.clone(), first_slot.clone(), fresh_slot.clone()]);
+    let (admin_token, backend) = admin.initialize_or_rotate(true).unwrap();
+    assert_eq!(backend, CredentialBackendKind::OsKeyring);
+    assert_eq!(
+        first_slot.store_agent(&first).unwrap(),
+        CredentialBackendKind::OsKeyring
+    );
+    assert_eq!(first_slot.load_agent(first_id).unwrap(), first);
+    assert_eq!(
+        fresh_slot.store_agent(&fresh).unwrap(),
+        CredentialBackendKind::OsKeyring
+    );
+    let opened_again =
+        CredentialManager::for_agent(&paths, CredentialPolicy::OsKeyringOnly, fresh_id);
+    assert_eq!(opened_again.load_agent(fresh_id).unwrap(), fresh);
+    assert_ne!(opened_again.load_agent(fresh_id).unwrap(), admin_token);
+    assert!(!paths.secret_file.exists());
+    assert!(!first_slot.secret_file_path().exists());
+    assert!(!fresh_slot.secret_file_path().exists());
+    let check_child = |id: CredentialId, present: bool| {
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "isolated_native_keyring_read_child", "--ignored"])
+            .env("MNEMOSYNE_SYNTHETIC_KEYRING_DIR", &paths.data_dir)
+            .env("MNEMOSYNE_SYNTHETIC_KEYRING_SELECTOR", id.0.to_string())
+            .env(
+                "MNEMOSYNE_SYNTHETIC_KEYRING_EXPECTED",
+                if present { "present" } else { "absent" },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        );
+    };
+    check_child(fresh_id, true);
+    assert_eq!(opened_again.load_agent(fresh_id).unwrap(), fresh);
+
+    let next_admin = admin.rotate(CredentialBackendKind::OsKeyring).unwrap();
+    assert_ne!(next_admin, admin_token);
+    assert_eq!(
+        admin
+            .load(Some(CredentialBackendKind::OsKeyring))
+            .unwrap()
+            .0,
+        next_admin
+    );
+    first_slot.revoke(CredentialBackendKind::OsKeyring).unwrap();
+    assert!(matches!(
+        first_slot.load_agent(first_id),
+        Err(PlatformError::CredentialNotFound(_))
+    ));
+    assert_eq!(opened_again.load_agent(fresh_id).unwrap(), fresh);
+    fresh_slot.revoke(CredentialBackendKind::OsKeyring).unwrap();
+    assert!(matches!(
+        opened_again.load_agent(fresh_id),
+        Err(PlatformError::CredentialNotFound(_))
+    ));
+    assert_eq!(
+        admin
+            .load(Some(CredentialBackendKind::OsKeyring))
+            .unwrap()
+            .0,
+        next_admin
+    );
+    check_child(fresh_id, false);
+    admin.revoke(CredentialBackendKind::OsKeyring).unwrap();
+    assert!(matches!(
+        admin.load(Some(CredentialBackendKind::OsKeyring)),
+        Err(PlatformError::CredentialNotFound(_))
+    ));
+    drop(cleanup);
+}
+
+#[test]
+#[ignore = "child of the explicitly authorized isolated native keyring test"]
+fn isolated_native_keyring_read_child() {
+    use mnemosyne_protocol::identity::CredentialId;
+
+    let data = PathBuf::from(env::var_os("MNEMOSYNE_SYNTHETIC_KEYRING_DIR").unwrap());
+    let leaf = data
+        .parent()
+        .and_then(std::path::Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap();
+    assert!(leaf.starts_with("mnemosyne-pal-synthetic-os-keyring-"));
+    assert_eq!(
+        data.file_name().and_then(|name| name.to_str()),
+        Some("data")
+    );
+    let id = CredentialId(
+        Uuid::parse_str(&env::var("MNEMOSYNE_SYNTHETIC_KEYRING_SELECTOR").unwrap()).unwrap(),
+    );
+    let paths = resolve_and_prepare_paths(Some(&data), None).unwrap();
+    let manager = CredentialManager::for_agent(&paths, CredentialPolicy::OsKeyringOnly, id);
+    match env::var("MNEMOSYNE_SYNTHETIC_KEYRING_EXPECTED")
+        .unwrap()
+        .as_str()
+    {
+        "present" => assert!(manager.load_agent(id).is_ok()),
+        "absent" => assert!(matches!(
+            manager.load_agent(id),
+            Err(PlatformError::CredentialNotFound(_))
+        )),
+        _ => panic!("invalid expected synthetic slot state"),
+    }
 }

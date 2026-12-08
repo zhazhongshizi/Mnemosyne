@@ -133,6 +133,243 @@ fn edit(
 }
 
 #[tokio::test]
+async fn retained_project_revision_capacity_preserves_replay_privacy_actions_and_other_projects() {
+    let f = Fixture::new("revision-capacity").await;
+    let first = f
+        .storage
+        .create_memory(f.agent, create(f.project, "history-seed", "original"))
+        .await
+        .unwrap();
+
+    // Seed synthetic retained history beside the real writes below. The
+    // fixture does not synthesize old audit/receipt rows or test their limits.
+    // Advance the current pointer and index within the same seed transaction.
+    let near_limit = PROJECT_REVISION_LIMIT - 1;
+    f.storage.write_tx(move |tx| {
+        let project = f.project.0.to_string();
+        let target = first.memory_id.0.to_string();
+        tx.execute(
+            "WITH RECURSIVE revisions(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM revisions WHERE n < ?3)
+             INSERT INTO memory_revisions(project_id, memory_id, revision, title, body, tags_json,
+                 evidence_ref, reason, principal_id, agent_id, session_id, source_kind,
+                 verification_status, committed_at_ms, lifecycle_status)
+             SELECT project_id, memory_id, n, title, body, tags_json, evidence_ref, 'Synthetic seed',
+                 principal_id, agent_id, session_id, source_kind, verification_status, committed_at_ms,
+                 lifecycle_status FROM memory_revisions JOIN revisions
+                 WHERE project_id = ?1 AND memory_id = ?2 AND revision = 1",
+            params![project, target, near_limit],
+        ).map_err(db)?;
+        tx.execute(
+            "UPDATE memories SET current_revision = ?3 WHERE project_id = ?1 AND memory_id = ?2",
+            params![project, target, near_limit],
+        ).map_err(db)?;
+        search::maintain(tx, &project, &target)
+    }).await.unwrap();
+
+    let at_limit = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(f.project, "last-allowed", "last synthetic row"),
+        )
+        .await
+        .unwrap();
+    let deferred = || create(f.project, "available-after-maintenance", "new intent");
+    let full = StorageError::ProjectRevisionCapacity {
+        limit: PROJECT_REVISION_LIMIT,
+    };
+    let checkpoint_request = WriteCheckpoint {
+        project_id: f.project,
+        idempotency_key: "blocked-checkpoint".to_owned(),
+        write_generation: None,
+        title: "Synthetic handoff".to_owned(),
+        completed: vec!["completed test step".to_owned()],
+        remaining: vec![],
+        blockers: vec![],
+        evidence_ref: None,
+        git_sha: None,
+        references: vec![],
+    };
+    let before = f.counts().await;
+    assert_eq!(before, (2, i64::from(PROJECT_REVISION_LIMIT), 2, 2));
+    assert_eq!(
+        f.storage
+            .create_memory(f.agent, deferred())
+            .await
+            .unwrap_err(),
+        full
+    );
+    assert_eq!(
+        f.storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    at_limit.memory_id,
+                    at_limit.revision,
+                    "blocked-edit",
+                    "changed"
+                )
+            )
+            .await
+            .unwrap_err(),
+        full,
+    );
+    assert_eq!(
+        f.storage
+            .write_checkpoint(f.agent, checkpoint_request)
+            .await
+            .unwrap_err(),
+        full,
+    );
+    assert_eq!(
+        f.storage
+            .update_memory(
+                f.agent,
+                edit(
+                    f.project,
+                    first.memory_id,
+                    Revision::MIN,
+                    "stale-edit",
+                    "wrong base"
+                )
+            )
+            .await
+            .unwrap_err(),
+        StorageError::RevisionConflict {
+            current_revision: Revision::new(u64::from(near_limit)).unwrap(),
+        },
+    );
+    assert_eq!(
+        f.storage
+            .create_memory(
+                f.agent,
+                create(f.project, "last-allowed", "last synthetic row"),
+            )
+            .await
+            .unwrap(),
+        at_limit,
+    );
+    assert_eq!(f.counts().await, before);
+
+    let (reader, _) = f.storage.create_agent(f.admin).await.unwrap();
+    f.storage
+        .set_project_grant(f.admin, reader, f.project, Some(Scope::Read))
+        .await
+        .unwrap();
+    let reader_id = issue(&f.storage, f.admin, reader, [8; 32]).await;
+    let reader_identity = f
+        .storage
+        .authenticate_agent(reader_id, [8; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .create_memory(reader_identity, deferred())
+            .await
+            .unwrap_err(),
+        StorageError::Forbidden,
+    );
+    f.storage
+        .revoke_agent_credential(f.admin, reader_id)
+        .await
+        .unwrap();
+    assert!(
+        f.storage
+            .authenticate_agent(reader_id, [8; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        f.storage
+            .create_memory(reader_identity, deferred())
+            .await
+            .unwrap_err(),
+        StorageError::Unauthenticated,
+    );
+
+    let other = f
+        .storage
+        .create_project(f.admin, "B".to_owned())
+        .await
+        .unwrap()
+        .project_id;
+    f.storage
+        .set_project_grant(f.admin, f.principal, other, Some(Scope::Write))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .create_memory(f.agent, create(other, "other-project", "unrelated"))
+            .await
+            .unwrap()
+            .revision,
+        Revision::MIN,
+    );
+
+    let archived = f
+        .storage
+        .archive_memory(f.agent, change(f.project, &at_limit, "quota-archive"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .reactivate_memory(f.agent, change(f.project, &archived, "quota-reactivate"))
+            .await
+            .unwrap_err(),
+        full,
+    );
+    let deleted = f
+        .storage
+        .delete_memory(f.agent, change(f.project, &archived, "quota-delete"))
+        .await
+        .unwrap();
+    assert_eq!(f.counts().await.1, i64::from(PROJECT_REVISION_LIMIT) + 3);
+    assert!(
+        f.storage
+            .memory_purge_status(f.project, at_limit.memory_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let outcome = f
+        .storage
+        .purge_deleted_memory(f.admin, f.project, deleted.memory_id, deleted.revision, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.storage
+            .memory_purge_status(f.project, at_limit.memory_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .memory_id,
+        outcome.memory_id,
+    );
+    assert!(matches!(
+        f.storage
+            .create_memory(
+                f.agent,
+                create(f.project, "last-allowed", "last synthetic row")
+            )
+            .await,
+        Err(StorageError::Conflict(_)),
+    ));
+    assert_eq!(
+        f.storage
+            .create_memory(f.agent, deferred())
+            .await
+            .unwrap()
+            .revision,
+        Revision::MIN
+    );
+    assert_eq!(f.counts().await.1, i64::from(PROJECT_REVISION_LIMIT) + 1);
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cas_competition_and_idempotent_replay_use_the_same_atomic_write() {
     let f = Fixture::new("memory-cas").await;
     let initial = f
@@ -751,7 +988,7 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9, 10, 11]);
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -1513,7 +1750,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
             .await
             .unwrap()
             .applied_versions,
-        [10]
+        [10, 11]
     );
     assert_eq!(
         store
@@ -1525,7 +1762,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
     store
         .read(|conn| {
             let health = crate::inspect_health(conn)?;
-            assert_eq!(health.user_version, 10);
+            assert_eq!(health.user_version, 11);
             assert_eq!(health.foreign_key_violations, 0);
             let preserved: (i64, i64, i64) = conn
                 .query_row(
@@ -3158,4 +3395,663 @@ async fn ordinary_reader_delays_purge_checkpoint_without_undoing_logical_commit(
         (0, 0, 0)
     );
     worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn offline_candidate_transforms_only_the_shadow_and_preserves_purge() {
+    use crate::recovery_candidate::{
+        OldOutcome, OutcomeScope, SealedState, lookup_outcome, prepare, status,
+    };
+
+    let clock = TestClock::new();
+    let start = clock.wall();
+    let f = Fixture::new_with_clock("offline-candidate", clock.clone()).await;
+    let project_b = f
+        .storage
+        .create_project(f.admin, "B".to_owned())
+        .await
+        .unwrap()
+        .project_id;
+    f.storage
+        .set_project_grant(f.admin, f.principal, project_b, Some(Scope::Write))
+        .await
+        .unwrap();
+    let keep = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(f.project, "candidate-keep", "retained synth marker"),
+        )
+        .await
+        .unwrap();
+    use mnemosyne_protocol::memory::{CheckpointReference, WriteCheckpoint};
+    let checkpoint = f
+        .storage
+        .write_checkpoint(
+            f.agent,
+            WriteCheckpoint {
+                project_id: f.project,
+                idempotency_key: "candidate-checkpoint".to_owned(),
+                write_generation: None,
+                title: "Synthetic handoff".to_owned(),
+                completed: vec!["opaque task completed".to_owned()],
+                remaining: Vec::new(),
+                blockers: Vec::new(),
+                evidence_ref: None,
+                git_sha: Some("a".repeat(40)),
+                references: vec![CheckpointReference {
+                    memory_id: keep.memory_id,
+                    revision: keep.revision,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let erase = f
+        .storage
+        .create_memory(
+            f.agent,
+            create(project_b, "candidate-erase", "removed synth marker"),
+        )
+        .await
+        .unwrap();
+    let deleted = f
+        .storage
+        .delete_memory(f.agent, change(project_b, &erase, "candidate-delete"))
+        .await
+        .unwrap();
+    f.storage
+        .purge_deleted_memory(f.admin, project_b, erase.memory_id, deleted.revision, 0)
+        .await
+        .unwrap();
+    let floor = f
+        .storage
+        .read(|conn| {
+            conn.query_row("SELECT last_accepted_ms FROM security_clock", [], |r| {
+                r.get(0)
+            })
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    let expected = SealedState {
+        operation_id: Uuid::new_v4(),
+        floor,
+        generation: 0,
+    };
+    let snapshot = f._directory.path().join("synthetic-snapshot.db");
+    f.storage.online_backup(&snapshot, 256).await.unwrap();
+    f.worker.shutdown().await.unwrap();
+
+    let candidate = f._directory.path().join("synthetic-candidate.db");
+    std::fs::copy(&snapshot, &candidate).unwrap();
+    let snapshot_before = std::fs::read(&snapshot).unwrap();
+    let mut shadow = Connection::open(&candidate).unwrap();
+    shadow.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    assert!(matches!(
+        prepare(&mut shadow, expected, floor - 1, || Ok(())),
+        Err(StorageError::ClockUnavailable)
+    ));
+    let different_generation = SealedState {
+        generation: 1,
+        ..expected
+    };
+    assert!(matches!(
+        prepare(&mut shadow, different_generation, floor, || Ok(())),
+        Err(StorageError::Conflict(ref msg)) if msg.contains("does not match seal")
+    ));
+    assert!(matches!(
+        prepare(&mut shadow, expected, floor, || Err(
+            StorageError::Cancelled
+        )),
+        Err(StorageError::Cancelled)
+    ));
+    assert!(status(&shadow, expected.operation_id).unwrap().is_none());
+    let baseline: (i64, i64, i64) = shadow
+        .query_row(
+            "SELECT (SELECT count(*) FROM identity_project_grants),
+                (SELECT count(*) FROM identity_agent_credentials WHERE revoked_at_ms IS NULL),
+                (SELECT write_generation FROM security_clock)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(baseline, (2, 1, 0));
+    let receipt = prepare(&mut shadow, expected, floor, || Ok(())).unwrap();
+    assert_eq!(
+        (receipt.grants_removed, receipt.revoked, receipt.generation),
+        (2, 1, 1)
+    );
+    assert!(receipt.receipts_reserved >= 1);
+    assert!(matches!(
+        prepare(&mut shadow, expected, floor, || Ok(())),
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(status(&shadow, Uuid::new_v4()).unwrap().is_none());
+    drop(shadow);
+    let readonly =
+        Connection::open_with_flags(&candidate, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        status(&readonly, expected.operation_id).unwrap(),
+        Some(receipt)
+    );
+    assert_eq!(std::fs::read(&snapshot).unwrap(), snapshot_before);
+    let after: (i64, i64, i64) = readonly
+        .query_row(
+            "SELECT (SELECT count(*) FROM identity_project_grants),
+                (SELECT count(*) FROM identity_agent_credentials WHERE revoked_at_ms IS NULL),
+                (SELECT write_generation FROM security_clock)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(after, (0, 0, 1));
+
+    assert_eq!(
+        readonly
+            .query_row(
+                "SELECT body FROM memory_revisions WHERE memory_id = ?1",
+                [keep.memory_id.0.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        "retained synth marker"
+    );
+    assert!(
+        readonly
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_checkpoint_refs
+                       WHERE checkpoint_memory_id = ?1 AND target_memory_id = ?2)",
+                params![
+                    checkpoint.memory_id.0.to_string(),
+                    keep.memory_id.0.to_string()
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    );
+    let purged = readonly
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM memory_revisions WHERE memory_id = ?1)
+            AND EXISTS (SELECT 1 FROM memory_erasure_tombstones WHERE memory_id = ?1)",
+            [erase.memory_id.0.to_string()],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(purged);
+    let project_a_text = f.project.0.to_string();
+    let project_b_text = project_b.0.to_string();
+    let principal_text = f.principal.0.to_string();
+    let lookup = |project, key, observed_at| {
+        lookup_outcome(
+            &readonly,
+            OutcomeScope {
+                project,
+                principal: &principal_text,
+                operation: "memory_write",
+                key,
+                sealed_generation: 0,
+            },
+            observed_at,
+        )
+        .unwrap()
+    };
+    assert!(matches!(lookup(&project_a_text, "candidate-keep", floor),
+        OldOutcome::Committed { memory_id, revision: 1, .. } if memory_id == keep.memory_id.0.to_string()));
+    assert_eq!(
+        lookup(&project_b_text, "candidate-erase", floor),
+        OldOutcome::UnknownOrUnavailable
+    );
+    assert_eq!(
+        lookup(&project_b_text, "candidate-keep", floor),
+        OldOutcome::UnknownOrUnavailable
+    );
+    assert_eq!(
+        lookup(&project_a_text, "candidate-keep", floor + 86_400_000),
+        OldOutcome::UnknownOrUnavailable
+    );
+
+    assert!(matches!(
+        crate::replay_guard::block_if_reserved(
+            &readonly,
+            &f.project.0.to_string(),
+            &f.principal.0.to_string(),
+            "memory_write",
+            "candidate-keep",
+            floor,
+        ),
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        crate::replay_guard::block_if_reserved(
+            &readonly,
+            &project_b.0.to_string(),
+            &f.principal.0.to_string(),
+            "memory_write",
+            "candidate-erase",
+            floor,
+        ),
+        Err(StorageError::Conflict(_))
+    ));
+    drop(readonly);
+    // Exercise the real lifecycle path on the isolated test candidate only.
+    let later = Duration::from_secs(2 * 60 * 60);
+    clock.at(start + later, later);
+    let (worker, _) =
+        StorageWorker::open_with_clock(StorageConfig::new(&candidate), (), clock).unwrap();
+    let storage = worker.handle();
+    storage
+        .set_project_grant(f.admin, f.principal, f.project, Some(Scope::Write))
+        .await
+        .unwrap();
+    let credential = issue(&storage, f.admin, f.principal, [5; 32]).await;
+    let agent = storage
+        .authenticate_agent(credential, [5; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let mut remove = change(f.project, &keep, "candidate-later-delete");
+    remove.write_generation = Some(1);
+    let deleted = storage.delete_memory(agent, remove).await.unwrap();
+    storage
+        .purge_deleted_memory(f.admin, f.project, keep.memory_id, deleted.revision, 1)
+        .await
+        .unwrap();
+    storage
+        .read(move |conn| {
+            let stale: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM offline_recovery_outcomes WHERE memory_id = ?1",
+                    [keep.memory_id.0.to_string()],
+                    |r| r.get(0),
+                )
+                .map_err(db)?;
+            assert_eq!(stale, 0);
+            assert!(matches!(
+                crate::replay_guard::block_if_reserved(
+                    conn,
+                    &f.project.0.to_string(),
+                    &f.principal.0.to_string(),
+                    "memory_write",
+                    "candidate-keep",
+                    floor + 86_400_001,
+                ),
+                Err(StorageError::Conflict(_))
+            ));
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+    worker.shutdown().await.unwrap();
+}
+
+/// Child stages used only by the native Linux PAL integration fixture.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a newly-created locked offline recovery fixture"]
+async fn native_ext4_recovery_storage_child() {
+    use mnemosyne_protocol::memory::{CheckpointReference, WriteCheckpoint};
+    use sha2::{Digest, Sha256};
+    use std::{
+        env, fs,
+        io::Read,
+        path::{Path, PathBuf},
+    };
+
+    fn read_fixture(path: &Path, limit: u64) -> Vec<u8> {
+        let f = fs::File::open(path).unwrap();
+        let meta = f.metadata().unwrap();
+        assert!(meta.is_file() && meta.len() < limit);
+        let mut bytes = Vec::new();
+        f.take(limit).read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len() as u64, meta.len());
+        bytes
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Proof {
+        floor: i64,
+        generation: i64,
+        admin: PrincipalId,
+        project: ProjectId,
+        principal: PrincipalId,
+        credential: CredentialId,
+        keep: MemoryId,
+        erase: MemoryId,
+        checkpoint: MemoryId,
+    }
+    let root = PathBuf::from(env::var_os("MNEMOSYNE_RECOVERY_FIXTURE").unwrap());
+    assert!(
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .starts_with("mnemosyne-e1-ext4-")
+    );
+    let external_id = env::var("MNEMOSYNE_RECOVERY_FIXTURE_ID").unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("fixture.id")).unwrap(),
+        external_id
+    );
+    let active = root.join("mnemosyne.db");
+    let model = root.join("synthetic-proof.json");
+    let clock = TestClock::new();
+
+    let phase = env::var("MNEMOSYNE_FIXTURE_PHASE").unwrap();
+    if phase == "seed" {
+        assert!(!active.exists());
+        let (worker, _) =
+            StorageWorker::open_with_clock(StorageConfig::new(&active), (), clock).unwrap();
+        let s = worker.handle();
+        s.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
+        let admin = s.initialize_admin_principal().await.unwrap();
+        let project = s
+            .create_project(admin, "synthetic A".to_owned())
+            .await
+            .unwrap()
+            .project_id;
+        let other = s
+            .create_project(admin, "synthetic B".to_owned())
+            .await
+            .unwrap()
+            .project_id;
+        let (principal, _) = s.create_agent(admin).await.unwrap();
+        s.set_project_grant(admin, principal, project, Some(Scope::Write))
+            .await
+            .unwrap();
+        s.set_project_grant(admin, principal, other, Some(Scope::Write))
+            .await
+            .unwrap();
+        let credential = issue(&s, admin, principal, [9; 32]).await;
+        let agent = s
+            .authenticate_agent(credential, [9; 32])
+            .await
+            .unwrap()
+            .unwrap();
+        let keep = s
+            .create_memory(
+                agent,
+                create(
+                    project,
+                    "synthetic-sealed-keep",
+                    "retained ext4 test marker",
+                ),
+            )
+            .await
+            .unwrap();
+        let erase = s
+            .create_memory(
+                agent,
+                create(other, "synthetic-sealed-erase", "erased ext4 test marker"),
+            )
+            .await
+            .unwrap();
+        let deleted = s
+            .delete_memory(agent, change(other, &erase, "synthetic-sealed-delete"))
+            .await
+            .unwrap();
+        s.purge_deleted_memory(admin, other, erase.memory_id, deleted.revision, 0)
+            .await
+            .unwrap();
+        let handoff = s
+            .write_checkpoint(
+                agent,
+                WriteCheckpoint {
+                    project_id: project,
+                    idempotency_key: "synthetic-sealed-checkpoint".to_owned(),
+                    write_generation: None,
+                    title: "Synthetic ext4".to_owned(),
+                    completed: vec!["synthetic evidence".to_owned()],
+                    remaining: Vec::new(),
+                    blockers: Vec::new(),
+                    evidence_ref: None,
+                    git_sha: Some("a".repeat(40)),
+                    references: vec![CheckpointReference {
+                        memory_id: keep.memory_id,
+                        revision: keep.revision,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let (floor, generation) = s.read(|conn| {
+            conn.query_row("SELECT last_accepted_ms, write_generation FROM security_clock WHERE singleton = 1",
+                [], |r| Ok((r.get(0)?,r.get(1)?))).map_err(db)
+        }).await.unwrap();
+        let proof = Proof {
+            floor,
+            generation,
+            admin,
+            project,
+            principal,
+            credential,
+            keep: keep.memory_id,
+            erase: erase.memory_id,
+            checkpoint: handoff.memory_id,
+        };
+        worker.shutdown().await.unwrap();
+        fs::write(&model, serde_json::to_vec(&proof).unwrap()).unwrap();
+        return;
+    }
+
+    let proof: Proof = serde_json::from_slice(&read_fixture(&model, 16 * 1024)).unwrap();
+    let op = Uuid::parse_str(&env::var("MNEMOSYNE_RECOVERY_OPERATION").unwrap()).unwrap();
+    if phase == "prepare" {
+        assert!(!active.exists());
+        let donor = root.join("sealed.db");
+        let bytes = read_fixture(&donor, 1024 * 1024);
+        assert_eq!(
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>(),
+            env::var("MNEMOSYNE_RECOVERY_DIGEST").unwrap()
+        );
+        let candidate = root.join("candidate.db");
+        use std::io::Write;
+        {
+            let mut out = fs::File::create_new(&candidate).unwrap();
+            out.write_all(&bytes).unwrap();
+            out.sync_all().unwrap();
+        }
+        let mut shadow = Connection::open(&candidate).unwrap();
+        shadow
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        let expected = crate::recovery_candidate::SealedState {
+            operation_id: op,
+            floor: proof.floor,
+            generation: proof.generation,
+        };
+        let staged =
+            crate::recovery_candidate::prepare(&mut shadow, expected, proof.floor, || Ok(()))
+                .unwrap();
+        assert_eq!(staged.generation, 1);
+        drop(shadow);
+        fs::File::open(&candidate).unwrap().sync_all().unwrap();
+        return;
+    }
+
+    if matches!(phase.as_str(), "inspect_candidate" | "inspect_active") {
+        let path = if phase == "inspect_candidate" {
+            root.join("candidate.db")
+        } else {
+            active
+        };
+        let expected_digest = env::var("MNEMOSYNE_RECOVERY_DIGEST").unwrap();
+        let digest = |path: &Path| {
+            Sha256::digest(read_fixture(path, 1024 * 1024))
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(digest(&path), expected_digest);
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        assert!(conn.is_readonly("main").unwrap());
+        let receipt = crate::recovery_candidate::status(&conn, op)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (receipt.floor, receipt.generation),
+            (proof.floor, proof.generation + 1)
+        );
+        let actual: (i64, i64) = conn
+            .query_row(
+                "SELECT last_accepted_ms,write_generation FROM security_clock WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (receipt.floor, receipt.generation));
+        drop(conn);
+        assert_eq!(digest(&path), expected_digest);
+        return;
+    }
+
+    assert_eq!(phase, "verify");
+    assert!(active.is_file());
+    let (worker, _) =
+        StorageWorker::open_with_clock(StorageConfig::new(&active), (), clock).unwrap();
+    let store = worker.handle();
+    assert!(
+        store
+            .authenticate_agent(proof.credential, [9; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let fresh = issue(&store, proof.admin, proof.principal, [5; 32]).await;
+    let agent = store
+        .authenticate_agent(fresh, [5; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let get = || GetMemory {
+        project_id: proof.project,
+        memory_id: proof.keep,
+        revision: None,
+    };
+    assert!(matches!(
+        store.get_memory(agent, get()).await,
+        Err(StorageError::Forbidden)
+    ));
+    store
+        .set_project_grant(
+            proof.admin,
+            proof.principal,
+            proof.project,
+            Some(Scope::Write),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_memory(agent, get()).await.unwrap().content.body,
+        "retained ext4 test marker"
+    );
+    store.read(move |conn| {
+        assert_eq!(crate::recovery_candidate::status(conn, op)?.unwrap().generation, 1);
+        let found: (bool,bool) = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memory_checkpoint_refs WHERE checkpoint_memory_id=?1 AND target_memory_id=?2),
+             EXISTS (SELECT 1 FROM memory_revisions WHERE memory_id=?3)", params![
+                 proof.checkpoint.0.to_string(), proof.keep.0.to_string(), proof.erase.0.to_string()],
+            |r| Ok((r.get(0)?,r.get(1)?))).map_err(db)?;
+        assert_eq!(found, (true,false));
+        Ok(())
+    }).await.unwrap();
+
+    assert!(matches!(
+        store
+            .create_memory(
+                agent,
+                create(proof.project, "synthetic-sealed-keep", "stale call")
+            )
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    let mut retained_key = create(proof.project, "synthetic-sealed-keep", "stale call");
+    retained_key.write_generation = Some(1);
+    assert!(matches!(
+        store.create_memory(agent, retained_key).await,
+        Err(StorageError::Conflict(_))
+    ));
+    worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn utf8_request_budget_rejects_without_consuming_key_or_writing_history() {
+    use mnemosyne_protocol::memory::SearchMemory;
+
+    let f = Fixture::new("utf8-resource-budget").await;
+    let before = f.counts().await;
+    let too_many_bytes = "字".repeat(MAX_BODY_BYTES / "字".len() + 1);
+    assert!(too_many_bytes.len() > MAX_BODY_BYTES);
+    assert!(too_many_bytes.chars().count() < MAX_BODY_BYTES);
+    assert!(matches!(
+        f.storage
+            .create_memory(f.agent, create(f.project, "budget-key", &too_many_bytes))
+            .await,
+        Err(StorageError::InvalidArgument(_))
+    ));
+    assert_eq!(f.counts().await, before);
+
+    let bounded =
+        "字".repeat(MAX_BODY_BYTES / "字".len()) + &"a".repeat(MAX_BODY_BYTES % "字".len());
+    assert_eq!(bounded.len(), MAX_BODY_BYTES);
+    let saved = f
+        .storage
+        .create_memory(f.agent, create(f.project, "budget-key", &bounded))
+        .await
+        .unwrap();
+    let same = f
+        .storage
+        .create_memory(f.agent, create(f.project, "budget-key", &bounded))
+        .await
+        .unwrap();
+    assert_eq!(same, saved);
+    let after = f.counts().await;
+    assert_eq!(
+        after,
+        (before.0 + 1, before.1 + 1, before.2 + 1, before.3 + 1)
+    );
+
+    for (query, limit) in [
+        ("字".repeat(43), Some(1)),
+        ("字".repeat(3), Some(MAX_PAGE_SIZE + 1)),
+    ] {
+        let search = f
+            .storage
+            .search_memories(
+                f.agent,
+                SearchMemory {
+                    project_id: f.project,
+                    query,
+                    cursor: None,
+                    limit,
+                },
+            )
+            .await;
+        assert!(matches!(search, Err(StorageError::InvalidArgument(_))));
+    }
+    let search = f
+        .storage
+        .search_memories(
+            f.agent,
+            SearchMemory {
+                project_id: f.project,
+                query: "字".repeat(3),
+                cursor: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.items.len(), 1);
+    assert_eq!(search.items[0].memory_id, saved.memory_id);
+    assert_eq!(f.counts().await, after);
+    f.worker.shutdown().await.unwrap();
 }

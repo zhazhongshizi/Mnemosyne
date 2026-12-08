@@ -582,6 +582,21 @@ impl RunningDaemon {
         // without touching SQLite, credentials, or endpoint.json.
         let lock = Arc::new(DataDirLock::try_acquire(&paths.lock_file, instance_id)?);
 
+        // A managed image or witness cannot fall back to legacy startup, even
+        // after relocation or if only one form of its identity survives.
+        // Until a verified admission token exists, this path is fail-closed.
+        let witness =
+            match std::fs::symlink_metadata(paths.data_dir.join(".offline-recovery-witness-v1")) {
+                Ok(_) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(DaemonError::Io(err.to_string())),
+            };
+        if witness || mnemosyne_storage::is_managed_recovery_database(&paths.db_file)? {
+            return Err(DaemonError::Storage(StorageError::Conflict(
+                "managed recovery state requires verified offline admission".to_owned(),
+            )));
+        }
+
         // Step 2: Detect stale endpoint discovery metadata left behind by a SIGKILL/crash.
         let recovered_stale_instance = recover_endpoint_after_lock(&paths, &lock)?;
 

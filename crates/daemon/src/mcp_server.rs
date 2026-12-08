@@ -320,6 +320,11 @@ fn memory_error(auth: &McpAuth, error: StorageError) -> ErrorData {
         StorageError::Conflict(message) => {
             ErrorData::new(ErrorCode(-32009), format!("CONFLICT: {message}"), None)
         }
+        StorageError::ProjectRevisionCapacity { limit } => ErrorData::new(
+            ErrorCode(-32029),
+            "RATE_LIMITED: retained project revision limit reached; request not committed",
+            Some(json!({"limit": limit})),
+        ),
         error if error.code() == "RATE_LIMITED" => ErrorData::new(
             ErrorCode(-32029),
             "RATE_LIMITED: storage queue is full",
@@ -414,6 +419,19 @@ impl ServerHandler for DaemonMcpHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_revision_capacity_is_not_queue_backpressure_or_transport_rejection() {
+        let auth = McpAuth::new(None);
+        let error = memory_error(&auth, StorageError::ProjectRevisionCapacity { limit: 8192 });
+        assert_eq!(error.code, ErrorCode(-32029));
+        assert_eq!(
+            error.message,
+            "RATE_LIMITED: retained project revision limit reached; request not committed"
+        );
+        assert_eq!(error.data, Some(json!({"limit": 8192})));
+        assert!(auth.rejection().is_none());
+    }
 
     #[test]
     fn project_auth_clock_unavailable_uses_existing_unavailable_code() {

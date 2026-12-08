@@ -323,3 +323,28 @@ async fn incompatible_restore_inputs_and_copy_failure_leave_live_data_untouched(
     assert_eq!(current_label().await.unwrap(), "backup");
     worker.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn raw_snapshot_restore_rejects_daemon_database() {
+    use mnemosyne_storage::DAEMON_BOOTSTRAP_MIGRATIONS;
+
+    let temp = IsolatedTempDir::new("daemon-restore-policy").unwrap();
+    let (worker, _) =
+        StorageWorker::open(StorageConfig::new(temp.path().join("daemon.db"))).unwrap();
+    let handle = worker.handle();
+    handle.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
+    let snapshot = temp.path().join("snapshot.db");
+    handle.online_backup(&snapshot, 256).await.unwrap();
+
+    let before = handle.health_check().await.unwrap();
+    let error = handle.restore_from_backup(&snapshot).await.unwrap_err();
+    assert!(
+        matches!(error, StorageError::InvalidArgument(ref message)
+            if message.contains("synthetic validation databases")),
+        "{error}"
+    );
+    let after = handle.health_check().await.unwrap();
+    assert_eq!(after.user_version, before.user_version);
+    assert!(after.integrity_ok && after.foreign_keys_enabled);
+    worker.shutdown().await.unwrap();
+}
