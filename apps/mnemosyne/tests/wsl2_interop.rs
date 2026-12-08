@@ -48,7 +48,22 @@ mod win_wsl2_interop {
     }
 
     fn probe_wsl_distro() -> Option<String> {
-        for candidate in [Some("archlinux"), None] {
+        let chosen = env::var("MNEMOSYNE_WSL_TEST_DISTRO").ok();
+        if let Some(distro) = chosen.as_deref() {
+            assert!(
+                !distro.is_empty()
+                    && distro.len() <= 128
+                    && distro
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)),
+                "explicit WSL test distribution name is invalid"
+            );
+        }
+        let candidates = match chosen.as_deref() {
+            Some(distro) => vec![Some(distro)],
+            None => vec![Some("archlinux"), None],
+        };
+        for candidate in candidates {
             let mut cmd = Command::new("wsl");
             if let Some(d) = candidate {
                 cmd.args(["-d", d]);
@@ -63,11 +78,19 @@ mod win_wsl2_interop {
                 && out.status.success()
             {
                 let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !name.is_empty() {
+                if !name.is_empty()
+                    && chosen
+                        .as_deref()
+                        .is_none_or(|distro| name.eq_ignore_ascii_case(distro))
+                {
                     return Some(name);
                 }
             }
         }
+        assert!(
+            chosen.is_none(),
+            "explicit WSL test distribution unavailable or lacks Interop, wslpath or python3"
+        );
         None
     }
 
