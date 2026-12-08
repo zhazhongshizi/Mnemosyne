@@ -392,6 +392,9 @@ async fn pending_purge_child_entrypoint() {
 #[tokio::test]
 async fn committed_purge_remains_reconcilable_after_process_exit() {
     let temp = IsolatedTempDir::new("purge-restart").unwrap();
+    // Resolve only the directory just created by this fixture before appending
+    // any leaf. Some systems expose their temp root through an ancestor alias.
+    let fixture_dir = temp.path().canonicalize().unwrap();
     let child = Command::new(env::current_exe().unwrap())
         .args([
             "--ignored",
@@ -399,7 +402,7 @@ async fn committed_purge_remains_reconcilable_after_process_exit() {
             "pending_purge_child_entrypoint",
             "--nocapture",
         ])
-        .env(PURGE_FIXTURE_ENV, temp.path())
+        .env(PURGE_FIXTURE_ENV, &fixture_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -420,15 +423,15 @@ async fn committed_purge_remains_reconcilable_after_process_exit() {
     };
     assert_eq!(status.code(), Some(PURGE_COMMITTED_WITH_PENDING_WAL));
     assert!(
-        fs::metadata(temp.path().join(format!("{PURGE_DB}-wal")))
+        fs::metadata(fixture_dir.join(format!("{PURGE_DB}-wal")))
             .unwrap()
             .len()
             > 0
     );
 
     let setup: PendingPurgeSetup =
-        serde_json::from_slice(&fs::read(temp.path().join(PURGE_SETUP)).unwrap()).unwrap();
-    let (worker, _) = StorageWorker::open(StorageConfig::new(temp.path().join(PURGE_DB))).unwrap();
+        serde_json::from_slice(&fs::read(fixture_dir.join(PURGE_SETUP)).unwrap()).unwrap();
+    let (worker, _) = StorageWorker::open(StorageConfig::new(fixture_dir.join(PURGE_DB))).unwrap();
     let store = worker.handle();
     let health = store.health_check().await.unwrap();
     assert!(health.integrity_ok);
