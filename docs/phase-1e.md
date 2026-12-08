@@ -38,3 +38,5 @@ bash tests/native-ext4-recovery.sh <绝对路径的隔离-ext4-锚点>
 [E1 运行入口未决设计](phase-1e-recovery-decision.md) · [E4 合成自举筹备](phase-1e-synthetic-bootstrap.md)
 
 在目录存在受管见证时，直接 StorageWorker 对 `mnemosyne.db` 的常见 ASCII 大小写形式同样先拒绝；Linux 合成普通拼写变体未创建文件。此范围不等于全部文件系统别名或 VFS 同对象保护，实际受管启动按负责人已批准的 A 继续关闭。
+
+**E4 模型无关合成协议演练 PASS**。从当前源码构建实际 CLI，以 `--rehearse-1e` 执行明确手动 checkpoint 交接、独立观察和隔离清理；模型调用 0。不报告人均节省人工或用量，未涉及正式客户端、真实自举或任何恢复。复现命令、操作计数和界限见[演练记录](phase-1e-synthetic-bootstrap.md)。
