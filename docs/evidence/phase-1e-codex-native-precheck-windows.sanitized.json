@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "date_local": "2026-12-10",
+  "status": "conditional_scope_pass",
+  "owner_accepted": true,
+  "scope": "windows_codex_app_single_project_synthetic_precheck",
+  "baseline": {
+    "git_sha": "1f023c182befb3906a78bb4dc6099e9c0dce4507",
+    "binary_sha256": "388a32933c03483664f55c2a288582b87726bcfbc0ba9121f813688471ba41e5",
+    "binary_matches_antigravity_native_trial": true,
+    "codex_app_package": "26.1201.5006.0",
+    "app_bundled_cli": "0.174.0-alpha.17",
+    "standalone_cli": "0.173.0"
+  },
+  "fixture": {
+    "transport": "project TOML, stdio bridge, authenticated loopback",
+    "daemon_host": "independent Windows PowerShell",
+    "private_ntfs": true,
+    "projects": 1,
+    "credential_backend": "os_keyring",
+    "ordinary_credentials_expire_before_seconds": 780,
+    "synthetic_checkpoint_git_sha": "00c91d6f5eadd68963cbe0545f0a3a12037485f6"
+  },
+  "operator_and_tool_evidence": {
+    "rejected_write": {
+      "operator_reported_click": true,
+      "tool": "memory_write",
+      "tool_terminal_status": "failed",
+      "server_records_after": 0,
+      "checkpoint_after": false
+    },
+    "approved_writes": {
+      "operator_reported_per_call": true,
+      "completed_tools_in_order": ["memory_write", "session_checkpoint"],
+      "trace_arguments_match_test_prompt": true,
+      "server_records_after": 2,
+      "record_revision": 1,
+      "checkpoint_revision": 1,
+      "checkpoint_reference_and_git_sha_match": true,
+      "body_sha256_match": true,
+      "source_principal_matches_writer": true,
+      "source_kind": "agent_report",
+      "verification_status": "unverified"
+    },
+    "read_only": {
+      "writer_grant_and_credential_revoked_first": true,
+      "fresh_chat_and_distinct_bridge_pid": true,
+      "reported_scope": "read",
+      "completed_tools_in_order": ["daemon_health", "project_context", "memory_get", "memory_get", "memory_search"],
+      "other_tools_observed_in_turn": 0,
+      "same_instance": true,
+      "checkpoint_git_sha_marker_and_next_action_match": true,
+      "search_hits": 1,
+      "per_call_operator_approval": "not_independently_confirmed"
+    }
+  },
+  "workspace_trust": {
+    "ancestor_already_trusted": true,
+    "app_prompted_for_selected_workspace": true,
+    "operator_confirmed": true,
+    "exact_entry_appeared_in_user_config": true,
+    "user_config_digest_unchanged_after_confirmation": true,
+    "test_mcp_disabled_and_active_selector_removed": true
+  },
+  "cleanup": {
+    "original_instance_shutdown_receipt_matches": true,
+    "shutdown_receipt_failures": [],
+    "status": "stopped",
+    "status_exit_code": 6,
+    "stop": "not_running",
+    "endpoint_gone": true,
+    "wal_gone": true,
+    "shm_gone": true,
+    "cred_read_win32_codes": { "admin": 1168, "writer": 1168, "reader": 1168 },
+    "remaining_fixture_processes": 0,
+    "shutdown_and_credential_audit_elapsed_seconds": 564,
+    "pre_shutdown_sample_wal_bytes": 1396712,
+    "pre_shutdown_sample_data_plus_runtime_bytes": 1434123,
+    "disk_free_at_least_1_gib": true
+  },
+  "not_run": ["codex_native_real_memory", "cross_vendor_native_real_handoff"]
+}

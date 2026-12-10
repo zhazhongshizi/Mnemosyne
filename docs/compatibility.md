@@ -104,4 +104,21 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
   - 工作区 `.gitignore` 不得忽略 `.agents/`；插件名须严格 kebab-case（通过 `agy plugin validate --strict`）。
   - 新打开工作区异步初始化插件，需等待约 3–5 秒再发会话。
   - 同窗口多身份须拆分插件名与 MCP server 键以防桥进程复用；移除工作区后 `language_server.exe` 不会自动结束空闲 stdio 桥子进程，受控清场需显式核验释放。
-- **未验证与未放行范围不变**：Codex App/CLI 原生真实记忆接入、跨厂商真实交接、App Stop、同会话重连、厂商真实丢回执、Linux/macOS 真机官方客户端与系统钥匙串、正式自举、长期无人值守及恢复仍为 `NOT RUN` / `unknown` / `NO-GO`。
+- **当轮覆盖**。此段覆盖 Windows Antigravity App。后续跨厂商证据见下文。App Stop、同会话重连、厂商真实丢回执、Linux/macOS 真机官方客户端与系统钥匙串仍为 `NOT RUN` / `unknown`。
+
+## Phase 1E · Windows Codex App 原生合成预检（2026-12-10）
+
+- **限定范围 PASS**。Windows Codex App 安装包 `26.1201.5006.0`（内置 CLI `0.174.0-alpha.17`）通过项目 TOML、stdio 和认证回环接入 `os-keyring` 合成实例。人工拒绝写入后服务端零记录，随后两次逐次批准写入各成功一次。撤权后独立只读聊天与新桥读回同一实例并命中中文检索。只读调用的逐次人工点击未独立确认。
+- **工作区信任**。App 要求对新工作区确认。确认后在用户级配置留下该工作区的精确信任项。最终禁用项目 MCP，停机并定点核销三个凭据槽，本轮无残留进程。[阶段报告](phase-1e-codex-native-precheck.md)
+
+## Phase 1E · Windows 跨厂商原生真实交接（2026-12-10）
+
+| 方向与形态 | 结果和证据 |
+| --- | --- |
+| Codex App `26.1201.5006.0` 写 → Antigravity App `2.39.0.0` 读 | 限定范围 PASS。项目 TOML 与工作区插件各自通过 stdio 桥接到同一认证回环服务。逐次人工审批、撤掉写方后盲读、两条检索匹配和三套凭据核销有证据。 |
+| Antigravity App 写 → Codex App 读 | 原生真实记忆 NOT RUN。历史 Windows 双向合成交接另见 [Phase 1D](phase-1d.md)。 |
+| 官方 CLI、Linux/macOS 真实交接 | 本轮 NOT RUN。 |
+
+本轮 Codex 用户级配置摘要有变化。复用的工作区信任原已登记，全局 MCP 名称集合一致，未确认发生变化的具体字段或写入方。[交接报告](phase-1e-cross-vendor-handoff.md)
+
+有限自举、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。
