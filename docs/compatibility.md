@@ -92,3 +92,16 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 - **Windows x86_64 单项目受控真实试用（无模型 MCP 协议层）**：**CONDITIONAL SCOPE PASS**（见[脱敏试用报告](phase-1e-controlled-real-trial.md)）。在私有 NTFS 目录、单本地账户、`127.0.0.1` 回环与 `os-keyring` 下，使用冻结 `1.2.0-r6` 试用助手（由负责人接受有限风险后经 Developer 定向验证，未获得新的 Astra 独立验收，未合入主线）于单条连续 PowerShell 会话 `10.755s` 内完成真实记忆写入、检索、checkpoint、独立只读身份接收及全部凭据核销停机。
 - **已记录宿主约束（`HOST-WIN-JOB-OBJECT-01`）**：Windows 上 Antigravity `run_command` 绑定的 Windows Job Object 会在命令退出时终止派生子进程树（包含分离启动的 Daemon 与 Watchdog），导致跨 `run_command` 调用无法维持常驻 Daemon（Attempt 1 中断验证了 0 业务写入与残留凭据精确核销）。后续常驻服务与桌面客户端集成设计须在独立宿主终端、官方受控启动入口或经审定的服务管理边界内承载，不绕过宿主 Job Object 隔离。
 - **兼容性边界保持不变**：上述 PASS 仅限无模型 MCP 协议层单项目受控路径，**不等同于** Antigravity / Codex 原生客户端真实数据接入、正式自举或长期无人值守运行；Linux/macOS 真实试用、macOS Keychain / Linux Secret Service 实测及 Phase 1D 全部延期组合仍为 `NOT RUN` / `PARTIAL` / `unknown`。
+
+## Phase 1E · Windows Antigravity App `2.39.0.0` 原生实测与受控真实记忆试用（2026-12-10）
+
+- **固定主线基线**：`d968b36fe167297ee3f2a6ae5e531bbbdd76008f`（含 `serde/serde_core/serde_derive 1.0.229 -> 1.0.230` 维护，[CI 48468073718](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48468073718) 4/4 PASS；二进制 SHA-256 `388a3293...`）。
+- **Windows x86_64 · Antigravity App `2.39.0.0`（`agy` CLI `1.5.25` 静态校验）**：
+  - **独立外部 PowerShell 托管 Daemon**：三轮实测全程稳定存活、核验原实例 `token revoke` 停机，确认可避开 `HOST-WIN-JOB-OBJECT-01`。
+  - **合成预检 Round 1（PARTIAL）→ Round 2（PASS）**：实证确认同窗口跨工作区使用同名项目级插件/服务键（`mnem_mem`）会复用已启动的 `language_server.exe` stdio 桥进程；改用严格 kebab-case 独立插件与服务键（`mnem-w`/`mem-w` vs `mnem-r`/`mem-r`）且不忽略 `.agents/` 后，确认拉起独立只读桥进程并完成跨会话盲读恢复。
+  - **受控原生真实记忆试用（CONDITIONAL SCOPE PASS）**：单项目、单条非敏感 `experience` 记忆 + 单条绑定 `d968b36` 的 checkpoint，`Request Review` 逐次人工审批（展开 `Tool arguments` 可核对完整参数），独立 `mnem-rw_mem-rw` / `mnem-rr_mem-rr` 双桥与 `os-keyring` `<780s` 凭据，约 7 分钟完成写入、服务端 SHA-256 回读、撤权、盲读与中文 FTS 命中 `1/1`、停机及 `3/3 CredReadW = 1168`、0 残留进程。见[原生真实试用报告](phase-1e-native-real-trial.md)。
+- **实测客户端行为约束（`HOST-AGY-APP-239-MCP-01`）**：
+  - 工作区 `.gitignore` 不得忽略 `.agents/`；插件名须严格 kebab-case（通过 `agy plugin validate --strict`）。
+  - 新打开工作区异步初始化插件，需等待约 3–5 秒再发会话。
+  - 同窗口多身份须拆分插件名与 MCP server 键以防桥进程复用；移除工作区后 `language_server.exe` 不会自动结束空闲 stdio 桥子进程，受控清场需显式核验释放。
+- **未验证与未放行范围不变**：Codex App/CLI 原生真实记忆接入、跨厂商真实交接、App Stop、同会话重连、厂商真实丢回执、Linux/macOS 真机官方客户端与系统钥匙串、正式自举、长期无人值守及恢复仍为 `NOT RUN` / `unknown` / `NO-GO`。

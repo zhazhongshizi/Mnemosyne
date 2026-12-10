@@ -1,0 +1,235 @@
+{
+  "report_schema": "mnemosyne.phase1e.native_real_trial_archive.v1",
+  "sanitized": true,
+  "verdict": "CONDITIONAL_SCOPE_PASS",
+  "scope_statement": "Windows Antigravity App 2.39.0.0 controlled single-project native real-memory trial only (with two preceding synthetic pre-checks). Does NOT equate to formal self-hosting, long-term unattended operation, formal/old-snapshot/online recovery, Codex native real-data onboarding, Linux/macOS real trials, or Phase 2 entry.",
+  "recorded_at_utc": "2026-12-10T05:05:00Z",
+  "baseline": {
+    "repository": "zhazhongshizi/Mnemosyne",
+    "branch": "main",
+    "commit_sha": "d968b36fe167297ee3f2a6ae5e531bbbdd76008f",
+    "ci_run_id": "48468073718",
+    "ci_result": "4/4 PASS",
+    "rust_production_changes": 0,
+    "global_mcp_config_changes": 0,
+    "binary_sha256": "388a32933c03483664f55c2a288582b87726bcfbc0ba9121f813688471ba41e5",
+    "binary_bytes": 13033984,
+    "client_app": "Antigravity App 2.39.0.0",
+    "client_cli": "agy 1.5.25",
+    "os_platform": "Windows x86_64",
+    "filesystem": "local NTFS (private DACL, no inheritance, no reparse points)",
+    "daemon_hosting": "external_independent_powershell_7_6_10",
+    "credential_backend": "os_keyring"
+  },
+  "observed_client_behaviors": {
+    "id": "HOST-AGY-APP-239-MCP-01",
+    "client_version": "Antigravity App 2.39.0.0",
+    "findings": [
+      "Workspace plugin discovery (.agents/plugins/<name>/) requires strict kebab-case plugin names for agy plugin validate --strict and must not have .agents/ ignored in workspace .gitignore.",
+      "Opening a fresh workspace initializes project-level stdio MCP bridges asynchronously; immediate first-turn prompts can race ahead of tool injection (~3-5s wait or fresh conversation required).",
+      "Within the same Antigravity App window across workspaces, identical plugin/server names (mnem/mem -> mnem_mem) reuse an already-running language_server.exe stdio bridge process bound to the previous workspace's credential; distinct kebab-case plugin and server names (mnem-w/mem-w vs mnem-r/mem-r; mnem-rw/mem-rw vs mnem-rr/mem-rr) trigger separate stdio bridge processes.",
+      "Removing test workspaces from the Antigravity App sidebar does not automatically terminate spawned stateless stdio bridge child processes owned by language_server.exe; explicit teardown verification and cleanup of idle bridge processes is required.",
+      "Disabling Turbo and keeping Request Review mode prompts per-call manual approval with full write/checkpoint arguments inspectable in the expandable Tool arguments JSON view."
+    ]
+  },
+  "synthetic_precheck_round_1": {
+    "verdict": "PARTIAL_FAIL_ON_CROSS_SESSION_READ",
+    "trial_root_redacted": "<USER_HOME>\\Mnemosyne-Agy-Synth-Precheck-20261210",
+    "raw_scene_preserved_in_place": true,
+    "daemon_instance_id": "f1b224f6-a928-4ff8-9ab1-6547bf9c353a",
+    "http_addr": "127.0.0.1:52344",
+    "trial_origin_utc": "2026-12-10T04:15:36.5020000+00:00",
+    "project_id": "dca7dbfa-049a-401a-97f3-97de8b5e1f29",
+    "synthetic_git_sha": "865290b459fd6899bfda588f9723e7971ecce467",
+    "plugin_config": {
+      "shared_plugin_name": "mnem",
+      "shared_server_key": "mem",
+      "initial_gitignore_excluded_agents": true
+    },
+    "session_1_writer": {
+      "status": "PASS",
+      "approval_mode": "Request Review (Turbo disabled)",
+      "memory_id": "0bee00d7-d9c1-48b3-a00d-e582d86d4218",
+      "checkpoint_id": "acb7211b-d21a-4cf8-aef8-521ac406109a",
+      "server_readback_pass": true,
+      "writer_revoked": true
+    },
+    "session_2_reader": {
+      "status": "FAIL",
+      "error": "UNAUTHENTICATED: daemon credential unavailable",
+      "primary_cause": "language_server.exe reused ws-writer's existing mnem_mem stdio bridge process still bound to revoked writer credential",
+      "secondary_cause": "reader credential also reached <780s server hard expiry (+764.23s, status=expired) after initial troubleshooting consumed ~5 minutes"
+    },
+    "teardown": {
+      "verified_original_instance": true,
+      "post_status": "stopped",
+      "post_stop": "not_running",
+      "endpoint_gone": true,
+      "wal_gone": true,
+      "shm_gone": true,
+      "credread_codes": {
+        "admin": 1168,
+        "writer_initial_revoked": 1168,
+        "reader_initial_revoked": 1168,
+        "writer_active_revoked": 1168,
+        "reader_active_revoked": 1168
+      },
+      "idle_stdio_bridge_held_by_language_server_after_sidebar_removal": true,
+      "idle_stdio_bridge_cleared_before_round_2": true
+    }
+  },
+  "synthetic_precheck_round_2": {
+    "verdict": "PASS",
+    "trial_root_redacted": "<USER_HOME>\\Mnemosyne-Agy-Synth-Precheck-20261210-2",
+    "raw_scene_preserved_in_place": true,
+    "daemon_instance_id": "2b3ba2b6-d6cc-40d1-bf10-f935fd691c9f",
+    "http_addr": "127.0.0.1:50341",
+    "trial_origin_utc": "2026-12-10T04:40:58.2510000+00:00",
+    "approx_total_minutes": 8.5,
+    "project_id": "b8ab95f4-3321-4290-87f7-63e77df615bf",
+    "synthetic_git_sha": "85d818acc8fe6ce39256c58ffffcddfa0d7d3bfe",
+    "plugin_config": {
+      "writer_plugin": "mnem-w",
+      "writer_server": "mem-w",
+      "reader_plugin": "mnem-r",
+      "reader_server": "mem-r",
+      "strict_validate_pass": true,
+      "gitignore_excluded_agents": false
+    },
+    "session_1_writer": {
+      "status": "PASS",
+      "agy_server_name": "mnem-w_mem-w",
+      "approval_mode": "Request Review",
+      "principal_id": "b0595417-1018-4248-8d32-a06a9c5521fe",
+      "memory_id": "e3a8c24e-2a38-493e-8970-56f7e6e96389",
+      "checkpoint_id": "0e6392d6-ada3-452b-8e33-05f8a71e48cb",
+      "server_readback_pass": true,
+      "writer_revoked": true
+    },
+    "session_2_reader": {
+      "status": "PASS",
+      "agy_server_name": "mnem-r_mem-r",
+      "distinct_reader_stdio_bridge_process_verified": true,
+      "same_daemon_instance_verified": true,
+      "principal_id": "db06461a-5e07-4f82-a76d-5db844280fd2",
+      "scope": "read",
+      "blind_recovery_exact_match": true,
+      "credential_active_during_read": true
+    },
+    "budgets": {
+      "wal_bytes_peak": 1260752,
+      "data_plus_runtime_bytes_peak": 1298163,
+      "free_disk_gb": 75.24
+    },
+    "teardown": {
+      "verified_original_instance": true,
+      "post_status": "stopped",
+      "post_stop": "not_running",
+      "endpoint_gone": true,
+      "wal_gone": true,
+      "shm_gone": true,
+      "credread_codes": {
+        "admin": 1168,
+        "writer": 1168,
+        "reader": 1168
+      },
+      "running_mnemosyne_procs": 0
+    }
+  },
+  "controlled_native_real_trial": {
+    "verdict": "CONDITIONAL_SCOPE_PASS",
+    "trial_root_redacted": "<USER_HOME>\\Mnemosyne-Agy-Real-Trial-20261210",
+    "raw_scene_preserved_in_place": true,
+    "daemon_instance_id": "26c15b15-4d10-4d3e-909a-3adfb1e940d3",
+    "http_addr": "127.0.0.1:56046",
+    "sqlite_version": "3.54.1",
+    "journal_mode": "wal",
+    "trial_origin_utc": "2026-12-10T04:53:25.8360000+00:00",
+    "write_cutoff_utc": "2026-12-10T05:05:25.8360000+00:00",
+    "cred_hard_limit_utc": "2026-12-10T05:06:25.8360000+00:00",
+    "stop_deadline_utc": "2026-12-10T05:08:25.8360000+00:00",
+    "approx_total_minutes": 7.0,
+    "project_id": "925e862f-6052-4b42-b26e-eda0bbc793b5",
+    "repo_git_sha": "d968b36fe167297ee3f2a6ae5e531bbbdd76008f",
+    "plugin_config": {
+      "writer_plugin": "mnem-rw",
+      "writer_server": "mem-rw",
+      "reader_plugin": "mnem-rr",
+      "reader_server": "mem-rr",
+      "strict_validate_pass": true,
+      "gitignore_excluded_agents": false
+    },
+    "session_1_writer": {
+      "status": "PASS",
+      "duration_seconds_approx": 37,
+      "agy_server_name": "mnem-rw_mem-rw",
+      "approval_mode": "Request Review (per-call manual approval with visible Tool arguments)",
+      "principal_id": "3991106e-5c38-4c5e-8e9f-d1f0b184012a",
+      "credential_backend": "os_keyring",
+      "expires_offset_s": 759.63,
+      "memory_id": "3d728e98-db64-4714-a9db-5a6da722aa6a",
+      "memory_kind": "experience",
+      "memory_revision": 1,
+      "title_redacted": "<REDACTED_REAL_TRIAL_TITLE>",
+      "title_sha256": "37262056f66ea7b3b936db7241bb14a0547e9a9afb0ae598e789b88cd4b3f31c",
+      "body_redacted": "<REDACTED_REAL_TRIAL_BODY>",
+      "body_bytes": 444,
+      "body_sha256": "ab00ce92af2e5745bccb212dfa4f8fdbe823c4bb9d792e6e1459a949be21f7f6",
+      "checkpoint_id": "b767dd93-8ac7-491d-95cd-43002198da54",
+      "checkpoint_revision": 1,
+      "checkpoint_git_sha": "d968b36fe167297ee3f2a6ae5e531bbbdd76008f",
+      "server_readback_memory_count": 2,
+      "server_readback_sha256_match": true,
+      "writer_revoked": true
+    },
+    "session_2_reader": {
+      "status": "PASS",
+      "duration_seconds_approx": 43,
+      "agy_server_name": "mnem-rr_mem-rr",
+      "distinct_reader_stdio_bridge_process_verified": true,
+      "same_daemon_instance_verified": true,
+      "principal_id": "8eeb0afe-fc9c-4de7-8fed-82294edc5e0a",
+      "scope": "read",
+      "credential_backend": "os_keyring",
+      "expires_offset_s": 759.82,
+      "credential_active_during_read": true,
+      "pasted_prior_content": false,
+      "local_file_or_shell_calls": 0,
+      "write_calls": 0,
+      "fts_search_query_redacted": "<REDACTED_CHINESE_QUERY>",
+      "fts_search_hit_count": 1,
+      "fts_search_matched_memory_id": true,
+      "provenance_verified": {
+        "writer_principal_id": "3991106e-5c38-4c5e-8e9f-d1f0b184012a",
+        "source_kind": "agent_report",
+        "verification_status": "unverified"
+      },
+      "blind_recovery_constraints_accurate": true
+    },
+    "budgets": {
+      "wal_bytes_peak": 1268992,
+      "data_plus_runtime_bytes_peak": 1306403,
+      "free_disk_gb": 75.24,
+      "within_all_limits": true
+    },
+    "teardown": {
+      "verified_original_instance": true,
+      "reader_revoked": true,
+      "post_status": "stopped",
+      "post_status_exit": 6,
+      "post_stop": "not_running",
+      "endpoint_gone": true,
+      "wal_gone": true,
+      "shm_gone": true,
+      "credread_codes": {
+        "admin": 1168,
+        "writer": 1168,
+        "reader": 1168,
+        "all_confirmed_clean": true
+      },
+      "idle_stdio_bridges_cleared": true,
+      "running_mnemosyne_procs": 0,
+      "repo_working_tree_clean": true
+    }
+  }
+}

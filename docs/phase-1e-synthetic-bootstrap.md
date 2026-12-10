@@ -1,6 +1,6 @@
 # Phase 1E · 合成自举筹备
 
-状态：模型无关的协议合成演练 **PASS**；2026-12-09 在 `main` @ `0927352` 上进一步完成首次 Windows 单项目无模型 MCP 受控真实试用（**CONDITIONAL SCOPE PASS**，见[脱敏试用报告](phase-1e-controlled-real-trial.md)）。该结果不批准厂商客户端原生真实数据接入、长期无人值守运行、正式真实 Mnemosyne 自举或第三方模型调用；现有 Windows 合成官方客户端联调证据继续有效，不重复用量。正式恢复、旧快照恢复、线上恢复和正式自举仍 **NO-GO**。
+状态：模型无关的协议合成演练 **PASS**；2026-12-09 在 `0927352` 上通过无模型 MCP 受控真实试用（[报告](phase-1e-controlled-real-trial.md)）；2026-12-10 在 `d968b36` 上经两轮原生合成预检后进一步完成首次 Windows Antigravity App（`2.39.0.0`）单项目受控原生真实记忆试用（**CONDITIONAL SCOPE PASS**，见[原生真实试用报告](phase-1e-native-real-trial.md)）。上述限定范围结果**不批准** Codex 原生真实接入、长期无人值守运行、正式真实 Mnemosyne 自举、正式/旧快照/线上恢复或 Phase 2。
 
 ## 首次合成操作清单（仅准备，未执行）
 
@@ -17,8 +17,9 @@
 | 范围 | 当前建议 / 限制 |
 | --- | --- |
 | Phase 1E 合成验收 | [独立终审](phase-1e-final-review.md#1-七项独立建议)建议 **CONDITIONAL GO** 仅限合成防护；整体 **PARTIAL**，E1 运行入口保持关闭 |
-| Phase 1E 合并 | 限定合成加固（`308d789`）与普通 Agent 凭据签发对账（`0927352`，[CI 48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS）已按负责人批准合并 `main`；`r6` 试用助手冻结于本地且不合并入主线 |
-| Windows 单项目受控真实试用（无模型 MCP） | **CONDITIONAL SCOPE PASS**（`0927352`，单连续 PowerShell 会话 `10.755s`，`os-keyring`，见[脱敏试用报告](phase-1e-controlled-real-trial.md)）；`r6` 助手由负责人接受有限风险后通过 Developer 定向验证，无新 Astra 独立验收。**不等同于**厂商客户端原生真实数据接入或长期无人值守 |
+| Phase 1E 合并 | 限定合成加固（`308d789`）、普通 Agent 凭据签发对账（`0927352`）及 `serde` 维护/文档同步（`d968b36`，[CI 48468073718](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48468073718) 4/4 PASS）已按负责人批准合并 `main`；`r6` 试用助手冻结于本地且不合并入主线 |
+| Windows 单项目受控真实试用（无模型 MCP） | **CONDITIONAL SCOPE PASS**（`0927352`，单连续 PowerShell 会话 `10.755s`，`os-keyring`，见[脱敏试用报告](phase-1e-controlled-real-trial.md)）；`r6` 助手由负责人接受有限风险后通过 Developer 定向验证，无新 Astra 独立验收 |
+| Windows Antigravity App 单项目受控原生真实记忆试用 | **CONDITIONAL SCOPE PASS**（`d968b36`，Antigravity App `2.39.0.0`，独立外部 PowerShell 托管 Daemon，`Request Review` 逐次审批，独立 kebab-case `mnem-rw`/`mnem-rr` 插件隔离，约 7 分钟完成盲读与中文 FTS 检索、3/3 `CredReadW=1168`、0 残留进程，见[原生真实试用报告](phase-1e-native-real-trial.md)）；**不等同于** Codex 原生真实接入、长期无人值守或正式自举 |
 | Linux/macOS 受控真实试用 | 两平台各自 NO-GO；实际根目录、拟用后端和普通运行须分别证明，不能套用 Windows 或原生 CI |
 | 真实旧快照恢复 | NO-GO；现有夹具不具备历史还原能力 |
 | 线上恢复 / 正式恢复 | NO-GO；实际受管入口按决策 A 保持拒绝 |
