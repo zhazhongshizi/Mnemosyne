@@ -1,6 +1,6 @@
 # Phase 1E · 安全验收与自举准备（E4 独立终审）
 
-开发基线及当前 main 为 `962bcb2382c7af498bb11ab8426be2aaf4978f0e`。固定 E4 审查对象为 `7ece556adaf0e97de147146c868616f9b6c43e77`，其 CI 已通过，[独立终审](phase-1e-final-review.md)建议限定合成范围 **CONDITIONAL GO**，整体 **PARTIAL**；合并为有条件建议，须等负责人另行批准，尚未执行。风险与历史证据见[登记](phase-1e-risk-register.md)。这些证据仅用新建的合成库和凭据。真实记忆、既有快照、线上恢复和真实自举继续 **NO-GO**。
+历史 E4 独立终审基线为 `962bcb2382c7af498bb11ab8426be2aaf4978f0e`，固定审查对象为 `7ece556adaf0e97de147146c868616f9b6c43e77`（[独立终审](phase-1e-final-review.md)建议限定合成范围 **CONDITIONAL GO**，整体 **PARTIAL**）。经负责人批准，限定合成加固已合并至 `main`（`308d789`，[CI 48005649839](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48005649839) 4/4 PASS），随后合入普通 Agent 凭据签发对账（`0927352dfb9636dbd8a5330cfb18fa9805926c85`，[CI 48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS，见[对账说明](windows-credential-reconciliation.md)）。2026-12-09 在 `0927352` 上完成**首次 Windows 单项目受控真实试用**（无模型 MCP 协议层，**CONDITIONAL SCOPE PASS**，见[脱敏试用报告](phase-1e-controlled-real-trial.md)）。整体 Phase 1E 仍为 **PARTIAL**，实际受管恢复按 A 保持关闭；风险与历史证据见[登记](phase-1e-risk-register.md)。厂商客户端原生真实数据接入、Linux/macOS 真实试用、既有快照实际恢复、线上恢复、长期无人值守运行、正式自举及 Phase 2 继续 **NO-GO**。
 
 ## E1 已验证的有限合成流程
 
@@ -55,6 +55,8 @@ Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage
 | `18971f9d7995a0e3d9e7941704f2f073482d5345` | [47994305463](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47994305463) 4/4 PASS | 本批 E2/E3 联合增量前的基线；不替代后续代码验收 |
 | `684154f9ba1c652da734884fefff33dada1e95f5` | [47995311552](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47995311552) Windows、Linux、审计通过；macOS [Job 147237119639](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47995311552/job/147237119639) FAIL | 新的合成 Purge 重启测试在 macOS 临时路径别名的只读打开收到 SQLite 1550，未达到进程中断场景 |
 | `7ece556adaf0e97de147146c868616f9b6c43e77` | [47998247492](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492) 4/4 PASS | 只规范化刚创建的合成夹具路径，保留 `NOFOLLOW`、进程退出、维护与重启断言，未改生产代码 |
+| `308d789932951f2a959d3749a82bcf0e15ad4707` | [48005649839](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48005649839) 4/4 PASS | 负责人批准合并 Phase 1E 限定合成安全加固至 `main` |
+| `0927352dfb9636dbd8a5330cfb18fa9805926c85` | [48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS | 合并普通 Agent 凭据签发对账（SQLite v12，见[对账说明](windows-credential-reconciliation.md)）；首次 Windows 单项目受控真实试用固定基线 |
 
 最终原生 Jobs：[Linux x86_64 147246790894](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246790894)、[macOS ARM64 147246791252](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791252)、[Windows x86_64 147246791265](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791265)。格式、工作区/Storage 单包检查、Clippy、Rust 工作区测试、Wire/轨迹测试、普通合成 stdio 工作流和存储基准均通过。[审计 147246791356](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791356) 的 `cargo-deny`、`cargo-audit` 均通过。标准 CI 的普通合成 stdio 工作流不是 `--rehearse-1e` 演练或真实厂商客户端。[独立日志复核](phase-1e-final-review.md#2-可追溯证据)核对 Windows 94、Linux 96、macOS 93 项 Rust 测试通过，并在 macOS 实际确认合成 Purge 重启用例通过。
 
@@ -65,8 +67,14 @@ Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage
 - 真实路径支持、完整 M1b、未验文件系统组合、实际受管恢复均未因此放行。E1 的[关闭决策 A](phase-1e-recovery-decision.md)不变。
 
 
-### 终审后续边界
+### 终审后续边界与首次 Windows 受控真实试用（2026-12-09）
 
-- E2 的文件句柄仅绑定 Windows 普通临时叶的 ACL/写入，不绑定受控制的运行根到最终叶，更不绑定 SQLite 主库、WAL、SHM 和锁的实际生命周期。E1 继续 **PARTIAL，A 保持关闭**。
-- E3 的 8192 行为每项目保留修订软门槛，并非字节、主体、全库、索引或紧急维护空间配额。归档/软删可追加历史，早先结果未知不能由一次容量拒绝推定。共享 FTS5 BM25 与时序不隔离，不同信任域暂不共库。
-- 空白新目录的未来普通真实试用仍须另行批准并先满足[路径、目标凭据后端和单项目手工预算门槛](phase-1e-final-review.md#4-受控新目录的后续门槛不要求先开启-e1)，不启用任何恢复。Windows、Linux、macOS 真实试用各自 NO-GO；真实旧快照、线上恢复和真实自举仍 NO-GO。无新合成或真实自举操作，无 Phase 2 授权。
+- **首次 Windows 单项目受控真实试用 PASS（限定范围）**：在 `main` @ `0927352dfb9636dbd8a5330cfb18fa9805926c85`（0 Rust 生产代码修改，`mnemosyne.exe` SHA-256 `a0452d73eea8468c2b6e44da394b830cdcf7b5a872701dadc1fbf416d2975149`）上，使用冻结的 `1.2.0-r6` 试用助手完成受控真实数据试用（单本地账户、私有 NTFS 目录、单项目、`127.0.0.1` 回环、`os-keyring`）。`r6` 助手由负责人接受有限风险后通过 Developer 定向验证（`7/7 PASS`）并冻结，**未获得新的 Astra 独立验收**，不合并入主线。完整脱敏记录见[受控真实试用报告](phase-1e-controlled-real-trial.md)与[结构化脱敏证据](evidence/phase-1e-controlled-real-trial-evidence.sanitized.json)。
+  - **Attempt 1（异常中断与精确核销）**：`Start` 命令退出时，Antigravity `run_command` 的 Windows Job Object 回收了子进程树（`HOST-WIN-JOB-OBJECT-01`），导致 Daemon 与 Watchdog 同步退出。写入前健康检查立即拦截，**未发生业务记忆写入**（`writes_used=0`，`checkpoints_used=0`）。经负责人授权，在原目录使用原二进制临时执行受控清理，精确核销全部 3 个残留凭据（`CredReadW: 0 -> 1168`）并确认停机、无残留进程。
+  - **Attempt 2（单会话连续执行 PASS）**：采用单条连续 PowerShell 会话在 **`10.755s`** 内依次完成 `Start -> Write -> Search -> Checkpoint -> Receive（独立只读身份） -> Budget/Reconcile -> Shutdown`，写入 1 条经负责人确认的非敏感真实记忆（正文已脱敏，278 B）与 1 条交接 checkpoint，完成精确检索、只读身份回读及全部 3 个凭据核销（`CredReadW = 1168`），确认服务停止且无残留进程。
+- **宿主约束 `HOST-WIN-JOB-OBJECT-01`**：Windows 上 Antigravity `run_command` 绑定的 Job Object 会在命令退出时终止派生子进程树，阻止跨命令维持常驻 Daemon。后续常驻服务与原生客户端集成设计不得寄宿于短暂工具子 shell，亦不绕过宿主 Job Object 隔离，而应采用独立宿主终端、官方受控启动入口或经独立审定的服务管理方式。
+- **保留原有 PARTIAL 项与未放行边界**：
+  - 本轮通过的是**无模型 MCP 协议层真实数据试用**，**不等同于**厂商客户端（Antigravity / Codex）原生真实数据接入或正式自举。
+  - E2 的文件句柄仍仅绑定 Windows 普通临时叶的 ACL/写入，不绑定受控运行根到最终叶，亦不绑定 SQLite 主库、WAL、SHM 与锁的实际生命周期。E1 继续 **PARTIAL，A 保持关闭**。
+  - E3 的 8192 行为每项目保留修订软门槛，并非字节、主体、全库、索引或紧急维护空间配额；共享 FTS5 BM25 与时序不隔离，不同信任域暂不共库。
+  - Linux/macOS 真实试用、正式恢复、真实旧快照恢复、线上恢复、长期无人值守运行、正式真实项目自举及 Phase 2 继续 **NO-GO / 未批准**。

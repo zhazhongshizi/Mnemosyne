@@ -84,4 +84,11 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 | Windows TUF 定向 ACL | `18971f9` 加精确 E2 单补丁，历史 5/5 PASS，包括长路径、继承 DACL 和三项启动/生命周期用例 | 不是当前 SHA 的 TUF 全量结果；不证明路径祖先或 SQLite 主库/WAL/SHM 绑定 |
 | Windows TUF 原生凭据 / Windows↔Arch WSL2 | 历史 `17d1096` 的 `OsKeyringOnly` 合成凭据隔离、显式 Arch 跨环境 Interop 分别 PASS | 不等同于当前 SHA 实测、WSL 内 Linux 原生构建、同期普通 Agent 互操作或厂商客户端 |
 
-[审计 Job 147246791356](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791356) 的 `cargo-deny`、`cargo-audit` 均 PASS。Phase 1D 的真机兼容性及延期口径保持不变。[Phase 1E 独立终审](phase-1e-final-review.md)不放行任何平台的真实试用；实际受管恢复拒绝和各证据的范围见[阶段记录](phase-1e.md)。
+[审计 Job 147246791356](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791356) 的 `cargo-deny`、`cargo-audit` 均 PASS。Phase 1D 的真机兼容性及延期口径保持不变。历史[Phase 1E 独立终审](phase-1e-final-review.md)覆盖 `7ece556`；实际受管恢复拒绝和各证据的范围见[阶段记录](phase-1e.md)。
+
+## Phase 1E · 主线更新与首次 Windows 受控真实试用（2026-12-08～2026-12-09）
+
+- **主线合并基线**：`308d789`（Phase 1E 限定合成加固，[CI 48005649839](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48005649839) 4/4 PASS）与 `0927352dfb9636dbd8a5330cfb18fa9805926c85`（普通 Agent 凭据签发对账，[CI 48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS）。
+- **Windows x86_64 单项目受控真实试用（无模型 MCP 协议层）**：**CONDITIONAL SCOPE PASS**（见[脱敏试用报告](phase-1e-controlled-real-trial.md)）。在私有 NTFS 目录、单本地账户、`127.0.0.1` 回环与 `os-keyring` 下，使用冻结 `1.2.0-r6` 试用助手（由负责人接受有限风险后经 Developer 定向验证，未获得新的 Astra 独立验收，未合入主线）于单条连续 PowerShell 会话 `10.755s` 内完成真实记忆写入、检索、checkpoint、独立只读身份接收及全部凭据核销停机。
+- **已记录宿主约束（`HOST-WIN-JOB-OBJECT-01`）**：Windows 上 Antigravity `run_command` 绑定的 Windows Job Object 会在命令退出时终止派生子进程树（包含分离启动的 Daemon 与 Watchdog），导致跨 `run_command` 调用无法维持常驻 Daemon（Attempt 1 中断验证了 0 业务写入与残留凭据精确核销）。后续常驻服务与桌面客户端集成设计须在独立宿主终端、官方受控启动入口或经审定的服务管理边界内承载，不绕过宿主 Job Object 隔离。
+- **兼容性边界保持不变**：上述 PASS 仅限无模型 MCP 协议层单项目受控路径，**不等同于** Antigravity / Codex 原生客户端真实数据接入、正式自举或长期无人值守运行；Linux/macOS 真实试用、macOS Keychain / Linux Secret Service 实测及 Phase 1D 全部延期组合仍为 `NOT RUN` / `PARTIAL` / `unknown`。

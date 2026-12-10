@@ -1,7 +1,7 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
-> 版本：v0.3 / Phase 1E 路线更新 · 2026-12-08  
-> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 已完成合成数据独立验收；Phase 1D 已按 Windows 双官方 CLI、双 Desktop App 的合成交接主流程限定验收并保留历史合并到 `main`，完整原定范围仍为 PARTIAL。合并 CI 补跑后四项通过。Phase 1E 合成分支 `7ece556` 的原生 CI 四项通过，已完成[固定提交独立终审](docs/phase-1e-final-review.md)，仅建议限定合成范围 CONDITIONAL GO，阶段仍 PARTIAL，未合并。运行时受管恢复按 A 保持关闭。见[Phase 1E 阶段记录](docs/phase-1e.md)。真实记忆数据、旧快照实际恢复、线上恢复与真实自举仍为 NO-GO。
+> 版本：v0.3 / Phase 1E 受控真实试用同步 · 2026-12-10  
+> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 已完成合成数据独立验收；Phase 1D 已按 Windows 双官方 CLI、双 Desktop App 的合成交接主流程限定验收并保留历史合并到 `main`，完整原定范围仍为 PARTIAL。Phase 1E 限定合成安全加固（`7ece556`，[固定提交独立终审](docs/phase-1e-final-review.md)）已合并至 `main`（`308d789`，[CI 48005649839](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48005649839) 4/4 PASS），随后合入普通 Agent 凭据签发对账（`0927352`，[CI 48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS）。2026-12-09 在 `main` @ `0927352` 上完成**首次 Windows 单项目受控真实试用**（无模型 MCP 协议层，[脱敏试用报告](docs/phase-1e-controlled-real-trial.md)），结论为 **CONDITIONAL SCOPE PASS**；整体 Phase 1D/1E 仍为 **PARTIAL**，运行时受管恢复按 A 保持关闭。厂商客户端原生真实数据接入、Linux/macOS 真实试用、旧快照实际恢复、线上恢复、长期无人值守运行、正式自举及 Phase 2 仍保持 **NO-GO / 未批准**。见[Phase 1E 阶段记录](docs/phase-1e.md)。
 >
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
@@ -298,7 +298,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 1C.2 · Memory Transactions | 已合并；独立审查原件已归档 | [事务契约](docs/phase-1c2.md)、[Claude 原文](docs/phase-1c2-review.md)与[主线合并 CI](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47766295741)。合成数据限定 |
 | 1C.3 · Retrieval & Memory Lifecycle | 合成数据验收通过；已保留历史合并到 `main` | [开发与主线收尾](docs/phase-1c3.md#主线合并收尾)及[最终独立复核](docs/phase-1c3-final-review.md)。真实数据、旧快照及线上恢复 NO-GO |
 | 1D · Dual-client Integration | Windows 合成主流程限定验收、已合并；完整范围 PARTIAL | [独立终审](docs/phase-1d-final-review.md)及[阶段记录](docs/phase-1d.md)；主线合并 `bf8d902`，[CI 47828082479](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479) 第 2 次运行 4/4 PASS；其余组合按延期清单保留 NOT RUN / PARTIAL |
-| 1E · Security Acceptance & Self-hosting | `7ece556` → [CI 47998247492](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492) 四项 PASS；[独立终审](docs/phase-1e-final-review.md)：限定合成 CONDITIONAL GO，整体 PARTIAL，未合并 | E1 PARTIAL（实际受管恢复保持拒绝）；E2/E3 有限定范围证据，剩余门禁见[Phase 1E 阶段记录](docs/phase-1e.md)及[风险登记](docs/phase-1e-risk-register.md)。合成验收、合并、真实试用、旧快照、线上恢复和自举分别审批 |
+| 1E · Security Acceptance & Self-hosting | 限定合成加固（`308d789`）与普通 Agent 凭据签发对账（`0927352`，[CI 48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS）已合并 `main`；首次 Windows 单项目无模型 MCP 受控真实试用 **CONDITIONAL SCOPE PASS**；整体仍 **PARTIAL** | E1 PARTIAL（实际受管恢复按 A 保持拒绝）；首次受控试用仅验证无模型 MCP 协议层单项目路径（见[脱敏试用报告](docs/phase-1e-controlled-real-trial.md)、[阶段记录](docs/phase-1e.md)及[风险登记](docs/phase-1e-risk-register.md)）。厂商客户端原生真实数据接入、Linux/macOS 真实试用、旧快照恢复、线上恢复、长期无人值守、正式自举与 Phase 2 维持 NO-GO |
 
 #### Phase 1B.1 收尾与未关闭风险
 
@@ -390,6 +390,14 @@ M1b 完整路径 TOCTOU、真实官方客户端取消、断电恢复及其他未
 
 [新目录普通试用的后续门槛](docs/phase-1e-final-review.md#4-受控新目录的后续门槛不要求先开启-e1)不要求先开启 E1，也不代表消除完整路径 TOCTOU。真实接入和后续阶段仍须分别批准。
 
+##### 1E 后续主线推进与首次 Windows 受控真实试用（2026-12-08～2026-12-09）
+
+- **主线合并基线**：负责人批准后，限定合成安全加固合并至 `main`（`308d789`，[CI 48005649839](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48005649839) 4/4 PASS）；随后普通 Agent 凭据签发对账（SQLite v12，见[对账说明](docs/windows-credential-reconciliation.md)）合并至 `main`（`0927352dfb9636dbd8a5330cfb18fa9805926c85`，[CI 48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS）。
+- **首次 Windows 单项目受控真实试用（CONDITIONAL SCOPE PASS）**：2026-12-09 在 `main` @ `0927352`（0 Rust 生产代码变更，二进制 SHA-256 `a0452d73...`）上使用冻结的 `1.2.0-r6` 试用助手完成受控真实试用（`r6` 助手由负责人接受有限风险后通过 Developer 定向验证 `7/7 PASS` 并冻结，**未获得新的 Astra 独立验收**，且不合并入主线）。
+  - 首次尝试（Attempt 1）因 Antigravity `run_command` 的 Windows Job Object 子进程回收约束（`HOST-WIN-JOB-OBJECT-01`）在 `Start` 命令退出时终止 Daemon 与 Watchdog 而中断；写入前检查拦截，**未发生业务记忆写入**，残留的 3 个 `os-keyring` 凭据随后在负责人授权下全部精确核销（`CredReadW = 1168`）并确认停机、无残留进程。
+  - 第二次尝试（Attempt 2）采用单条连续 PowerShell 会话执行，在 `10.755s` 内顺序完成启动、单条非敏感真实记忆写入、单关键词检索、手动 checkpoint、独立只读身份接收回读、预算与只读对账、停机及全部 3 个凭据核销（`CredReadW = 1168`），确认无残留进程。脱敏详情与结构化证据见[受控真实试用报告](docs/phase-1e-controlled-real-trial.md)与[结构化脱敏证据](docs/evidence/phase-1e-controlled-real-trial-evidence.sanitized.json)。
+- **宿主约束与明确边界**：`HOST-WIN-JOB-OBJECT-01` 表明 Windows 下工具子 shell 无法承载跨命令常驻 Daemon，后续常驻服务与原生桌面客户端集成须由独立宿主终端、官方受控启动入口或经审定的服务管理方式承载，不绕过宿主 Job Object 隔离。本轮通过的是**无模型 MCP 协议层真实数据试用**，**不等同于**厂商客户端原生真实数据接入或正式自举；Phase 1D/1E 原有 `PARTIAL` 项与剩余风险全部保留，正式恢复、旧快照恢复、线上恢复、长期无人值守、正式自举及 Phase 2 继续保持原有准入限制（NO-GO / 未批准）。
+
 ##### 1E 验证、交付与停止条件
 
 每批核对旧证据和缺口、建立必要合成负例、最小实现、针对性回归、固定提交独立审查及增量修复。保持 Windows x86_64、Linux x86_64、macOS ARM64 原生 CI、Storage 单包、Clippy、cargo-deny 和 cargo-audit；不为绿灯削弱测试，不以协议测试冒充真实厂商行为。仅按负责人当次明确授权，在既有 Mnemosyne 仓库和指定开发分支正常提交/非强制推送、使用标准 CI 和隔离合成测试。负责人已单独批准公开**此仓库**；不授权创建其他公开仓库、公开镜像或未经批准的外发。禁止强制推送、改防火墙/扩大监听、读取厂商私有认证或会话、额外付费服务和修改用户实际数据目录。
@@ -460,4 +468,4 @@ Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认�
 
 项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
 
-以上首次开发任务为历史基线。当前 1C.3 已通过合成验收，1D 按 Windows 合成主流程限定验收并合并（见[独立终审](docs/phase-1d-final-review.md)）；完整原定 1D 范围仍为 PARTIAL。第 11.0 节 Phase 1E 已进行合成开发，已完成固定提交 `7ece556` 的 E4 独立终审，仍是限定合成 PARTIAL，证据与未关闭项见[Phase 1E 阶段记录](docs/phase-1e.md)。真实数据、旧快照及线上恢复、真实项目自举继续 NO-GO，Phase 2–5 尚未批准。
+以上首次开发任务为历史基线。当前 1C.3 已通过合成验收，1D 按 Windows 合成主流程限定验收并合并（见[独立终审](docs/phase-1d-final-review.md)）；完整原定 1D 范围仍为 PARTIAL。Phase 1E 限定合成加固（`308d789`）与普通 Agent 凭据签发对账（`0927352`）已合并至 `main`，并在 `0927352` 上完成首次 Windows 单项目无模型 MCP 受控真实试用（`CONDITIONAL SCOPE PASS`，见[受控真实试用报告](docs/phase-1e-controlled-real-trial.md)与[阶段记录](docs/phase-1e.md)）。整体 Phase 1E 仍为 PARTIAL，E1 受管恢复按 A 保持关闭；厂商客户端原生真实数据接入、Linux/macOS 真实试用、旧快照实际恢复、线上恢复、长期无人值守、正式真实项目自举继续 NO-GO，Phase 2–5 尚未批准。
