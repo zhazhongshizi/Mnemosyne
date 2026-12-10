@@ -1,6 +1,6 @@
 # Phase 1E · 安全验收与自举准备（E4 独立终审）
 
-历史 E4 独立终审基线为 `962bcb2382c7af498bb11ab8426be2aaf4978f0e`，固定审查对象为 `7ece556adaf0e97de147146c868616f9b6c43e77`（[独立终审](phase-1e-final-review.md)建议限定合成范围 **CONDITIONAL GO**，整体 **PARTIAL**）。经负责人批准，限定合成加固已合并至 `main`（`308d789`，[CI 48005649839](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48005649839) 4/4 PASS），随后合入普通 Agent 凭据签发对账（`0927352dfb9636dbd8a5330cfb18fa9805926c85`，[CI 48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS，见[对账说明](windows-credential-reconciliation.md)）。2026-12-09 在 `0927352` 上完成**首次 Windows 单项目受控真实试用**（无模型 MCP 协议层，**CONDITIONAL SCOPE PASS**，见[脱敏试用报告](phase-1e-controlled-real-trial.md)）。整体 Phase 1E 仍为 **PARTIAL**，实际受管恢复按 A 保持关闭；风险与历史证据见[登记](phase-1e-risk-register.md)。厂商客户端原生真实数据接入、Linux/macOS 真实试用、既有快照实际恢复、线上恢复、长期无人值守运行、正式自举及 Phase 2 继续 **NO-GO**。
+历史 E4 独立终审基线为 `962bcb2382c7af498bb11ab8426be2aaf4978f0e`，固定审查对象为 `7ece556adaf0e97de147146c868616f9b6c43e77`（[独立终审](phase-1e-final-review.md)建议限定合成范围 **CONDITIONAL GO**，整体 **PARTIAL**）。经负责人批准，限定合成加固（`308d789`）、普通 Agent 凭据签发对账（`0927352`，见[对账说明](windows-credential-reconciliation.md)）及 `serde` 维护与文档同步（`d968b36fe167297ee3f2a6ae5e531bbbdd76008f`，[CI 48468073718](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48468073718) 4/4 PASS）均已合并至 `main`。2026-12-09 在 `0927352` 上完成无模型 MCP 受控真实试用（[脱敏报告](phase-1e-controlled-real-trial.md)）；2026-12-10 在 `d968b36` 上经两轮原生合成预检后完成**首次 Windows Antigravity 官方 App（`2.39.0.0`）受控原生真实记忆试用**（**CONDITIONAL SCOPE PASS**，见[原生真实试用报告](phase-1e-native-real-trial.md)）。整体 Phase 1E 仍为 **PARTIAL**，实际受管恢复按 A 保持关闭；风险与历史证据见[登记](phase-1e-risk-register.md)。Codex 原生真实接入、Linux/macOS 真实试用、既有快照实际恢复、线上恢复、长期无人值守运行、正式自举及 Phase 2 继续 **NO-GO**。
 
 ## E1 已验证的有限合成流程
 
@@ -56,7 +56,8 @@ Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage
 | `684154f9ba1c652da734884fefff33dada1e95f5` | [47995311552](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47995311552) Windows、Linux、审计通过；macOS [Job 147237119639](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47995311552/job/147237119639) FAIL | 新的合成 Purge 重启测试在 macOS 临时路径别名的只读打开收到 SQLite 1550，未达到进程中断场景 |
 | `7ece556adaf0e97de147146c868616f9b6c43e77` | [47998247492](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492) 4/4 PASS | 只规范化刚创建的合成夹具路径，保留 `NOFOLLOW`、进程退出、维护与重启断言，未改生产代码 |
 | `308d789932951f2a959d3749a82bcf0e15ad4707` | [48005649839](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48005649839) 4/4 PASS | 负责人批准合并 Phase 1E 限定合成安全加固至 `main` |
-| `0927352dfb9636dbd8a5330cfb18fa9805926c85` | [48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS | 合并普通 Agent 凭据签发对账（SQLite v12，见[对账说明](windows-credential-reconciliation.md)）；首次 Windows 单项目受控真实试用固定基线 |
+| `0927352dfb9636dbd8a5330cfb18fa9805926c85` | [48025480964](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48025480964) 4/4 PASS | 合并普通 Agent 凭据签发对账（SQLite v12，见[对账说明](windows-credential-reconciliation.md)）；首次 Windows 单项目无模型 MCP 受控真实试用固定基线 |
+| `821f5bc` / `d968b36fe167297ee3f2a6ae5e531bbbdd76008f` | [48467212582](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48467212582) / [48468073718](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48468073718) 4/4 PASS | 定向更新被 yank 的 `serde/serde_core/serde_derive 1.0.229 -> 1.0.230`（仅 `Cargo.lock`）并同步无模型受控真实试用文档；Windows Antigravity App `2.39.0.0` 原生合成预检与首次受控原生真实记忆试用固定基线 |
 
 最终原生 Jobs：[Linux x86_64 147246790894](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246790894)、[macOS ARM64 147246791252](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791252)、[Windows x86_64 147246791265](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791265)。格式、工作区/Storage 单包检查、Clippy、Rust 工作区测试、Wire/轨迹测试、普通合成 stdio 工作流和存储基准均通过。[审计 147246791356](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47998247492/job/147246791356) 的 `cargo-deny`、`cargo-audit` 均通过。标准 CI 的普通合成 stdio 工作流不是 `--rehearse-1e` 演练或真实厂商客户端。[独立日志复核](phase-1e-final-review.md#2-可追溯证据)核对 Windows 94、Linux 96、macOS 93 项 Rust 测试通过，并在 macOS 实际确认合成 Purge 重启用例通过。
 
@@ -78,3 +79,12 @@ Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage
   - E2 的文件句柄仍仅绑定 Windows 普通临时叶的 ACL/写入，不绑定受控运行根到最终叶，亦不绑定 SQLite 主库、WAL、SHM 与锁的实际生命周期。E1 继续 **PARTIAL，A 保持关闭**。
   - E3 的 8192 行为每项目保留修订软门槛，并非字节、主体、全库、索引或紧急维护空间配额；共享 FTS5 BM25 与时序不隔离，不同信任域暂不共库。
   - Linux/macOS 真实试用、正式恢复、真实旧快照恢复、线上恢复、长期无人值守运行、正式真实项目自举及 Phase 2 继续 **NO-GO / 未批准**。
+
+### Windows Antigravity App 原生合成预检与首次受控原生真实记忆试用（2026-12-10）
+
+- **固定基线与外部终端托管**：基于 `main` @ `d968b36fe167297ee3f2a6ae5e531bbbdd76008f`（CI `48468073718` 4/4 PASS，二进制 SHA-256 `388a3293...`，0 Rust 源码与全局配置改动），由负责人在外部独立 PowerShell 终端启动、巡检与停机 Daemon，完整避开 `HOST-WIN-JOB-OBJECT-01` 约束。
+- **两轮原生合成预检（Antigravity App `2.39.0.0`）**：
+  - Round 1（PARTIAL）：确认 `Request Review` 逐次审批写入、服务端回读与 Writer 撤权；但 Reader 阶段因共用插件/服务名 `mnem_mem` 导致 `language_server.exe` 复用已撤权的 Writer stdio 桥进程（叠加 `<780s` 凭据到期）而失败。到 15 分钟截止线后立即安全停机核销（5/5 `CredReadW=1168`），并登记 `HOST-AGY-APP-239-MCP-01` 行为约束（`.gitignore` 不得忽略 `.agents/`、新工作区插件异步初始化、同名桥进程复用、移除工作区后桥进程残留）。
+  - Round 2（PASS，约 8.5 分钟）：拆分严格 kebab-case 插件与服务键（`mnem-w`/`mem-w` vs `mnem-r`/`mem-r`），系统进程表证实拉起独立只读新桥进程并仅通过 MCP 盲读恢复合成交接内容与原 Daemon 实例；3/3 `CredReadW=1168`，0 残留进程。
+- **首次受控原生真实记忆试用（CONDITIONAL SCOPE PASS，约 7 分钟）**：复用独立 `mnem-rw`/`mem-rw` 与 `mnem-rr`/`mem-rr` 插件，在 `Request Review` 逐次审批下写入 1 条经负责人批准的非敏感 `experience` 记忆（`444` B，服务端 SHA-256 精确匹配，正文与标题脱敏）与 1 条绑定 `d968b36` 的 checkpoint 后撤销 Writer；独立 Reader 新桥进程盲读同一原实例 `26c15b15-...`，经中文 FTS 检索命中 `1/1`，完整恢复全部要点与 `agent_report`/`unverified` 来源；WAL `1.21 MiB`、数据+运行 `1.25 MiB`、3/3 `CredReadW=1168`、0 残留进程。脱敏详情见[原生真实试用报告](phase-1e-native-real-trial.md)与[结构化脱敏证据](evidence/phase-1e-native-real-trial-windows.sanitized.json)。
+- **正式自举剩余缺口与门禁保持**：上述结果不关闭 E1/E2/E3/1D 既有 `PARTIAL` 项；Daemon 长期常驻托管、Antigravity 桥进程运维、Codex 原生真实记忆联调、Linux/macOS 真实试用、正式/旧快照/线上恢复、长期无人值守、正式自举及 Phase 2 继续 **NO-GO / 未批准**。
