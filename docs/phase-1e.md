@@ -1,6 +1,8 @@
 # Phase 1E · 安全验收与自举准备（E4 独立终审）
 
-历史 E4 独立终审基线为 `962bcb2382c7af498bb11ab8426be2aaf4978f0e`，固定审查对象为 `7ece556adaf0e97de147146c868616f9b6c43e77`（[独立终审](phase-1e-final-review.md)建议限定合成范围 **CONDITIONAL GO**，整体 **PARTIAL**）。经负责人批准，限定合成加固（`308d789`）、普通 Agent 凭据签发对账（`0927352`，见[对账说明](windows-credential-reconciliation.md)）及 `serde` 维护与文档同步（`d968b36fe167297ee3f2a6ae5e531bbbdd76008f`，[CI 48468073718](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48468073718) 4/4 PASS）均已合并至 `main`。2026-12-09 在 `0927352` 上完成无模型 MCP 受控真实试用（[脱敏报告](phase-1e-controlled-real-trial.md)）；2026-12-10 在 `d968b36` 上经两轮原生合成预检后完成**首次 Windows Antigravity 官方 App（`2.39.0.0`）受控原生真实记忆试用**（**CONDITIONAL SCOPE PASS**，见[原生真实试用报告](phase-1e-native-real-trial.md)）。整体 Phase 1E 仍为 **PARTIAL**，实际受管恢复按 A 保持关闭；风险与历史证据见[登记](phase-1e-risk-register.md)。Codex 原生真实接入、Linux/macOS 真实试用、既有快照实际恢复、线上恢复、长期无人值守运行、正式自举及 Phase 2 继续 **NO-GO**。
+历史 E4 独立终审对象为 `7ece556`，结论为限定合成范围 **CONDITIONAL GO**，整体 **PARTIAL**。限定合成加固、普通 Agent 凭据签发对账及依赖维护已合并至 `main`。Windows 受控试用证据覆盖[无模型 MCP](phase-1e-controlled-real-trial.md)、[单厂商 Antigravity App](phase-1e-native-real-trial.md)、[Codex App 合成预检](phase-1e-codex-native-precheck.md)及 [Codex 写入 → Antigravity 只读恢复](phase-1e-cross-vendor-handoff.md)。最后一项在 `1f023c1` 上获得限定范围 PASS，反向原生真实交接未执行。[独立终审](phase-1e-final-review.md) · [风险登记](phase-1e-risk-register.md)
+
+整体 Phase 1E 仍为 **PARTIAL**，实际受管恢复按 A 保持关闭。Linux/macOS 真实试用、有限自举、正式自举、长期无人值守、既有快照/线上恢复及 Phase 2 维持原有门禁。
 
 ## E1 已验证的有限合成流程
 
@@ -87,4 +89,9 @@ Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage
   - Round 1（PARTIAL）：确认 `Request Review` 逐次审批写入、服务端回读与 Writer 撤权；但 Reader 阶段因共用插件/服务名 `mnem_mem` 导致 `language_server.exe` 复用已撤权的 Writer stdio 桥进程（叠加 `<780s` 凭据到期）而失败。到 15 分钟截止线后立即安全停机核销（5/5 `CredReadW=1168`），并登记 `HOST-AGY-APP-239-MCP-01` 行为约束（`.gitignore` 不得忽略 `.agents/`、新工作区插件异步初始化、同名桥进程复用、移除工作区后桥进程残留）。
   - Round 2（PASS，约 8.5 分钟）：拆分严格 kebab-case 插件与服务键（`mnem-w`/`mem-w` vs `mnem-r`/`mem-r`），系统进程表证实拉起独立只读新桥进程并仅通过 MCP 盲读恢复合成交接内容与原 Daemon 实例；3/3 `CredReadW=1168`，0 残留进程。
 - **首次受控原生真实记忆试用（CONDITIONAL SCOPE PASS，约 7 分钟）**：复用独立 `mnem-rw`/`mem-rw` 与 `mnem-rr`/`mem-rr` 插件，在 `Request Review` 逐次审批下写入 1 条经负责人批准的非敏感 `experience` 记忆（`444` B，服务端 SHA-256 精确匹配，正文与标题脱敏）与 1 条绑定 `d968b36` 的 checkpoint 后撤销 Writer；独立 Reader 新桥进程盲读同一原实例 `26c15b15-...`，经中文 FTS 检索命中 `1/1`，完整恢复全部要点与 `agent_report`/`unverified` 来源；WAL `1.21 MiB`、数据+运行 `1.25 MiB`、3/3 `CredReadW=1168`、0 残留进程。脱敏详情见[原生真实试用报告](phase-1e-native-real-trial.md)与[结构化脱敏证据](evidence/phase-1e-native-real-trial-windows.sanitized.json)。
-- **正式自举剩余缺口与门禁保持**：上述结果不关闭 E1/E2/E3/1D 既有 `PARTIAL` 项；Daemon 长期常驻托管、Antigravity 桥进程运维、Codex 原生真实记忆联调、Linux/macOS 真实试用、正式/旧快照/线上恢复、长期无人值守、正式自举及 Phase 2 继续 **NO-GO / 未批准**。
+- 当轮证据覆盖 Windows 上的 Antigravity App。E1/E2/E3/1D 的既有缺口继续登记，后续 Codex 接入证据见下节。Daemon 长期托管、真实恢复、自举及 Phase 2 维持门禁。
+
+### Windows Codex App 原生合成预检与跨厂商真实交接（2026-12-10）
+
+- **限定范围 PASS，负责人已接受**。`1f023c1` 上复用已核验的 Windows 二进制。Codex App `26.1201.5006.0` 经项目 TOML 和独立外部 PowerShell 托管的合成服务，完成拒绝后零记录、逐次批准两次写入、撤权后的独立只读盲读和三套凭据核销。App 的工作区信任确认在用户级配置登记精确路径。只读逐次人工点击未独立确认。见[预检报告](phase-1e-codex-native-precheck.md)及[脱敏证据](evidence/phase-1e-codex-native-precheck-windows.sanitized.json)。
+- **单向原生真实交接限定范围 PASS，负责人已接受**。`1f023c1` 上由 Codex App 写入一条真实经验和一个 checkpoint，撤权后由 Antigravity App 的新 Gemini 聊天独立只读恢复。同一私有 Daemon，逐次人工审批，命中两条，三个槽位已核销且无残留桥。反向原生真实交接未执行。用户级配置摘要差异的写入来源未确认。[交接报告](phase-1e-cross-vendor-handoff.md) · [脱敏证据](evidence/phase-1e-cross-vendor-handoff-windows.sanitized.json) · [操作口径](phase-1e-cross-vendor-handoff-plan.md)
