@@ -1,0 +1,199 @@
+{
+  "report_schema": "mnemosyne.phase1e.real_trial_archive.v1",
+  "sanitized": true,
+  "verdict": "CONDITIONAL_SCOPE_PASS",
+  "scope_statement": "Model-free MCP protocol-layer Windows single-project controlled real-data trial only. Does NOT equate to native vendor client integration, formal self-hosting, formal recovery, or Phase 2 entry.",
+  "archived_at_utc": "2026-12-09T10:25:00Z",
+  "baseline": {
+    "repository": "zhazhongshizi/Mnemosyne",
+    "branch": "main",
+    "commit_sha": "0927352dfb9636dbd8a5330cfb18fa9805926c85",
+    "tree_sha": "788c546dce3d3e6cf6fa139a9da37af96418c28f",
+    "ci_run_id": "48025480964",
+    "ci_result": "4/4 PASS",
+    "rust_production_changes": 0,
+    "binary_sha256": "a0452d73eea8468c2b6e44da394b830cdcf7b5a872701dadc1fbf416d2975149"
+  },
+  "helper_frozen": {
+    "version": "1.2.0-r6",
+    "schema_version": 3,
+    "files": {
+      "MnemosyneTrial.ps1": {
+        "bytes": 220480,
+        "sha256": "4c352d1ad7c400322224833a956af2c30cb78a7411a5fc392d0b157e302000fe"
+      },
+      "Test-MnemosyneTrialSynthetic.ps1": {
+        "bytes": 115762,
+        "sha256": "acd3777fa8b270a5d62be57a57df03acab356f71b71702661db98eb00622a47d"
+      },
+      "README.md": {
+        "bytes": 12826,
+        "sha256": "28e2320aa660d2c9397a2f9c86a5d64e6e1bb6c1615c611d2676ef1db4b03973"
+      },
+      "review_zip_r6": {
+        "name": "Mnemosyne-TrialHelper-Review-0927352-r6.zip",
+        "bytes": 85648,
+        "sha256": "fe022590399e78cbcb4a154b4b882b1c4c5c7f4818b36fcd5a5d5107a45a8e59"
+      }
+    }
+  },
+  "host_environment_constraint_discovered": {
+    "id": "HOST-WIN-JOB-OBJECT-01",
+    "summary": "Antigravity run_command on Windows assigns a Job Object that terminates child processes (including detached Mnemosyne Daemon and Watchdog) when the command exits.",
+    "impact": "Prevents multi-invocation Daemon persistence across separate run_command calls; requires single continuous session execution for agent-driven short trials or external lifecycle hosting for future native client integration.",
+    "workaround_policy": "No bypass of host Job Object isolation or security mechanisms was used."
+  },
+  "attempt_1_anomaly_and_cleanup": {
+    "trial_root_redacted": "<USER_HOME>\\Mnemosyne-Trial-Real-20261209",
+    "raw_scene_preserved_in_place": true,
+    "build_seconds": 104.549,
+    "binary_sha256": "a0452d73eea8468c2b6e44da394b830cdcf7b5a872701dadc1fbf416d2975149",
+    "initial_daemon_instance_id": "de25a4b1-22cd-4a2d-8002-355a132551ae",
+    "daemon_state_on_reconcile": "stale_endpoint",
+    "writes_used": 0,
+    "checkpoints_used": 0,
+    "writes_halted": true,
+    "halt_reason": "antigravity_run_command_job_object_killed_daemon_and_watchdog_on_start_exit",
+    "reconciled_at_utc": "2026-12-09T10:13:06.6872647+00:00",
+    "controlled_cleanup": {
+      "authorized_by_owner": true,
+      "cleaned_at_utc": "2026-12-09T10:16:07.3707529+00:00",
+      "temp_cleanup_instance_id": "e4642de7-530a-482c-83a6-4feb4318513b",
+      "recovered_stale_instance_id": "de25a4b1-22cd-4a2d-8002-355a132551ae",
+      "credread_before": {
+        "admin": 0,
+        "writer": 0,
+        "reader": 0
+      },
+      "credread_after": {
+        "admin": 1168,
+        "writer": 1168,
+        "reader": 1168
+      },
+      "post_status_exit": 6,
+      "post_status_state": "stopped",
+      "post_stop_status": "not_running",
+      "endpoint_gone": true,
+      "wal_gone": true,
+      "shm_gone": true,
+      "running_mnemosyne_procs": 0,
+      "orig_reconcile_intact": true,
+      "all_confirmed_clean": true
+    }
+  },
+  "attempt_2_controlled_real_trial": {
+    "trial_root_redacted": "<USER_HOME>\\Mnemosyne-Trial-Real-20261209-2",
+    "raw_scene_preserved_in_place": true,
+    "execution_mode": "single_continuous_powershell_session",
+    "total_session_seconds": 10.755,
+    "start": {
+      "build_mode": "verified_reuse_binary",
+      "binary_sha256": "a0452d73eea8468c2b6e44da394b830cdcf7b5a872701dadc1fbf416d2975149",
+      "daemon_instance_id": "789e7b5d-bc12-44c7-9f57-d4113849a55f",
+      "http_addr": "127.0.0.1:58842",
+      "sqlite_version": "3.54.1",
+      "journal_mode": "wal",
+      "schema_version": 12,
+      "credential_backend": "os-keyring",
+      "project_id": "05ef31a6-50c9-4bcf-b08d-e28e256a6a38",
+      "writer_principal_id": "07e3b2d2-4ed1-4722-8224-008b26193de0",
+      "writer_ttl_s": 750,
+      "reader_principal_id": "048cc016-1cae-4fa4-bd98-1143a3458225",
+      "reader_ttl_s": 750,
+      "trial_origin_utc": "2026-12-09T10:16:44.4486336Z"
+    },
+    "write": {
+      "memory_id": "e48c7d0f-2d25-4ae4-ab07-a6779230e341",
+      "revision": 1,
+      "committed_at_ms": 1796811408643,
+      "kind": "project",
+      "title_redacted": "<REDACTED_REAL_TRIAL_TITLE>",
+      "body_redacted": "<REDACTED_REAL_TRIAL_BODY>",
+      "body_bytes": 278,
+      "body_sha256": "5605f91cf8ed7efd4ae774a290237a947278d1e8b35f398a0f3be230fbdd45c6",
+      "idempotency_key": "79fc1590-31d1-484b-b0ae-5217144ada86",
+      "receipt_after_cutoff": false
+    },
+    "search": {
+      "query_redacted": "<REDACTED_QUERY_TOKEN>",
+      "hit_count": 1,
+      "matched_memory_id": true,
+      "source_kind": "agent_report",
+      "verification_status": "unverified",
+      "revision": 1
+    },
+    "checkpoint": {
+      "memory_id": "05b2899b-cc51-4283-9dce-0ce735ad5908",
+      "revision": 1,
+      "committed_at_ms": 1796811409612,
+      "title_redacted": "<REDACTED_CHECKPOINT_TITLE>",
+      "git_sha": "0927352dfb9636dbd8a5330cfb18fa9805926c85",
+      "references": [
+        {
+          "memory_id": "e48c7d0f-2d25-4ae4-ab07-a6779230e341",
+          "revision": 1
+        }
+      ],
+      "idempotency_key": "ebea0f77-5993-4da5-bea6-e58e5193aa8f",
+      "receipt_after_cutoff": false
+    },
+    "receive": {
+      "receiver_principal_id": "048cc016-1cae-4fa4-bd98-1143a3458225",
+      "receiver_scope": "read",
+      "write_generation": 0,
+      "checkpoint_id": "05b2899b-cc51-4283-9dce-0ce735ad5908",
+      "referenced_count": 1,
+      "referenced_memory_id": "e48c7d0f-2d25-4ae4-ab07-a6779230e341",
+      "body_exact_match": true,
+      "memory_list_count": 2
+    },
+    "budget_and_reconcile": {
+      "elapsed_seconds": 6.28,
+      "free_disk_bytes": 85656567808,
+      "wal_bytes": 1207192,
+      "data_plus_runtime_bytes": 1244603,
+      "writes_used": 1,
+      "checkpoints_used": 1,
+      "watchdog_healthy": true,
+      "binary_sha256_ok": true,
+      "directory_objects_intact": true,
+      "violations": [],
+      "issuances_committed": true,
+      "body_sha256_ok": true,
+      "pending_unknown": 0
+    },
+    "shutdown": {
+      "shutdown_at_utc": "2026-12-09T10:16:53.3950549+00:00",
+      "elapsed_seconds": 9.395,
+      "hard_deadline_seconds": 900,
+      "within_hard_deadline": true,
+      "phase_timings_ms": {
+        "total_budget_ms": 892770,
+        "reserve_stop_verify_ms": 15000,
+        "lock_acquired_ms": 35,
+        "pre_stop_done_ms": 1348,
+        "token_revoke_done_ms": 1510,
+        "completed_ms": 1717
+      },
+      "post_status": "stopped",
+      "post_stop": "not_running",
+      "endpoint_gone": true,
+      "wal_gone": true,
+      "shm_gone": true,
+      "credread_codes": {
+        "admin": 1168,
+        "writer": 1168,
+        "reader": 1168,
+        "all_discovered_absent": true
+      },
+      "all_confirmed_clean": true,
+      "unknown_count": 0,
+      "present_count": 0,
+      "watchdog_exited": true,
+      "watchdog_final_state": "exited_after_shutdown",
+      "evidence_removed": false,
+      "running_mnemosyne_now": 0
+    }
+  },
+  "post_migration_caveat": "Trial evidence was collected before consolidating local worktrees into .local/worktrees/. Post-migration paths are NOT automatically covered by prior trial acceptance."
+}
