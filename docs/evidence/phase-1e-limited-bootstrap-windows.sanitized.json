@@ -190,6 +190,8 @@
   "followup_requirement_candidates": {
     "approved_for_implementation": false,
     "modifies_accepted_adrs": false,
+    "accepted_adrs": "ADR-001..ADR-007",
+    "adr_008_status": "Proposed",
     "phase_2_approved": false,
     "items": [
       {
