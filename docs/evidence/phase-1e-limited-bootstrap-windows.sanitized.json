@@ -1,0 +1,254 @@
+{
+  "schema_version": 1,
+  "report_schema": "mnemosyne.phase1e.limited_real_bootstrap_windows.v1",
+  "sanitized": true,
+  "date_local": "2026-12-11",
+  "timezone": "+08:00",
+  "verdict": "PASS_WITH_PROCEDURAL_DEVIATION",
+  "phase_1d_1e_overall_status": "PARTIAL",
+  "scope_statement": "First owner-approved controlled limited real self-bootstrap on Windows x86_64 writing 1 non-sensitive Mnemosyne project baseline memory (< 4 KiB) and 1 manual checkpoint into a brand-new protected private NTFS persistent database. Records an explicit procedural deviation: the Antigravity write session ran under Turbo mode instead of the planned per-call Request Review mode. Does NOT represent full approval-mode compliance, cross-shutdown real-DB read-only recovery (NOT RUN), official managed recovery (Decision A closed), power-loss recovery, Linux/macOS verification, unattended hosting, formal self-bootstrap, or Phase 2 approval.",
+  "baseline": {
+    "repository": "zhazhongshizi/Mnemosyne",
+    "main_sha": "91acc0d844e59cb987306d388a223aca4bbdf4e2",
+    "pr_merged": 8,
+    "main_ci_run_id": "48748813978",
+    "main_ci_result": "4/4 PASS",
+    "binary_build_source_sha": "d968b36fe167297ee3f2a6ae5e531bbbdd76008f",
+    "binary_build_ci_run_id": "48468073718",
+    "code_and_lockfile_diff_d968b36_to_91acc0d": 0,
+    "binary_sha256": "388a32933c03483664f55c2a288582b87726bcfbc0ba9121f813688471ba41e5",
+    "binary_bytes": 13033984,
+    "rust_production_changes": 0,
+    "cargo_lock_changes": 0,
+    "global_client_config_changes": 0,
+    "host_platform": "Windows x86_64",
+    "client_app": "Antigravity App 2.39.0",
+    "client_cli": "agy 1.5.25",
+    "daemon_hosting": "independent_external_powershell",
+    "storage_layout": "brand_new_protected_private_ntfs_directory_not_reusing_prior_fixtures",
+    "credential_backend": "os_keyring",
+    "network_binding": "authenticated_127_0_0_1_loopback",
+    "control_protocol_version": "1.3",
+    "sqlite_version": "3.54.1",
+    "journal_mode": "wal",
+    "schema_version": 12
+  },
+  "procedural_deviation": {
+    "occurred": true,
+    "constraint_affected": "antigravity_per_call_request_review_approval",
+    "planned_mode": "Request Review (Turbo disabled)",
+    "observed_mode": "Turbo (auto-approved tool calls)",
+    "reported_cause": "operator omitted toggling out of Turbo amid multi-window setup friction",
+    "pre_write_owner_content_approval_obtained": true,
+    "server_readback_zero_out_of_scope_writes": true,
+    "server_readback_exact_sha256_match": true,
+    "claimed_compliant_with_original_request_review_gate": false
+  },
+  "preflight": {
+    "repo_working_tree_clean": true,
+    "binary_sha256_match": true,
+    "target_ntfs_directory_brand_new": true,
+    "reused_any_synthetic_or_trial_db": false,
+    "data_dir_private": true,
+    "runtime_dir_private": true,
+    "os_keyring_available": true,
+    "initial_mnemosyne_creds_count": 0,
+    "initial_running_mnemosyne_procs": 0,
+    "free_disk_at_least_1_gib": true
+  },
+  "execution": {
+    "boot_seq": 1,
+    "recovered_stale_instance": null,
+    "rejected_connections": 0,
+    "single_project_created": true,
+    "official_repo_workspace_registered": true,
+    "writer_plugin_name": "mnem-bsw",
+    "writer_mcp_server_key": "mem-bsw",
+    "writer_plugin_strict_validate_pass": true,
+    "writer_plugin_strict_validate_exit_code": 0,
+    "writer_isolated_helper_workspace_used": true,
+    "writer_credential_ttl_seconds": 715,
+    "writer_credential_expiry_offset_seconds": 749.12,
+    "writer_credential_hard_limit_seconds": 780,
+    "distinct_writer_stdio_bridge_verified": true,
+    "provisioning_elapsed_seconds": 1.05,
+    "memory_write_offset_from_start_seconds": 234.78,
+    "checkpoint_offset_from_start_seconds": 251.48,
+    "write_to_checkpoint_interval_seconds": 16.70,
+    "approx_daemon_lifetime_seconds": 356,
+    "within_time_budgets_12m_13m_15m": true
+  },
+  "records_and_readback": {
+    "independent_readonly_mcp_readback_pass": true,
+    "memory_list_count": 2,
+    "write_generation": 0,
+    "project_memory": {
+      "kind": "project",
+      "revision": 1,
+      "status": "active",
+      "body_utf8_bytes": 2093,
+      "within_4_kib_limit": true,
+      "title_sha256": "9c3f9009d15284a471bb97bc20d1983fe2b667afc5d5bdd83bc28bdc216653f0",
+      "body_sha256": "dcac9c319beed3d52276ed469ccefef91ea5bb62f4e177f498ecad5c6b157050",
+      "exact_match_with_owner_approved_draft": true,
+      "tags_count": 5,
+      "source_kind": "agent_report",
+      "verification_status": "unverified",
+      "raw_content_omitted": true
+    },
+    "manual_checkpoint": {
+      "kind": "working",
+      "revision": 1,
+      "status": "active",
+      "body_utf8_bytes": 1126,
+      "title_sha256": "956eba1be9d041674e43f2b5588632315063171b07ce82befba202ee88eb6031",
+      "body_sha256": "a1c11e18229d13dc2e018375144a35fa67f187726c5b848746b38f9db48a09a3",
+      "checkpoint_git_sha": "91acc0d844e59cb987306d388a223aca4bbdf4e2",
+      "references_project_memory_rev_1": true,
+      "source_kind": "agent_report",
+      "verification_status": "unverified",
+      "raw_content_omitted": true
+    },
+    "chinese_fts5_search_verified": {
+      "queries_redacted": true,
+      "query_1_hits": 2,
+      "query_2_hits": 1
+    }
+  },
+  "budgets": {
+    "post_write_active_db_bytes": 4096,
+    "post_write_active_wal_bytes": 32,
+    "post_write_active_shm_bytes": 32768,
+    "post_write_data_plus_runtime_bytes": 37443,
+    "preserved_post_stop_db_bytes": 356352,
+    "wal_limit_mib": 16,
+    "data_plus_runtime_limit_mib": 64,
+    "free_disk_at_least_1_gib": true,
+    "within_all_limits": true
+  },
+  "teardown": {
+    "writer_grant_removed": true,
+    "writer_credential_revoked": true,
+    "temp_verifier_grant_removed": true,
+    "temp_verifier_credential_revoked": true,
+    "original_instance_verified_before_revoke": true,
+    "token_revoke_status": "revoked",
+    "post_status": "stopped",
+    "post_status_exit_code": 6,
+    "post_stop": "not_running",
+    "post_stop_exit_code": 0,
+    "post_doctor_dirs_private": true,
+    "shutdown_receipt_matches_original_instance": true,
+    "shutdown_receipt_failures": [],
+    "endpoint_gone": true,
+    "wal_gone": true,
+    "shm_gone": true,
+    "cred_read_win32_codes": {
+      "admin": 1168,
+      "writer": 1168,
+      "temp_verifier": 1168
+    },
+    "cred_enumerate_data_dir_id_count": 0,
+    "cred_enumerate_mnemosyne_count": 0,
+    "idle_writer_stdio_bridge_observed_after_workspace_removal": true,
+    "idle_writer_stdio_bridge_precisely_released": true,
+    "remaining_mnemosyne_procs": 0,
+    "preserved_real_db_in_place": true,
+    "preserved_real_db_sha256": "836c769bdce9edd61a90f817c77912dfee918a5082558f31a7c4e1a334c30edc",
+    "preserved_real_db_private_acl_verified": true,
+    "preserved_real_db_immutable_integrity_check_ok": true,
+    "preserved_real_db_counts": {
+      "clock_recovery_events": 0,
+      "daemon_lifecycle_ledger": 1,
+      "identity_admin_events": 12,
+      "identity_agent_credentials": 2,
+      "identity_agent_issuances": 0,
+      "identity_agents": 2,
+      "identity_principals": 3,
+      "identity_project_grants": 0,
+      "identity_projects": 1,
+      "identity_workspaces": 1,
+      "memories": 2,
+      "memory_audit_events": 2,
+      "memory_checkpoint_refs": 1,
+      "memory_checkpoints": 1,
+      "memory_erasure_tombstones": 0,
+      "memory_evidence_reviews": 0,
+      "memory_replay_blocks": 0,
+      "memory_replay_mac_key": 1,
+      "memory_revisions": 2,
+      "memory_search_rows": 2,
+      "memory_write_receipts": 2,
+      "offline_recovery_candidate": 0,
+      "offline_recovery_outcomes": 0,
+      "schema_migrations": 12,
+      "security_clock": 1
+    },
+    "all_agent_credentials_revoked_in_db": true,
+    "repo_working_tree_clean_before_doc_archive": true
+  },
+  "followup_requirement_candidates": {
+    "approved_for_implementation": false,
+    "modifies_accepted_adrs": false,
+    "phase_2_approved": false,
+    "items": [
+      {
+        "id": "REQ-CAND-01",
+        "topic": "server_side_write_authorization_and_hard_budget_guardrails",
+        "observed_issue": "Per-call manual client approval friction contributed to approval-mode drift (operator left Turbo enabled instead of switching to Request Review); client UI mode alone is a fragile single point of defense.",
+        "candidate_solutions": [
+          "Separate low-friction read-only paths from guarded write paths",
+          "Bind optional hard write count, byte, and MemoryKind budgets to short-lived write credentials or sessions",
+          "Add server-side secret-pattern prechecks and clear revision rollback/audit ergonomics as defense in depth"
+        ],
+        "pending_architectural_decisions": [
+          "Scope of write budgets (credential vs session vs project_grant) and impact on ADR-004/ADR-006",
+          "Division of responsibility between server guardrails and official client approvals under ADR-005",
+          "False-positive handling and audit policy for server-side sensitive-content checks"
+        ]
+      },
+      {
+        "id": "REQ-CAND-02",
+        "topic": "low_friction_official_workspace_onboarding_and_stdio_bridge_lifecycle",
+        "observed_issue": "HOST-AGY-APP-239-MCP-01 required opening a separate isolated helper workspace with unique kebab-case plugin/server keys to avoid dirtying the repository or reusing stale bridges, and left an idle stdio bridge process owned by language_server.exe after workspace removal.",
+        "candidate_solutions": [
+          "Design non-polluting official workspace plugin onboarding or standardized project-routed configuration",
+          "Add deterministic stdio bridge shutdown on stdin EOF, daemon shutdown, credential revocation, or configurable idle timeout",
+          "Publish verified per-client role/credential switching guidelines"
+        ],
+        "pending_architectural_decisions": [
+          "Observed client reconnect and error behavior across Antigravity/Codex App and CLI when a stdio bridge exits proactively",
+          "Security tradeoffs between single-plugin credential rotation and strict read/write least-privilege isolation (ADR-006)",
+          "Boundary of user-facing plugin packaging without modifying global client configurations"
+        ]
+      },
+      {
+        "id": "REQ-CAND-03",
+        "topic": "secure_on_demand_daemon_startup_and_hosting",
+        "observed_issue": "HOST-WIN-JOB-OBJECT-01 required manual external PowerShell startup, inspection, and shutdown for every session, imposing high operator overhead across 3 windows.",
+        "candidate_solutions": [
+          "Evaluate OS-native per-user managed background hosting (Windows user-scoped launcher/service, systemd --user, launchd LaunchAgent)",
+          "Evaluate authorized on-demand Daemon startup with bounded idle graceful shutdown",
+          "Provide a single-command operator health, budget, credential, and shutdown summary"
+        ],
+        "pending_architectural_decisions": [
+          "Compliance with no-sandbox-bypass, no-silent-service-install, and loopback-only boundaries (ADR-002/ADR-006)",
+          "Longer-lived or renewable credential lifecycle vs short-lived trial expiry and reconciliation with E1 Decision A",
+          "Cross-platform PAL baseline across Windows, Linux, and macOS (ADR-001)"
+        ]
+      }
+    ]
+  },
+  "not_run_or_gated": [
+    "cross_shutdown_new_session_readonly_recovery_from_real_bootstrap_db",
+    "per_call_request_review_compliance_for_this_bootstrap_run",
+    "power_loss_or_crash_recovery",
+    "official_managed_recovery_decision_a_closed",
+    "old_snapshot_rollback_or_online_recovery",
+    "reverse_antigravity_to_codex_real_handoff",
+    "linux_and_macos_real_clients_and_persistence",
+    "unattended_long_term_hosting",
+    "formal_self_bootstrap",
+    "phase_2_entry"
+  ]
+}

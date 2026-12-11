@@ -128,4 +128,11 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 | Windows x86_64 · Antigravity App `2.39.0`（`agy` `1.5.25`）· 同日原位重启（`37.02s`）与跨日隔夜只读补验（`26.46h`） | 限定范围 PASS（合成数据、正常停机）。复用 `d968b36` 构建的固定二进制（SHA-256 `388a3293...`，Stage 1/2 对应 `1f023c1`，Stage 3 对应 `main` @ `a2b717c`）与同一受保护私有 NTFS 持久化目录，经外部 PowerShell 顺序运行三代不同实例（`boot_seq = 1, 2, 3`）。验证旧凭据持续被拒、新独立插件/服务键（`mnem-pr`/`mem-pr`、`mnem-po`/`mem-po`）与新短期 `os-keyring` 只读凭据（`< 780s`）盲读恢复 2/2 合成记录精确一致、只读零业务写入、4/4 凭据槽 `CredReadW = 1168` 与 0 残留进程。Stage 3 再次复现 `HOST-AGY-APP-239-MCP-01` 移除工作区后空闲 stdio 桥残留并已精确释放。[持久化验证报告](phase-1e-persistence-verification.md) |
 | 异常断电/崩溃后持久化恢复、正式受管恢复（决策 A）、Linux/macOS 真机持久化 | 本轮 NOT RUN / 关闭，不由正常停机合成只读补验外推。 |
 
-整体 Phase 1D/1E 仍为 PARTIAL。有限自举（待负责人单独批准）、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。
+## Phase 1E · Windows 首次有限真实自举（2026-12-11）
+
+| 场景与环境 | 结果和证据 |
+| --- | --- |
+| Windows x86_64 · Antigravity App `2.39.0`（`agy` `1.5.25`）· 全新私有 NTFS 真实库写入与清场 | **`PASS WITH PROCEDURAL DEVIATION`**。`main` @ `91acc0d`（复用 `d968b36` 固定二进制 SHA-256 `388a3293...`），新建受保护持久化真实库并登记正式仓库工作区，经外部 PowerShell 托管 Daemon（~5.9 分钟）写入 1 条经负责人预审的非敏感项目基线记忆（`2,093 B`）与 1 个手动 checkpoint（`1,126 B`）。独立只读回读与停机后 `immutable` 校验确认 SHA-256 逐字节一致、中文 FTS5 命中准确、3/3 凭据槽 `CredReadW = 1168` 与 0 残留进程（再次释放 `HOST-AGY-APP-239-MCP-01` 空闲测试桥）。**明确记录的流程偏离**：写入会话实际运行于 Turbo 而非原定 `Request Review`，不按完全符合逐次人工审批记账。[自举报告](phase-1e-limited-bootstrap.md) |
+| 从该保留真实库执行跨停机后新会话只读恢复 | **`NOT RUN`**，留待下次实际开发任务时由负责人单独授权执行。 |
+
+整体 Phase 1D/1E 仍为 PARTIAL。正式自举、长期无人值守、异常断电与受管恢复（决策 A 关闭）及 Phase 2 维持原有门禁。

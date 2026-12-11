@@ -1,8 +1,8 @@
 # Phase 1E · 安全验收与自举准备（E4 独立终审）
 
-历史 E4 独立终审对象为 `7ece556`，结论为限定合成范围 **CONDITIONAL GO**，整体 **PARTIAL**。限定合成加固、普通 Agent 凭据签发对账及依赖维护已合并至 `main`。Windows 受控试用证据覆盖[无模型 MCP](phase-1e-controlled-real-trial.md)、[单厂商 Antigravity App](phase-1e-native-real-trial.md)、[Codex App 合成预检](phase-1e-codex-native-precheck.md)、[Codex 写入 → Antigravity 只读恢复](phase-1e-cross-vendor-handoff.md)（`1f023c1` 上限定范围 PASS，反向未执行），以及同一私有 NTFS 持久化库的[跨启动与 26.46h 隔夜只读验证](phase-1e-persistence-verification.md)（合成数据、正常停机，限定范围 PASS）。[独立终审](phase-1e-final-review.md) · [风险登记](phase-1e-risk-register.md)
+历史 E4 独立终审对象为 `7ece556`，结论为限定合成范围 **CONDITIONAL GO**，整体 **PARTIAL**。限定合成加固、普通 Agent 凭据签发对账及依赖维护已合并至 `main`。Windows 受控试用证据覆盖[无模型 MCP](phase-1e-controlled-real-trial.md)、[单厂商 Antigravity App](phase-1e-native-real-trial.md)、[Codex App 合成预检](phase-1e-codex-native-precheck.md)、[Codex 写入 → Antigravity 只读恢复](phase-1e-cross-vendor-handoff.md)（`1f023c1` 上限定范围 PASS，反向未执行）、同一私有 NTFS 持久化库的[跨启动与 26.46h 隔夜只读验证](phase-1e-persistence-verification.md)（合成数据、正常停机，限定范围 PASS），以及 `91acc0d` 上[首次有限真实自举](phase-1e-limited-bootstrap.md)（`PASS WITH PROCEDURAL DEVIATION`，记录 Turbo 审批模式偏离；真实库跨停机只读恢复 `NOT RUN`）。[独立终审](phase-1e-final-review.md) · [风险登记](phase-1e-risk-register.md)
 
-整体 Phase 1E 仍为 **PARTIAL**，实际受管恢复按 A 保持关闭。异常断电恢复、Linux/macOS 真实试用、有限自举（待负责人单独批准）、正式自举、长期无人值守、既有快照/线上恢复及 Phase 2 维持原有门禁。
+整体 Phase 1E 仍为 **PARTIAL**，实际受管恢复按 A 保持关闭。异常断电恢复、Linux/macOS 真实试用、正式自举、长期无人值守、既有快照/线上恢复及 Phase 2 维持原有门禁。
 
 ## E1 已验证的有限合成流程
 
@@ -102,3 +102,9 @@ Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage
   - **Stage 1 → Stage 2（短时原位重启，`37.02s` 间隔）**：Stage 1 写入 1 条合成 `experience` 记忆与 1 条 `working` checkpoint 并撤权停机；Stage 2 原位重启后确认旧写方凭据被拒（`UNAUTHENTICATED`），新独立只读插件 `mnem-pr` / `mem-pr` 盲读恢复精确一致且只读负向写 0 落库，停机核销 3/3 凭据槽。
   - **Stage 3（跨日隔夜只读补验，`26.46` 小时 / `95,258.48s` 间隔）**：预检确认原库字节与 SHA-256 跨日零漂移；未新建库、未导入/恢复快照、零业务写入；由第三代实例、新短期 `os-keyring` 只读凭据（`TTL = 684s`，硬失效 `+749.36s < 780s`）及全新隔离工作区插件 `mnem-po` / `mem-po`（`agy plugin validate --strict --json` 通过），在全新 Antigravity App `2.39.0` 会话经 `Request Review` 逐次审批完成盲读，完整恢复 2 条记录、原文、随机标记、算术和、检查点 `git_sha`、写方来源与检索命中 `2/2`。约 5 分钟内完成撤权、外部 `token revoke` 停机、`shutdown.json` 核验（`failures = []`）、4/4 Windows 凭据槽 `CredReadW = 1168`（枚举 `0`）、精确释放 `language_server.exe` 残留的 1 个空闲测试桥（`remaining_mnemosyne_procs = 0`）及停机后 `immutable` SQLite 核对（业务表零变更、正文与标题 SHA-256 与 Stage 1/2 一致）。
 - **边界声明**：本轮仅证明 Windows 正常停机后的本地合成持久化只读恢复，**不代表**异常断电恢复、正式受管恢复（决策 A 保持关闭）、Linux/macOS 真实验证、长期无人值守或有限/正式自举通过。详见[持久化验证报告](phase-1e-persistence-verification.md)与[脱敏证据](evidence/phase-1e-persistence-verification-windows.sanitized.json)。
+
+### Windows 首次有限真实自举与需求候选（2026-12-11）
+
+- **结论：`PASS WITH PROCEDURAL DEVIATION`**。在 `main` @ `91acc0d844e59cb987306d388a223aca4bbdf4e2`（CI Run `48748813978` 4/4 PASS；复用 `d968b36` 固定二进制 SHA-256 `388a3293...`，0 代码/依赖/全局配置改动）上，经负责人批准新建独立受保护私有 NTFS 持久化真实目录（不复用任何合成或历史试用库），在外部独立 PowerShell 托管 Daemon（存活约 `5.9` 分钟）上创建项目 `Mnemosyne` 并登记正式仓库工作区，写入 1 条经负责人预先确认的非敏感项目基线记忆（`2,093 B < 4 KiB`）与 1 个绑定 `91acc0d` 的手动 checkpoint（`1,126 B`）。独立服务端只读回读与停机后 `immutable` SQLite 核验确认正文与标题 SHA-256 精确一致、中文 FTS5 检索命中准确（`2/2` 与 `1/1`）、写后活跃 WAL `32 B` / `data + runtime = 37,443 B`、3/3 凭据槽 `CredReadW = 1168`（枚举 `0`）、`shutdown.json` `failures = []`、精确释放残留空闲桥后 `0` 存活进程；真实持久化库（`356,352 B`，SHA-256 `836c769b...`）原位保留。
+- **流程偏离与未测项**：Antigravity 写入会话实际在 **Turbo** 模式下执行，未切换回原定 `Request Review` 逐次人工审批，**不描述为完全符合原审批要求**；从本次保留真实库执行跨停机后新会话只读恢复标为 **`NOT RUN`**，留待下次实际开发任务单独授权执行。
+- **后续需求候选（仅作设计输入，不批准 Phase 2、不改 ADR）**：基于本轮 3 窗口切窗与审批摩擦痛点，整理了“服务端写入授权与硬性预算护栏”“正式项目工作区低摩擦接入及 stdio 桥生命周期”“安全的服务按需启动与托管机制”三项需求候选，严格区分已观察问题、候选方案与尚待审定的架构决策。详见[首次有限真实自举报告](phase-1e-limited-bootstrap.md)与[脱敏证据](evidence/phase-1e-limited-bootstrap-windows.sanitized.json)。
