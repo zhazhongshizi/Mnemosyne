@@ -51,6 +51,21 @@ jobs:
       - run: cargo check --locked -p mnemosyne-storage
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Check out the fixed v12 daemon baseline
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30ef803 # v6.1.0
+        with:
+          ref: d9c92b5378e02d0a1befa52728c2f81ffa7e9c22
+          path: target/phase-1e-v12
+          persist-credentials: false
+      - name: Verify real v12 cannot serve a v13 database
+        shell: pwsh
+        run: |
+          cargo build --locked --manifest-path target/phase-1e-v12/Cargo.toml -p mnemosyne-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = if ($IsWindows) { 'mnemosyne.exe' } else { 'mnemosyne' }
+          $env:MNEMOSYNE_TEST_V12_BIN = (Resolve-Path (Join-Path 'target/phase-1e-v12/target/debug' $binary)).Path
+          cargo test --locked -p mnemosyne-cli --test cli_and_stdio_bridge write_guard::real_v12_binary_rejects_v13_database_and_v13_wal -- --ignored --exact
+          exit $LASTEXITCODE
       - run: node tests/probe.mjs
       - run: node --test plugins/phase-1d-tool-trace.test.mjs
       - name: Verify the synthetic memory workflow through the stdio bridge
