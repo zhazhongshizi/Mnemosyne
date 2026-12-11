@@ -2,9 +2,9 @@
 
 Mnemosyne 让不同厂商的 Agent 在用户授权下共享本地项目记忆。[Phase 1C.3](docs/phase-1c3.md)已独立通过合成数据验收，并保留历史合并到 `main`。本阶段覆盖项目隔离检索、记忆归档／删除、证据核验、手动 checkpoint 和受控长停恢复。Phase 1D 已[完成限定范围验收](docs/phase-1d.md#主线合并收尾)并保留历史合并到 `main`：Windows 双官方 CLI 与双 Desktop App 的合成记忆交接主流程通过；其余平台与边缘场景仍为 NOT RUN / PARTIAL。真实数据、旧快照及线上恢复仍为 **NO-GO**。
 
-Phase 1E 已合并限定合成安全加固、普通 Agent 凭据签发对账及依赖维护。Windows 已分别完成[无模型 MCP 受控试用](docs/phase-1e-controlled-real-trial.md)、[Antigravity App 原生真实试用](docs/phase-1e-native-real-trial.md)、[Codex App 合成预检](docs/phase-1e-codex-native-precheck.md)、`1f023c1` 上首次 **Codex 写入 → Antigravity 只读恢复**的单向原生真实交接（反方向未执行，[脱敏报告](docs/phase-1e-cross-vendor-handoff.md)）、同一私有 NTFS 持久化库的[跨启动与 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)（合成数据、正常停机），以及 `91acc0d` 上[首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（`PASS WITH PROCEDURAL DEVIATION`，记录 Turbo 审批偏离；真实库跨停机只读恢复 `NOT RUN`）。
+Phase 1E 已合并限定合成安全加固、普通 Agent 凭据签发对账及依赖维护。Windows 已分别完成[无模型 MCP 受控试用](docs/phase-1e-controlled-real-trial.md)、[Antigravity App 原生真实试用](docs/phase-1e-native-real-trial.md)、[Codex App 合成预检](docs/phase-1e-codex-native-precheck.md)、`1f023c1` 上首次 **Codex 写入 → Antigravity 只读恢复**的单向原生真实交接（反方向未执行，[脱敏报告](docs/phase-1e-cross-vendor-handoff.md)）、同一私有 NTFS 持久化库的[跨启动与 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)（合成数据、正常停机）、`91acc0d` 上[首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（写入阶段保留 `PASS WITH PROCEDURAL DEVIATION`，记录 Turbo 审批偏离），以及 `d9c92b5` 上对同一保留真实库的[跨停机只读恢复](docs/phase-1e-real-db-readonly-recovery.md)（全程 `Request Review` 逐次审批、业务记录零变更，限定范围 PASS，不覆盖首次写入偏离）。
 
-整体 Phase 1D/1E 仍为 **PARTIAL**。异常断电恢复、Linux/macOS 真实试用、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。实际受管恢复按决策 A 保持关闭。[Phase 1E 阶段记录](docs/phase-1e.md)
+整体 Phase 1D/1E 仍为 **PARTIAL**。异常断电恢复、Linux/macOS 真实试用、开放真实写入、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。实际受管恢复按决策 A 保持关闭。[Phase 1E 阶段记录](docs/phase-1e.md)
 
 - [Phase 1C.3 独立终审](docs/phase-1c3-final-review.md) · [主线合并收尾](docs/phase-1c3.md#主线合并收尾)
 - [Phase 1C.2 记忆事务](docs/phase-1c2.md) · [Claude 独立审查原件](docs/phase-1c2-review.md) · [Phase 1C.1 项目身份与授权](docs/phase-1c1.md) · [1C.1 独立复核](docs/phase-1c1-review.md)
