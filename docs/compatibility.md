@@ -128,11 +128,11 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 | Windows x86_64 · Antigravity App `2.39.0`（`agy` `1.5.25`）· 同日原位重启（`37.02s`）与跨日隔夜只读补验（`26.46h`） | 限定范围 PASS（合成数据、正常停机）。复用 `d968b36` 构建的固定二进制（SHA-256 `388a3293...`，Stage 1/2 对应 `1f023c1`，Stage 3 对应 `main` @ `a2b717c`）与同一受保护私有 NTFS 持久化目录，经外部 PowerShell 顺序运行三代不同实例（`boot_seq = 1, 2, 3`）。验证旧凭据持续被拒、新独立插件/服务键（`mnem-pr`/`mem-pr`、`mnem-po`/`mem-po`）与新短期 `os-keyring` 只读凭据（`< 780s`）盲读恢复 2/2 合成记录精确一致、只读零业务写入、4/4 凭据槽 `CredReadW = 1168` 与 0 残留进程。Stage 3 再次复现 `HOST-AGY-APP-239-MCP-01` 移除工作区后空闲 stdio 桥残留并已精确释放。[持久化验证报告](phase-1e-persistence-verification.md) |
 | 异常断电/崩溃后持久化恢复、正式受管恢复（决策 A）、Linux/macOS 真机持久化 | 本轮 NOT RUN / 关闭，不由正常停机合成只读补验外推。 |
 
-## Phase 1E · Windows 首次有限真实自举（2026-12-11）
+## Phase 1E · Windows 首次有限真实自举与跨停机只读恢复（2026-12-11）
 
 | 场景与环境 | 结果和证据 |
 | --- | --- |
-| Windows x86_64 · Antigravity App `2.39.0`（`agy` `1.5.25`）· 全新私有 NTFS 真实库写入与清场 | **`PASS WITH PROCEDURAL DEVIATION`**。`main` @ `91acc0d`（复用 `d968b36` 固定二进制 SHA-256 `388a3293...`），新建受保护持久化真实库并登记正式仓库工作区，经外部 PowerShell 托管 Daemon（~5.9 分钟）写入 1 条经负责人预审的非敏感项目基线记忆（`2,093 B`）与 1 个手动 checkpoint（`1,126 B`）。独立只读回读与停机后 `immutable` 校验确认 SHA-256 逐字节一致、中文 FTS5 命中准确、3/3 凭据槽 `CredReadW = 1168` 与 0 残留进程（再次释放 `HOST-AGY-APP-239-MCP-01` 空闲测试桥）。**明确记录的流程偏离**：写入会话实际运行于 Turbo 而非原定 `Request Review`，不按完全符合逐次人工审批记账。[自举报告](phase-1e-limited-bootstrap.md) |
-| 从该保留真实库执行跨停机后新会话只读恢复 | **`NOT RUN`**，留待下次实际开发任务时由负责人单独授权执行。 |
+| Windows x86_64 · Antigravity App `2.39.0`（`agy` `1.5.25`）· 全新私有 NTFS 真实库写入与清场 | **`PASS WITH PROCEDURAL DEVIATION`**（历史写入结论原样保留）。`main` @ `91acc0d`（复用 `d968b36` 固定二进制 SHA-256 `388a3293...`），新建受保护持久化真实库并登记正式仓库工作区，经外部 PowerShell 托管 Daemon（~5.9 分钟）写入 1 条经负责人预审的非敏感项目基线记忆（`2,093 B`）与 1 个手动 checkpoint（`1,126 B`）。独立只读回读与停机后 `immutable` 校验确认 SHA-256 逐字节一致、中文 FTS5 命中准确、3/3 凭据槽 `CredReadW = 1168` 与 0 残留进程（再次释放 `HOST-AGY-APP-239-MCP-01` 空闲测试桥）。**明确记录的流程偏离**：写入会话实际运行于 Turbo 而非原定 `Request Review`，不按完全符合逐次人工审批记账。[自举报告](phase-1e-limited-bootstrap.md) |
+| Windows x86_64 · Antigravity App `2.39.0`（`agy` `1.5.25`）· 保留真实库跨停机新会话只读恢复（`29m 27.88s` 间隔） | **限定范围 `PASS`**（不覆盖首次写入偏离，不扩大至写入或异常断电场景）。`main` @ `d9c92b5`（复用同二进制），正常停机后原位复用保留真实库（`boot_seq = 2`，总运行 `9m 10.68s`），独立短期只读凭据（`< 780s`）与隔离插件 `mnem-bsr` / `mem-bsr`（`agy plugin validate --strict --json` 通过），全新会话**全程 `Request Review` 逐次审批**完成盲读（0 写入、0 本地仓库读取；未授权 UUID 返回 `HTTP 403`）。停机后 `immutable` 校验确认业务表与 2 条记录 SHA-256 100% 不变（仅生命周期与身份审计元数据正常更新）、Win32 `CredEnumerateW = 0 (1168)`、再次精确释放 `HOST-AGY-APP-239-MCP-01` 残留空闲只读桥后 `0` 存活进程。实证暴露纯 MCP 缺少 `project_id` 发现机制（已登记为 `REQ-CAND-04` 后续集成设计候选）。[只读恢复报告](phase-1e-real-db-readonly-recovery.md) |
 
-整体 Phase 1D/1E 仍为 PARTIAL。正式自举、长期无人值守、异常断电与受管恢复（决策 A 关闭）及 Phase 2 维持原有门禁。
+整体 Phase 1D/1E 仍为 PARTIAL。开放真实写入、正式自举、长期无人值守、异常断电与受管恢复（决策 A 关闭）及 Phase 2 维持原有门禁。
