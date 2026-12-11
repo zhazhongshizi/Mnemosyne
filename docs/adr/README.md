@@ -11,3 +11,5 @@
 | [005 客户端能力](005-adapters.md) | **accepted** | MCP/Plugin/Hooks/ACP 独立职责、外围适配器严禁入核或直连 DB、实测版本能力矩阵、未验证能力保持 `unknown`、Hook 缺失时降级 Skill/手动 MCP/CLI、程序化调度留待 Phase 4 |
 | [006 通信与凭据安全](006-security.md) | **accepted** | 本地受认证 HTTP + `mnemosyne mcp` `stdio` 薄桥、OS 安全凭据存储与无桌面 Linux `0700`/`0600` 分级安全回退（禁静默明文降级）、WSL2 Interop 跨边界策略 |
 | [007 工程规范与治理](007-release.md) | **accepted** | `MIT OR Apache-2.0` 双许可、Rust Edition 2024 / `1.96.0`、MSRV 实测原则、`cargo-audit` + `cargo-deny` 审计、GitHub Actions 全量 40 位 Commit SHA 锁定 |
+
+Phase 1E 候选：[ADR-009 项目写入保护与短期许可证](009-project-write-permits.md)，状态 **Proposed**。
