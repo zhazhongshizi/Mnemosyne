@@ -43,7 +43,7 @@ async fn agent_issuance_upgrade_and_budget_do_not_lose_unresolved_selectors() {
             .await
             .unwrap()
             .applied_versions,
-        [12],
+        [12, 13],
     );
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     let plan = |credential| AgentIssuancePlan {

@@ -79,7 +79,9 @@ impl DaemonMcpHandler {
         self.project_access(args, &ctx, Scope::Read).await
     }
 
-    #[tool(description = "Check project write scope without changing project or memory data.")]
+    #[tool(
+        description = "Check project write scope without changing project data. A protected project also requires an active write permit to commit."
+    )]
     async fn project_check_write(
         &self,
         Parameters(args): Parameters<ProjectArgs>,
@@ -290,8 +292,41 @@ fn memory_response<T: serde::Serialize>(
     Ok(result)
 }
 
+fn guard_error(
+    code: i32,
+    reason: &'static str,
+    counter: &std::sync::atomic::AtomicU64,
+) -> ErrorData {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = counter.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)));
+    ErrorData::new(ErrorCode(code), reason, Some(json!({"reason":reason})))
+}
+
 fn memory_error(auth: &McpAuth, error: StorageError) -> ErrorData {
+    use std::sync::atomic::AtomicU64;
+    static PERMIT_DENIALS: AtomicU64 = AtomicU64::new(0);
+    static OPERATION_DENIALS: AtomicU64 = AtomicU64::new(0);
+    static BUDGET_DENIALS: AtomicU64 = AtomicU64::new(0);
     match error {
+        StorageError::WritePermitRequired => {
+            guard_error(-32001, "write_permit_required", &PERMIT_DENIALS)
+        }
+        StorageError::WriteOperationDenied => {
+            guard_error(-32001, "write_operation_denied", &OPERATION_DENIALS)
+        }
+        StorageError::WriteBudgetExceeded => {
+            guard_error(-32029, "write_budget_exceeded", &BUDGET_DENIALS)
+        }
+        StorageError::ClockUnavailable => ErrorData::new(
+            ErrorCode(-32008),
+            "UNAVAILABLE: trusted time unavailable",
+            Some(json!({"reason":"clock_unavailable"})),
+        ),
+        StorageError::CommitOutcomeUnknown => ErrorData::new(
+            ErrorCode(-32008),
+            "UNAVAILABLE: outcome unknown; reconcile before retrying",
+            Some(json!({"reason":"outcome_unknown"})),
+        ),
         StorageError::Unauthenticated => {
             auth.reject(StatusCode::UNAUTHORIZED);
             ErrorData::new(

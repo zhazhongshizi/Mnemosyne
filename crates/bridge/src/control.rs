@@ -7,7 +7,7 @@ use mnemosyne_platform::{
 };
 use mnemosyne_protocol::{
     ControlAckResponse, DaemonStatusPayload, EndpointMetadata, ErrorCode, ErrorEnvelope,
-    RotateTokenResponse, identity::AdminIdentityRequest,
+    RotateTokenResponse, check_version_compatibility, identity::AdminIdentityRequest,
 };
 
 use crate::http_client::{LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once};
@@ -24,6 +24,7 @@ pub enum BridgeError {
     Unreachable(String),
     PostSendFailure(String),
     InvalidResponse(String),
+    OutcomeUnknown(String),
 }
 
 impl BridgeError {
@@ -31,7 +32,9 @@ impl BridgeError {
         match self {
             Self::Platform(p) => p.code(),
             Self::HttpStatus { code, .. } => *code,
-            Self::Unreachable(_) | Self::PostSendFailure(_) => ErrorCode::Unavailable,
+            Self::Unreachable(_) | Self::PostSendFailure(_) | Self::OutcomeUnknown(_) => {
+                ErrorCode::Unavailable
+            }
             Self::InvalidResponse(_) => ErrorCode::Internal,
         }
     }
@@ -49,6 +52,7 @@ impl fmt::Display for BridgeError {
             Self::Unreachable(msg) => write!(f, "daemon unreachable: {msg}"),
             Self::PostSendFailure(msg) => write!(f, "daemon connection interrupted: {msg}"),
             Self::InvalidResponse(msg) => write!(f, "invalid daemon response: {msg}"),
+            Self::OutcomeUnknown(hint) => write!(f, "outcome_unknown: {hint}"),
         }
     }
 }
@@ -95,9 +99,27 @@ impl ControlClient {
         suffix: &str,
         body: Option<Bytes>,
     ) -> Result<(EndpointMetadata, T), BridgeError> {
+        self.call_control_for_instance(method, suffix, body, None)
+            .await
+    }
+
+    async fn call_control_for_instance<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        suffix: &str,
+        body: Option<Bytes>,
+        required_instance: Option<uuid::Uuid>,
+    ) -> Result<(EndpointMetadata, T), BridgeError> {
         let mut reloaded_once = false;
         loop {
             let endpoint = self.discover_endpoint()?;
+            if required_instance.is_some_and(|id| id != endpoint.instance_id) {
+                return Err(BridgeError::HttpStatus {
+                    status: 409,
+                    code: ErrorCode::Conflict,
+                    message: "daemon changed after capability check; recheck status".into(),
+                });
+            }
             if endpoint.credential_revoked {
                 return Err(PlatformError::CredentialNotFound(
                     "daemon credential is revoked".to_owned(),
@@ -200,9 +222,76 @@ impl ControlClient {
     ) -> Result<serde_json::Value, BridgeError> {
         let body = serde_json::to_vec(request)
             .map_err(|_| BridgeError::InvalidResponse("invalid identity request".to_owned()))?;
-        let (_, response) = self
-            .call_control(Method::POST, "/identity", Some(Bytes::from(body)))
-            .await?;
-        Ok(response)
+        let reconciliation = match request {
+            AdminIdentityRequest::EnableProjectWriteProtection { project_id, .. } => Some(format!(
+                "query project-write-protection-status {}",
+                project_id.0
+            )),
+            AdminIdentityRequest::IssueProjectWritePermit { permit } => Some(format!(
+                "query project-write-protection-status {} --issue-request-id {}",
+                permit.project_id.0, permit.issue_request_id
+            )),
+            AdminIdentityRequest::RevokeProjectWritePermit {
+                project_id,
+                permit_id,
+            } => Some(format!(
+                "query project-write-protection-status {} --permit-id {}",
+                project_id.0, permit_id
+            )),
+            _ => None,
+        };
+        let requires_capability = reconciliation.is_some()
+            || matches!(
+                request,
+                AdminIdentityRequest::ProjectWriteProtectionStatus { .. }
+                    | AdminIdentityRequest::ProtectedWriteOutcome { .. }
+            );
+        let required_instance = if requires_capability {
+            let (endpoint, status) = self.status().await?;
+            let supported = check_version_compatibility(&status.control_protocol_version)
+                .is_ok_and(|version| version.peer_minor >= 4);
+            if !supported
+                || !status.capabilities.project_write_permits_v1
+                || endpoint.instance_id != status.instance_id
+                || endpoint.control_protocol_version != status.control_protocol_version
+            {
+                return Err(BridgeError::HttpStatus {
+                    status: 501,
+                    code: ErrorCode::Unsupported,
+                    message: "daemon does not confirm project_write_permits_v1".into(),
+                });
+            }
+            Some(endpoint.instance_id)
+        } else {
+            None
+        };
+        match self
+            .call_control_for_instance(
+                Method::POST,
+                "/identity",
+                Some(Bytes::from(body)),
+                required_instance,
+            )
+            .await
+        {
+            Ok((_, response)) => Ok(response),
+            Err(err) => {
+                let may_have_committed = matches!(
+                    &err,
+                    BridgeError::PostSendFailure(_)
+                        | BridgeError::InvalidResponse(_)
+                        | BridgeError::HttpStatus {
+                            status: 408 | 500..=599,
+                            ..
+                        }
+                );
+                if let Some(hint) = reconciliation
+                    && may_have_committed
+                {
+                    return Err(BridgeError::OutcomeUnknown(hint));
+                }
+                Err(err)
+            }
+        }
     }
 }

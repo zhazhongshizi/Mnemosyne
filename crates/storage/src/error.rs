@@ -13,6 +13,10 @@ pub enum StorageError {
     NotFound,
     Unauthenticated,
     ClockUnavailable,
+    WritePermitRequired,
+    WriteOperationDenied,
+    WriteBudgetExceeded,
+    CommitOutcomeUnknown,
     Forbidden,
     RevisionConflict {
         current_revision: Revision,
@@ -64,15 +68,18 @@ impl StorageError {
             Self::InvalidArgument(_) => "INVALID_ARGUMENT",
             Self::NotFound => "NOT_FOUND",
             Self::Unauthenticated => "UNAUTHENTICATED",
-            Self::Forbidden => "FORBIDDEN",
+            Self::Forbidden | Self::WritePermitRequired | Self::WriteOperationDenied => "FORBIDDEN",
             Self::RevisionConflict { .. } => "CONFLICT",
             Self::DatabaseAlreadyOwned(_) | Self::ConstraintViolation(_) | Self::Conflict(_) => {
                 "CONFLICT"
             }
-            Self::Backpressure { .. } | Self::ProjectRevisionCapacity { .. } => "RATE_LIMITED",
+            Self::Backpressure { .. }
+            | Self::ProjectRevisionCapacity { .. }
+            | Self::WriteBudgetExceeded => "RATE_LIMITED",
             Self::QueueTimeout { .. }
             | Self::ExecutionTimeout { .. }
             | Self::ClockUnavailable
+            | Self::CommitOutcomeUnknown
             | Self::WorkerClosed
             | Self::CheckpointIncomplete(_)
             | Self::Busy(_) => "UNAVAILABLE",
@@ -125,6 +132,10 @@ impl fmt::Display for StorageError {
                 "trusted local time unavailable; check the host clock before reconciliation"
             ),
             Self::Forbidden => write!(f, "project scope denied"),
+            Self::WritePermitRequired => write!(f, "active write permit required"),
+            Self::WriteOperationDenied => write!(f, "operation is outside the write permit"),
+            Self::WriteBudgetExceeded => write!(f, "write permit budget exceeded"),
+            Self::CommitOutcomeUnknown => write!(f, "commit outcome unknown; reconcile read-only"),
             Self::RevisionConflict { current_revision } => {
                 write!(f, "revision conflict (current revision {current_revision})")
             }

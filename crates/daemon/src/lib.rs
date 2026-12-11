@@ -162,6 +162,7 @@ impl SharedDaemonState {
                 schema_version: health.user_version,
             },
             capabilities: PhaseCapabilities {
+                project_write_permits_v1: true,
                 singleton_daemon: true,
                 streamable_http_mcp: true,
                 stdio_bridge: true,
@@ -603,6 +604,8 @@ impl RunningDaemon {
         // Step 3: Initialize sole-owner SQLite StorageWorker and record lifecycle boot entry.
         let mut storage_cfg = StorageConfig::new(&paths.db_file);
         storage_cfg.queue_capacity = config.storage_queue_capacity;
+        storage_cfg.durable_wal = true;
+        storage_cfg.instance_id = Some(instance_id);
         let (storage_worker, sqlite_caps) =
             StorageWorker::open_with_guard(storage_cfg, lock.clone())?;
         let storage_handle = storage_worker.handle();

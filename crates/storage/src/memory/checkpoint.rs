@@ -1,5 +1,5 @@
 use mnemosyne_protocol::memory::{CheckpointReference, CheckpointSummary, WriteCheckpoint};
-use serde_json::json;
+use serde::Serialize;
 
 use super::*;
 
@@ -7,13 +7,20 @@ const MAX_REFERENCES: usize = 8;
 const MAX_LINES: usize = 6;
 
 pub(super) fn content(request: &WriteCheckpoint) -> Result<MemoryContent, StorageError> {
-    let body = json!({
-        "completed": request.completed,
-        "remaining": request.remaining,
-        "blockers": request.blockers,
-        "git_sha": request.git_sha,
+    #[derive(Serialize)]
+    struct Body<'a> {
+        blockers: &'a [String],
+        completed: &'a [String],
+        git_sha: Option<&'a str>,
+        remaining: &'a [String],
+    }
+    let body = serde_json::to_string(&Body {
+        blockers: &request.blockers,
+        completed: &request.completed,
+        git_sha: request.git_sha.as_deref(),
+        remaining: &request.remaining,
     })
-    .to_string();
+    .map_err(|_| invalid("invalid checkpoint body"))?;
     check_text(&body, MAX_BODY_BYTES, true)?;
     Ok(MemoryContent {
         title: request.title.clone(),
@@ -63,6 +70,7 @@ pub(super) fn save(
     tx: &Transaction<'_>,
     grant: &AgentProject,
     request: WriteCheckpoint,
+    content: MemoryContent,
     now: i64,
 ) -> Result<MemoryReceipt, StorageError> {
     let project = grant.project.project_id.0.to_string();
@@ -76,7 +84,7 @@ pub(super) fn save(
         "INSERT INTO memories(project_id, memory_id, kind, current_revision) VALUES (?1, ?2, 'working', 1)",
         params![project, memory],
     ).map_err(db)?;
-    write_revision(tx, grant, &receipt, content(&request)?, None, "active")?;
+    write_revision(tx, grant, &receipt, content, None, "active")?;
     tx.execute(
         "INSERT INTO memory_checkpoints(project_id, memory_id) VALUES (?1, ?2)",
         params![project, memory],

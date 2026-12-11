@@ -27,6 +27,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "support/write_guard.rs"]
+mod write_guard;
+
 fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mnemosyne"))
 }

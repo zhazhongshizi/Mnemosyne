@@ -14,8 +14,8 @@ use crate::{StorageError, StorageHandle, migration::now_unix_ms};
 
 #[derive(Clone, Copy)]
 pub struct AuthenticatedAgent {
-    principal_id: PrincipalId,
-    credential_id: CredentialId,
+    pub(crate) principal_id: PrincipalId,
+    pub(crate) credential_id: CredentialId,
 }
 
 pub enum ProjectAccess {
@@ -422,11 +422,26 @@ impl StorageHandle {
                 if !exists {
                     return Err(StorageError::NotFound);
                 }
+                let existing = tx.query_row(
+                    "SELECT session_id, scope FROM identity_project_grants WHERE principal_id=?1 AND project_id=?2",
+                    params![principal_text, project_text],
+                    |row| Ok((SessionId(id(row, 0)?), row.get::<_, String>(1)?)),
+                ).optional().map_err(db)?;
+                if let Some((session, current)) = &existing
+                    && current == scope.as_str()
+                {
+                    return Ok(Some(*session));
+                }
+                let version = tx.query_row(
+                    "UPDATE identity_grant_version SET allocated=allocated+1
+                     WHERE singleton=1 AND allocated<9007199254740991 RETURNING allocated",
+                    [], |row| row.get::<_, i64>(0),
+                ).optional().map_err(db)?.ok_or_else(|| StorageError::Conflict("grant version exhausted".into()))?;
                 let changed = tx.execute(
-                    "INSERT INTO identity_project_grants VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(principal_id, project_id) DO UPDATE SET scope = excluded.scope
-                     WHERE scope <> excluded.scope",
-                    params![principal_text, project_text, scope.as_str(), Uuid::new_v4().to_string()],
+                    "INSERT INTO identity_project_grants(principal_id,project_id,scope,session_id,auth_version)
+                     VALUES (?1,?2,?3,?4,?5)
+                     ON CONFLICT(principal_id,project_id) DO UPDATE SET scope=excluded.scope, auth_version=excluded.auth_version",
+                    params![principal_text, project_text, scope.as_str(), Uuid::new_v4().to_string(), version],
                 ).map_err(db)?;
                 if changed != 0 {
                     let action = match scope { Scope::Read => "grant_read", Scope::Write => "grant_write" };

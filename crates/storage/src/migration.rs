@@ -94,6 +94,11 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
         name: "add_agent_credential_issuance_reconciliation",
         sql: include_str!("agent_issuance_v12.sql"),
     },
+    Migration {
+        version: 13,
+        name: "add_project_write_permits",
+        sql: include_str!("write_guard_v13.sql"),
+    },
 ];
 
 /// Minimal Phase 1A validation schema exercising foreign keys, revisions, idempotency, and FTS5.

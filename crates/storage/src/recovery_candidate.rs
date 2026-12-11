@@ -419,7 +419,7 @@ CREATE TABLE offline_recovery_candidate (fault INT);"
         apply_migrations(&mut conn, DAEMON_BOOTSTRAP_MIGRATIONS)
             .unwrap()
             .applied_versions,
-        [11, 12]
+        [11, 12, 13]
     );
     assert_eq!(status(&conn, Uuid::new_v4()).unwrap(), None);
 }

@@ -32,7 +32,7 @@ async fn daemon_v2_upgrade_preserves_ledger_and_identity_writes_are_atomic() {
     assert_eq!(migration.initial_version, 2);
     assert_eq!(
         migration.applied_versions,
-        [3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     );
     let admin = storage.initialize_admin_principal().await.unwrap();
     assert_eq!(admin, storage.initialize_admin_principal().await.unwrap());

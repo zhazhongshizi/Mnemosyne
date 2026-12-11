@@ -292,10 +292,15 @@ async fn run(cli: Cli) -> ExitCode {
                     return exit_code_for_platform(&err);
                 }
             };
-            match ControlClient::new(paths, policy)
-                .identity(&action.into())
-                .await
+            let request = match mnemosyne_protocol::identity::AdminIdentityRequest::try_from(action)
             {
+                Ok(request) => request,
+                Err(message) => {
+                    eprintln!("mnemosyne identity: {message}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match ControlClient::new(paths, policy).identity(&request).await {
                 Ok(result) => {
                     print_output(cli.json, &result, &result.to_string());
                     ExitCode::SUCCESS

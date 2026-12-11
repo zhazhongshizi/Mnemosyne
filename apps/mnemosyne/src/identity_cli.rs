@@ -1,3 +1,5 @@
+use std::io::Read;
+
 use clap::{Args, Subcommand, ValueEnum};
 use mnemosyne_protocol::identity::{
     AdminIdentityRequest, CredentialId, EvidenceVerification, MemoryId, PrincipalId, ProjectId,
@@ -43,6 +45,33 @@ pub enum ReviewStatus {
 
 #[derive(Debug, Subcommand)]
 pub enum IdentityAction {
+    /// Enable the write-permit gate for this project.
+    EnableProjectWriteProtection {
+        project_id: Uuid,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Read an explicit IssueWritePermit JSON object from standard input.
+    IssueProjectWritePermit,
+    RevokeProjectWritePermit {
+        project_id: Uuid,
+        permit_id: Uuid,
+    },
+    ProjectWriteProtectionStatus {
+        project_id: Uuid,
+        #[arg(long)]
+        principal_id: Option<Uuid>,
+        #[arg(long, conflicts_with = "issue_request_id")]
+        permit_id: Option<Uuid>,
+        #[arg(long)]
+        issue_request_id: Option<Uuid>,
+    },
+    /// Check the original idempotency key supplied on standard input.
+    ProtectedWriteOutcome {
+        project_id: Uuid,
+        principal_id: Uuid,
+        write_operation: String,
+    },
     CreateProject {
         name: String,
     },
@@ -153,9 +182,68 @@ pub enum IdentityAction {
     },
 }
 
-impl From<IdentityAction> for AdminIdentityRequest {
-    fn from(value: IdentityAction) -> Self {
-        match value {
+fn read_control_input(max_bytes: u64) -> Result<String, &'static str> {
+    let mut input = String::new();
+    std::io::stdin()
+        .lock()
+        .take(max_bytes + 1)
+        .read_to_string(&mut input)
+        .map_err(|_| "invalid UTF-8 control input")?;
+    if input.len() as u64 > max_bytes {
+        return Err("control input is too large");
+    }
+    Ok(input)
+}
+
+impl TryFrom<IdentityAction> for AdminIdentityRequest {
+    type Error = &'static str;
+
+    fn try_from(value: IdentityAction) -> Result<Self, Self::Error> {
+        Ok(match value {
+            IdentityAction::EnableProjectWriteProtection {
+                project_id,
+                confirm,
+            } => Self::EnableProjectWriteProtection {
+                project_id: ProjectId(project_id),
+                confirm,
+            },
+            IdentityAction::IssueProjectWritePermit => Self::IssueProjectWritePermit {
+                permit: serde_json::from_str(&read_control_input(8192)?)
+                    .map_err(|_| "invalid write permit JSON")?,
+            },
+            IdentityAction::RevokeProjectWritePermit {
+                project_id,
+                permit_id,
+            } => Self::RevokeProjectWritePermit {
+                project_id: ProjectId(project_id),
+                permit_id,
+            },
+            IdentityAction::ProjectWriteProtectionStatus {
+                project_id,
+                principal_id,
+                permit_id,
+                issue_request_id,
+            } => Self::ProjectWriteProtectionStatus {
+                project_id: ProjectId(project_id),
+                principal_id: principal_id.map(PrincipalId),
+                permit_id,
+                issue_request_id,
+            },
+            IdentityAction::ProtectedWriteOutcome {
+                project_id,
+                principal_id,
+                write_operation,
+            } => Self::ProtectedWriteOutcome {
+                project_id: ProjectId(project_id),
+                principal_id: PrincipalId(principal_id),
+                write_operation: serde_json::from_value(serde_json::Value::String(write_operation))
+                    .map_err(|_| "invalid canonical write operation")?,
+                idempotency_key: read_control_input(
+                    (mnemosyne_protocol::memory::MAX_KEY_BYTES + 2) as u64,
+                )?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned(),
+            },
             IdentityAction::CreateProject { name } => Self::CreateProject { name },
             IdentityAction::GetProject { project_id } => Self::GetProject {
                 project_id: ProjectId(project_id),
@@ -297,6 +385,6 @@ impl From<IdentityAction> for AdminIdentityRequest {
                 project_id: ProjectId(project_id),
                 scope: None,
             },
-        }
+        })
     }
 }

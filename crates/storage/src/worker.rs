@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::{self, JoinHandle, ThreadId},
     time::{Duration, Instant},
@@ -17,11 +17,12 @@ use crate::{
         BackupStats, backup_connection_to_file, backup_readonly_concurrent,
         restore_connection_from_file,
     },
+    clock::PermitDeadline,
     error::StorageError,
     migration::{Migration, MigrationReport, apply_migrations},
     pragma::{
         HealthReport, SqliteCapabilities, WalCheckpointStats, canonical_db_identity,
-        configure_connection, inspect_health, wal_checkpoint_truncate,
+        configure_connection_for_worker, inspect_health, wal_checkpoint_truncate,
     },
 };
 
@@ -57,6 +58,8 @@ impl Drop for DbOwnershipGuard {
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
     pub db_path: PathBuf,
+    pub durable_wal: bool,
+    pub instance_id: Option<uuid::Uuid>,
     pub queue_capacity: usize,
     pub busy_timeout: Duration,
     pub default_queue_timeout: Duration,
@@ -69,6 +72,8 @@ impl StorageConfig {
     pub fn new(db_path: impl Into<PathBuf>) -> Self {
         Self {
             db_path: db_path.into(),
+            durable_wal: false,
+            instance_id: None,
             queue_capacity: 32,
             busy_timeout: Duration::from_secs(5),
             default_queue_timeout: Duration::from_secs(2),
@@ -91,7 +96,10 @@ pub struct RequestOptions {
 }
 
 impl RequestOptions {
-    pub fn immediate_backpressure(queue_timeout: Duration, execution_timeout: Duration) -> Self {
+    pub const fn immediate_backpressure(
+        queue_timeout: Duration,
+        execution_timeout: Duration,
+    ) -> Self {
         Self {
             enqueue_wait: Duration::ZERO,
             queue_timeout,
@@ -106,25 +114,62 @@ enum AbortReason {
     Timeout,
 }
 
+#[repr(u8)]
+enum RequestState {
+    Pending,
+    Cancelled,
+    Committing,
+}
+
+#[derive(Default)]
+struct RequestCancellation(AtomicU8);
+
+impl RequestCancellation {
+    fn cancel(&self) {
+        let _ = self.transition(RequestState::Cancelled);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == RequestState::Cancelled as u8
+    }
+
+    fn is_committing(&self) -> bool {
+        self.0.load(Ordering::Acquire) == RequestState::Committing as u8
+    }
+
+    // Cancellation and acquiring commit ownership race on this single transition.
+    fn transition(&self, state: RequestState) -> bool {
+        self.0
+            .compare_exchange(
+                RequestState::Pending as u8,
+                state as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
 struct ActiveExecution {
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<RequestCancellation>,
     deadline: Instant,
-    in_commit: bool,
     abort_reason: Option<AbortReason>,
 }
 
 struct ExecutionGate {
     slot: Mutex<Option<ActiveExecution>>,
+    poisoned: AtomicBool,
 }
 
 impl ExecutionGate {
     fn new() -> Self {
         Self {
             slot: Mutex::new(None),
+            poisoned: AtomicBool::new(false),
         }
     }
 
-    fn activate(&self, cancelled: Arc<AtomicBool>, deadline: Instant) {
+    fn activate(&self, cancelled: Arc<RequestCancellation>, deadline: Instant) {
         let mut guard = self
             .slot
             .lock()
@@ -132,7 +177,6 @@ impl ExecutionGate {
         *guard = Some(ActiveExecution {
             cancelled,
             deadline,
-            in_commit: false,
             abort_reason: None,
         });
     }
@@ -146,10 +190,10 @@ impl ExecutionGate {
         let Some(active) = guard.as_mut() else {
             return false;
         };
-        if active.in_commit {
+        if active.cancelled.is_committing() {
             return false;
         }
-        if active.cancelled.load(Ordering::Acquire) {
+        if active.cancelled.is_cancelled() {
             active.abort_reason = Some(AbortReason::Cancelled);
             return true;
         }
@@ -162,24 +206,39 @@ impl ExecutionGate {
 
     /// Transitions atomically into the commit phase so `COMMIT` itself is never mid-interrupted,
     /// or returns the pre-commit abort reason if cancellation/timeout already occurred.
-    fn try_enter_commit(&self) -> Result<(), AbortReason> {
+    fn try_enter_commit(
+        &self,
+        timeout: Duration,
+        verify: impl FnOnce() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         let mut guard = self
             .slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(active) = guard.as_mut() {
             if let Some(reason) = active.abort_reason {
-                return Err(reason);
+                return Err(match reason {
+                    AbortReason::Cancelled => StorageError::Cancelled,
+                    AbortReason::Timeout => StorageError::ExecutionTimeout { limit: timeout },
+                });
             }
-            if active.cancelled.load(Ordering::Acquire) {
+            if active.cancelled.is_cancelled() {
                 active.abort_reason = Some(AbortReason::Cancelled);
-                return Err(AbortReason::Cancelled);
+                return Err(StorageError::Cancelled);
             }
             if Instant::now() >= active.deadline {
                 active.abort_reason = Some(AbortReason::Timeout);
-                return Err(AbortReason::Timeout);
+                return Err(StorageError::ExecutionTimeout { limit: timeout });
             }
-            active.in_commit = true;
+            verify()?;
+            if Instant::now() >= active.deadline {
+                active.abort_reason = Some(AbortReason::Timeout);
+                return Err(StorageError::ExecutionTimeout { limit: timeout });
+            }
+            if !active.cancelled.transition(RequestState::Committing) {
+                active.abort_reason = Some(AbortReason::Cancelled);
+                return Err(StorageError::Cancelled);
+            }
         }
         Ok(())
     }
@@ -197,7 +256,7 @@ struct RequestMeta {
     enqueued_at: Instant,
     queue_deadline: Instant,
     execution_timeout: Duration,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<RequestCancellation>,
 }
 
 type WorkerTask = Box<dyn FnOnce(&mut Connection, &ExecutionGate, RequestMeta) + Send>;
@@ -258,12 +317,12 @@ impl Drop for WorkerExit {
 }
 
 struct CancelOnDrop {
-    flag: Arc<AtomicBool>,
+    flag: Arc<RequestCancellation>,
     armed: bool,
 }
 
 impl CancelOnDrop {
-    fn new(flag: Arc<AtomicBool>) -> Self {
+    fn new(flag: Arc<RequestCancellation>) -> Self {
         Self { flag, armed: true }
     }
 
@@ -275,7 +334,7 @@ impl CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.flag.store(true, Ordering::Release);
+            self.flag.cancel();
         }
     }
 }
@@ -284,6 +343,7 @@ impl Drop for CancelOnDrop {
 #[derive(Clone)]
 pub struct StorageHandle {
     pub(crate) security_clock: Arc<crate::clock::SecurityClock>,
+    pub(crate) instance_id: uuid::Uuid,
     admission: Arc<Admission>,
     db_path: PathBuf,
     canonical_path: PathBuf,
@@ -357,6 +417,7 @@ impl StorageWorker {
         let busy_timeout = config.busy_timeout;
         let autocheckpoint = config.wal_autocheckpoint_pages;
         let progress_ops = config.progress_handler_ops;
+        let durable_wal = config.durable_wal;
 
         let join_handle = thread::Builder::new()
             .name("mnemosyne-sqlite-worker".to_owned())
@@ -366,7 +427,7 @@ impl StorageWorker {
                 let _exit = WorkerExit(worker_admission.clone());
                 let init_outcome = (|| -> Result<(Connection, Arc<ExecutionGate>, SqliteCapabilities), StorageError> {
                     let mut conn = Connection::open(&open_path).map_err(StorageError::from_rusqlite)?;
-                    let caps = configure_connection(&conn, busy_timeout, autocheckpoint)?;
+                    let caps = configure_connection_for_worker(&conn, busy_timeout, autocheckpoint, durable_wal)?;
                     let gate = Arc::new(ExecutionGate::new());
                     let handler_gate = Arc::clone(&gate);
                     conn.progress_handler(
@@ -393,7 +454,7 @@ impl StorageWorker {
                     drop(slot);
                     let WorkerCommand { meta, is_closed, on_pre_abort, task } = command;
                     let now = Instant::now();
-                    if meta.cancelled.load(Ordering::Acquire) || is_closed() {
+                    if meta.cancelled.is_cancelled() || is_closed() {
                         on_pre_abort(StorageError::Cancelled);
                     } else if now >= meta.queue_deadline {
                         on_pre_abort(StorageError::QueueTimeout {
@@ -401,6 +462,9 @@ impl StorageWorker {
                         });
                     } else {
                         task(&mut conn, &gate, meta);
+                        if gate.poisoned.load(Ordering::Acquire) {
+                            return Err(StorageError::CommitOutcomeUnknown);
+                        }
                     }
                 }
 
@@ -437,6 +501,7 @@ impl StorageWorker {
 
         let handle = StorageHandle {
             security_clock: Arc::new(crate::clock::SecurityClock::new(clock)),
+            instance_id: config.instance_id.unwrap_or_else(uuid::Uuid::new_v4),
             admission,
             db_path: config.db_path,
             canonical_path,
@@ -541,7 +606,7 @@ impl StorageHandle {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
     {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(RequestCancellation::default());
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
         let now = Instant::now();
         let meta = RequestMeta {
@@ -672,6 +737,42 @@ impl StorageHandle {
         F: FnOnce(&Transaction<'_>, i64) -> Result<T, StorageError> + Send + 'static,
     {
         let clock = self.security_clock.clone();
+        self.write_tx_after_preflight(
+            options,
+            move |conn| clock.observe(conn),
+            move |tx, now, _| f(tx, now),
+            observer,
+        )
+        .await
+    }
+
+    pub(crate) async fn write_with_permit_check<T, F>(
+        &self,
+        options: RequestOptions,
+        f: F,
+    ) -> Result<T, StorageError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, i64, &mut Option<PermitDeadline>) -> Result<T, StorageError>
+            + Send
+            + 'static,
+    {
+        self.write_permit_transaction(options, f, None).await
+    }
+
+    pub(crate) async fn write_permit_transaction<T, F>(
+        &self,
+        options: RequestOptions,
+        f: F,
+        observer: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<T, StorageError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, i64, &mut Option<PermitDeadline>) -> Result<T, StorageError>
+            + Send
+            + 'static,
+    {
+        let clock = self.security_clock.clone();
         self.write_tx_after_preflight(options, move |conn| clock.observe(conn), f, observer)
             .await
     }
@@ -686,7 +787,7 @@ impl StorageHandle {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T, StorageError> + Send + 'static,
     {
-        self.write_tx_after_preflight(options, |_| Ok(()), move |tx, ()| f(tx), after_commit)
+        self.write_tx_after_preflight(options, |_| Ok(()), move |tx, (), _| f(tx), after_commit)
             .await
     }
 
@@ -700,9 +801,12 @@ impl StorageHandle {
     where
         T: Send + 'static,
         P: FnOnce(&Connection) -> Result<C, StorageError> + Send + 'static,
-        F: FnOnce(&Transaction<'_>, C) -> Result<T, StorageError> + Send + 'static,
+        F: FnOnce(&Transaction<'_>, C, &mut Option<PermitDeadline>) -> Result<T, StorageError>
+            + Send
+            + 'static,
     {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let clock = self.security_clock.clone();
+        let cancelled = Arc::new(RequestCancellation::default());
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
         let now = Instant::now();
         let meta = RequestMeta {
@@ -767,8 +871,12 @@ impl StorageHandle {
                     }
                 };
 
-                match f(&tx, preflight) {
-                    Ok(val) => match gate.try_enter_commit() {
+                let mut permit_deadline = None;
+                match f(&tx, preflight, &mut permit_deadline) {
+                    Ok(val) => match gate.try_enter_commit(req_meta.execution_timeout, || {
+                        permit_deadline
+                            .map_or(Ok(()), |deadline| clock.check_permit_deadline(deadline))
+                    }) {
                         Ok(()) => {
                             let commit_res = tx.commit();
                             let _ = gate.deactivate();
@@ -787,26 +895,32 @@ impl StorageHandle {
                                     }
                                 }
                                 Err(err) => {
-                                    if !conn.is_autocommit() {
-                                        let _ = conn.execute_batch("ROLLBACK;");
+                                    let clean = conn.is_autocommit()
+                                        || (conn.execute_batch("ROLLBACK;").is_ok()
+                                            && conn.is_autocommit());
+                                    if !clean {
+                                        gate.poisoned.store(true, Ordering::Release);
                                     }
+                                    let error = if clean && permit_deadline.is_none() {
+                                        StorageError::from_rusqlite(err)
+                                    } else {
+                                        StorageError::CommitOutcomeUnknown
+                                    };
                                     if let Some(reply) =
                                         reply_slot.lock().unwrap_or_else(|p| p.into_inner()).take()
                                     {
-                                        let _ = reply.send(Err(StorageError::from_rusqlite(err)));
+                                        let _ = reply.send(Err(error));
                                     }
                                 }
                             }
                         }
-                        Err(reason) => {
+                        Err(mut err) => {
                             let _ = gate.deactivate();
                             let _ = tx.rollback();
-                            let err = match reason {
-                                AbortReason::Timeout => StorageError::ExecutionTimeout {
-                                    limit: req_meta.execution_timeout,
-                                },
-                                AbortReason::Cancelled => StorageError::Cancelled,
-                            };
+                            if !conn.is_autocommit() {
+                                gate.poisoned.store(true, Ordering::Release);
+                                err = StorageError::CommitOutcomeUnknown;
+                            }
                             if let Some(reply) =
                                 reply_slot.lock().unwrap_or_else(|p| p.into_inner()).take()
                             {
@@ -817,12 +931,17 @@ impl StorageHandle {
                     Err(err) => {
                         let abort = gate.deactivate();
                         let _ = tx.rollback();
-                        let mapped = match abort {
-                            Some(AbortReason::Timeout) => StorageError::ExecutionTimeout {
-                                limit: req_meta.execution_timeout,
-                            },
-                            Some(AbortReason::Cancelled) => StorageError::Cancelled,
-                            None => err,
+                        let mapped = if !conn.is_autocommit() {
+                            gate.poisoned.store(true, Ordering::Release);
+                            StorageError::CommitOutcomeUnknown
+                        } else {
+                            match abort {
+                                Some(AbortReason::Timeout) => StorageError::ExecutionTimeout {
+                                    limit: req_meta.execution_timeout,
+                                },
+                                Some(AbortReason::Cancelled) => StorageError::Cancelled,
+                                None => err,
+                            }
                         };
                         if let Some(reply) =
                             reply_slot.lock().unwrap_or_else(|p| p.into_inner()).take()
@@ -887,7 +1006,7 @@ impl StorageHandle {
         &self,
         migrations: &'static [Migration],
     ) -> Result<MigrationReport, StorageError> {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(RequestCancellation::default());
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
         let now = Instant::now();
         let opts = self.default_options;
@@ -1002,7 +1121,7 @@ impl StorageHandle {
     ) -> Result<HealthReport, StorageError> {
         let src = backup_path.into();
         let dst_canonical = self.canonical_path.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(RequestCancellation::default());
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
         let now = Instant::now();
         let opts = self.default_options;
