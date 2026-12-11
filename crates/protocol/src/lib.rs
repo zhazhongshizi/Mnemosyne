@@ -22,10 +22,11 @@ pub const ENDPOINT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_PROTOCOL_MAJOR: u32 = 1;
 
 /// Current minor version of Mnemosyne's internal control & discovery protocol.
-pub const CONTROL_PROTOCOL_MINOR: u32 = 3;
+pub const CONTROL_PROTOCOL_MINOR: u32 = 4;
+pub mod write_guard;
 
 /// Canonical `"major.minor"` string of Mnemosyne's internal control protocol.
-pub const CONTROL_PROTOCOL_VERSION: &str = "1.3";
+pub const CONTROL_PROTOCOL_VERSION: &str = "1.4";
 
 /// Default MCP Streamable HTTP mount path.
 pub const DEFAULT_MCP_PATH: &str = "/mcp";
@@ -289,9 +290,11 @@ pub struct DaemonStatusPayload {
     pub capabilities: PhaseCapabilities,
 }
 
-/// Capability flags truthfully reporting Phase 1B scope without claiming Phase 1C+ features.
+/// Capabilities exposed by the running daemon. Newly added flags default to false.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseCapabilities {
+    #[serde(default)]
+    pub project_write_permits_v1: bool,
     pub singleton_daemon: bool,
     pub streamable_http_mcp: bool,
     pub stdio_bridge: bool,
@@ -346,9 +349,9 @@ mod tests {
             check_version_compatibility(CONTROL_PROTOCOL_VERSION).expect("local version valid");
         assert!(exact.exact_match);
 
-        let newer_minor = check_version_compatibility("1.4").expect("1.4 compatible");
+        let newer_minor = check_version_compatibility("1.5").expect("1.5 compatible");
         assert_eq!(newer_minor.peer_major, 1);
-        assert_eq!(newer_minor.peer_minor, 4);
+        assert_eq!(newer_minor.peer_minor, 5);
         assert!(!newer_minor.exact_match);
         let older_minor = check_version_compatibility("1.2").expect("1.2 compatible");
         assert_eq!(older_minor.peer_minor, 2);

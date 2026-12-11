@@ -10,6 +10,7 @@ use mnemosyne_protocol::{
         MAX_TAGS, MAX_TITLE_BYTES, MemoryContent, MemoryKind, MemoryPage, MemoryReceipt,
         MemoryRecord, MemorySummary, RevisionPage, RevisionSummary, UpdateMemory, WriteCheckpoint,
     },
+    write_guard::WriteOperation,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
@@ -19,7 +20,9 @@ use uuid::Uuid;
 
 use crate::{
     RequestOptions, StorageError, StorageHandle,
+    clock::{PermitDeadline, SecurityClock},
     identity::{AuthenticatedAgent, ProjectAccess, id, project_access},
+    write_guard::{self, WriteKey},
 };
 
 const MEMORY_OPTIONS: RequestOptions = RequestOptions {
@@ -34,6 +37,7 @@ const INITIAL_REVISION: Revision = Revision::MIN;
 // Leave data-reducing transitions and admin maintenance eligible at capacity.
 const PROJECT_REVISION_LIMIT: u32 = 8192;
 
+mod billing;
 mod checkpoint;
 mod evidence;
 mod purge;
@@ -50,11 +54,11 @@ enum Transition {
 }
 
 impl Transition {
-    fn operation(self) -> &'static str {
+    fn operation(self) -> WriteOperation {
         match self {
-            Self::Archive => "memory_archive",
-            Self::Delete => "memory_delete",
-            Self::Reactivate => "memory_reactivate",
+            Self::Archive => WriteOperation::MemoryArchive,
+            Self::Delete => WriteOperation::MemoryDelete,
+            Self::Reactivate => WriteOperation::MemoryReactivate,
         }
     }
 
@@ -85,12 +89,16 @@ enum Mutation {
 }
 
 impl Mutation {
-    fn key(&self) -> (ProjectId, &'static str, &str) {
+    fn key(&self) -> (ProjectId, WriteOperation, &str) {
         match self {
-            Self::Create(request) => (request.project_id, "memory_write", &request.idempotency_key),
+            Self::Create(request) => (
+                request.project_id,
+                WriteOperation::MemoryWrite,
+                &request.idempotency_key,
+            ),
             Self::Update(request) => (
                 request.project_id,
-                "memory_update",
+                WriteOperation::MemoryUpdate,
                 &request.idempotency_key,
             ),
             Self::Transition(action, request) => (
@@ -100,7 +108,7 @@ impl Mutation {
             ),
             Self::Checkpoint(request) => (
                 request.project_id,
-                "session_checkpoint",
+                WriteOperation::SessionCheckpoint,
                 &request.idempotency_key,
             ),
         }
@@ -134,14 +142,7 @@ impl Mutation {
             _ => {}
         }
         let (_, _, key) = self.key();
-        if key.is_empty()
-            || key.len() > MAX_KEY_BYTES
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-        {
-            return Err(invalid("invalid idempotency key"));
-        }
+        validate_idempotency_key(key)?;
         match self {
             Self::Create(request) => {
                 check_text(&request.content.title, MAX_TITLE_BYTES, false)?;
@@ -177,6 +178,18 @@ impl Mutation {
         hash.update(serde_json::to_vec(self).map_err(|_| invalid("invalid memory request"))?);
         Ok(hash.finalize().into())
     }
+}
+
+pub(crate) fn validate_idempotency_key(key: &str) -> Result<(), StorageError> {
+    if key.is_empty()
+        || key.len() > MAX_KEY_BYTES
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    {
+        return Err(invalid("invalid idempotency key"));
+    }
+    Ok(())
 }
 
 fn invalid(message: &str) -> StorageError {
@@ -355,30 +368,79 @@ fn ensure_project_revision_capacity(
     Ok(())
 }
 
+struct WriteAdmission<'a> {
+    clock: &'a SecurityClock,
+    instance: Uuid,
+    commit_check: &'a mut Option<PermitDeadline>,
+}
+
 fn apply_mutation(
     tx: &Transaction<'_>,
     agent: AuthenticatedAgent,
     mutation: Mutation,
     digest: [u8; 32],
     now: i64,
+    admission: WriteAdmission<'_>,
 ) -> Result<MemoryReceipt, StorageError> {
     let (project_id, operation, key) = mutation.key();
     // The authenticated transport identity is never a capability to write. This
     // check runs after BEGIN IMMEDIATE and precedes all resource and replay reads.
     let grant = authorize(tx, agent, project_id, Scope::Write, now)?;
     crate::clock_recovery::check_generation(mutation.generation(), grant.write_generation)?;
+    let permit = write_guard::authorize(
+        tx,
+        admission.clock,
+        admission.instance,
+        project_id,
+        agent,
+        operation,
+    )?;
+    *admission.commit_check = permit.as_ref().map(|permit| permit.deadline);
     let project = project_id.0.to_string();
     let principal = grant.principal_id.0.to_string();
-    crate::replay_guard::block_if_reserved(tx, &project, &principal, operation, key, now)?;
+    let operation_name = operation.as_str();
+    let key = key.to_owned();
+    let write_key = WriteKey {
+        project: &project,
+        principal: &principal,
+        operation: operation_name,
+        raw: &key,
+    };
+    crate::replay_guard::block_if_reserved(tx, &project, &principal, operation_name, &key, now)?;
     let stored = tx.query_row(
-        "SELECT request_digest, memory_id, revision, committed_at_ms FROM memory_write_receipts
-         WHERE project_id = ?1 AND principal_id = ?2 AND operation = ?3 AND idempotency_key = ?4 AND expires_at_ms > ?5",
-        params![project, principal, operation, key, now],
+        "SELECT request_digest, memory_id, revision, committed_at_ms, expires_at_ms, permit_id
+         FROM memory_write_receipts WHERE project_id=?1 AND principal_id=?2 AND operation=?3 AND idempotency_key=?4",
+        params![project, principal, operation_name, key],
         |row| Ok((row.get::<_, [u8; 32]>(0)?, MemoryReceipt {
             memory_id: MemoryId(id(row, 1)?), revision: row_revision(row, 2)?, committed_at_ms: row.get(3)?,
-        })),
+        }, row.get::<_,i64>(4)?, row.get::<_,Option<String>>(5)?)),
     ).optional().map_err(db)?;
-    if let Some((stored_digest, receipt)) = stored {
+    if let Some(permit) = &permit {
+        let evidence = write_key.evidence(tx)?;
+        match (&stored, evidence) {
+            (None, None) => {}
+            (Some((_, receipt, expires, Some(id))), Some(evidence))
+                if id == &permit.id && *expires > now =>
+            {
+                if evidence.permit_id.as_ref() != Some(id)
+                    || evidence.committed_at_ms != Some(receipt.committed_at_ms)
+                    || evidence.charged_bytes.is_none()
+                    || now >= receipt.committed_at_ms.saturating_add(RECEIPT_TTL_MS)
+                {
+                    return Err(StorageError::IntegrityFailure(
+                        "protected write receipt is inconsistent".into(),
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                return Err(StorageError::IntegrityFailure(
+                    "protected write replay marker is missing".into(),
+                ));
+            }
+            _ => return Err(StorageError::Conflict("idempotency key is reserved".into())),
+        }
+    }
+    if let Some((stored_digest, receipt, _, _)) = stored.filter(|stored| stored.2 > now) {
         if !bool::from(stored_digest.ct_eq(&digest)) {
             return Err(StorageError::Conflict(
                 "idempotency key already used for a different request".to_owned(),
@@ -389,8 +451,9 @@ fn apply_mutation(
             _ => "active",
         };
         let valid_state: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE project_id = ?1 AND memory_id = ?2 AND status = ?3)",
-            params![project, receipt.memory_id.0.to_string(), required_state],
+            "SELECT EXISTS(SELECT 1 FROM memories m JOIN memory_revisions r USING(project_id,memory_id)
+             WHERE m.project_id=?1 AND m.memory_id=?2 AND m.status=?3 AND r.revision=?4)",
+            params![project, receipt.memory_id.0.to_string(), required_state, sqlite_revision(receipt.revision)?],
             |row| row.get(0),
         ).map_err(db)?;
         if !valid_state {
@@ -400,10 +463,18 @@ fn apply_mutation(
         }
         return Ok(receipt);
     }
-    let key = key.to_owned();
+    let mut charged = 0;
+    let mut bill = |cost| {
+        if let Some(permit) = &permit {
+            charged = cost;
+            write_guard::charge(tx, permit, operation, charged)?;
+        }
+        Ok::<_, StorageError>(())
+    };
     let receipt = match mutation {
         Mutation::Create(request) => {
             ensure_project_revision_capacity(tx, &project)?;
+            bill(billing::logical_bytes(&request.content, None, 0, false))?;
             let receipt = MemoryReceipt {
                 memory_id: MemoryId(Uuid::new_v4()),
                 revision: INITIAL_REVISION,
@@ -467,6 +538,12 @@ fn apply_mutation(
                 return Err(invalid("memory patch does not change content"));
             }
             ensure_project_revision_capacity(tx, &project)?;
+            bill(billing::logical_bytes(
+                &content,
+                Some(&request.reason),
+                0,
+                true,
+            ))?;
             let receipt = MemoryReceipt {
                 memory_id: request.memory_id,
                 revision,
@@ -491,7 +568,14 @@ fn apply_mutation(
         }
         Mutation::Checkpoint(request) => {
             ensure_project_revision_capacity(tx, &project)?;
-            checkpoint::save(tx, &grant, request, now)?
+            let content = checkpoint::content(&request)?;
+            bill(billing::logical_bytes(
+                &content,
+                None,
+                request.references.len(),
+                false,
+            ))?;
+            checkpoint::save(tx, &grant, request, content, now)?
         }
         Mutation::Transition(action, request) => {
             let record = read_memory(
@@ -520,6 +604,12 @@ fn apply_mutation(
             if matches!(action, Transition::Reactivate) {
                 ensure_project_revision_capacity(tx, &project)?;
             }
+            bill(billing::logical_bytes(
+                &record.content,
+                Some(&request.reason),
+                0,
+                true,
+            ))?;
             let receipt = MemoryReceipt {
                 memory_id: request.memory_id,
                 revision,
@@ -557,12 +647,12 @@ fn apply_mutation(
     tx.execute(
         "INSERT INTO memory_audit_events(project_id, memory_id, revision, actor_id, operation, occurred_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![project, receipt.memory_id.0.to_string(), revision, principal, operation, now],
+        params![project, receipt.memory_id.0.to_string(), revision, principal, operation_name, now],
     ).map_err(db)?;
     tx.execute(
         "DELETE FROM memory_write_receipts WHERE project_id = ?1 AND principal_id = ?2 AND operation = ?3
          AND idempotency_key = ?4 AND expires_at_ms <= ?5",
-        params![project, principal, operation, key, now],
+        params![project, principal, operation_name, key, now],
     ).map_err(db)?;
     tx.execute(
         "DELETE FROM memory_write_receipts WHERE rowid IN
@@ -571,11 +661,15 @@ fn apply_mutation(
     ).map_err(db)?;
     tx.execute(
         "INSERT INTO memory_write_receipts(project_id, principal_id, operation, idempotency_key, request_digest,
-            memory_id, revision, committed_at_ms, expires_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![project, principal, operation, key, digest.as_slice(), receipt.memory_id.0.to_string(),
-            revision, now, now.saturating_add(RECEIPT_TTL_MS)],
+            memory_id, revision, committed_at_ms, expires_at_ms, permit_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![project, principal, operation_name, key, digest.as_slice(), receipt.memory_id.0.to_string(),
+            revision, now, now.saturating_add(RECEIPT_TTL_MS), permit.as_ref().map(|permit| &permit.id)],
     ).map_err(db)?;
+    if let Some(permit) = &permit {
+        write_key.record(tx, permit, charged, now)?;
+        write_guard::cleanup(tx, now, admission.instance)?;
+    }
     Ok(receipt)
 }
 
@@ -629,11 +723,22 @@ impl StorageHandle {
         mut mutation: Mutation,
     ) -> Result<MemoryReceipt, StorageError> {
         let digest = mutation.prepare()?;
-        self.write_at_security_time(
-            MEMORY_OPTIONS,
-            move |tx, now| apply_mutation(tx, agent, mutation, digest, now),
-            None,
-        )
+        let clock = self.security_clock.clone();
+        let instance = self.instance_id;
+        self.write_with_permit_check(MEMORY_OPTIONS, move |tx, now, commit_check| {
+            apply_mutation(
+                tx,
+                agent,
+                mutation,
+                digest,
+                now,
+                WriteAdmission {
+                    clock: &clock,
+                    instance,
+                    commit_check,
+                },
+            )
+        })
         .await
     }
 

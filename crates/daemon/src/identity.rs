@@ -55,6 +55,13 @@ impl McpAuth {
 }
 
 pub(crate) fn storage_error(error: StorageError) -> Response {
+    if error == StorageError::CommitOutcomeUnknown {
+        return json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Unavailable,
+            "outcome_unknown: query the committed state before continuing",
+        );
+    }
     let code = DaemonError::Storage(error).code();
     let (status, message) = match code {
         ErrorCode::InvalidArgument => (StatusCode::BAD_REQUEST, "invalid identity argument"),
@@ -157,6 +164,50 @@ async fn execute_admin(
     let storage = &state.storage_handle;
     let admin = state.admin_principal;
     let response = match request {
+        AdminIdentityRequest::EnableProjectWriteProtection {
+            project_id,
+            confirm,
+        } => {
+            storage
+                .enable_project_write_protection(admin, project_id, confirm)
+                .await?
+        }
+        AdminIdentityRequest::IssueProjectWritePermit { permit } => {
+            storage.issue_project_write_permit(admin, permit).await?
+        }
+        AdminIdentityRequest::RevokeProjectWritePermit {
+            project_id,
+            permit_id,
+        } => {
+            storage
+                .revoke_project_write_permit(admin, project_id, permit_id)
+                .await?
+        }
+        AdminIdentityRequest::ProjectWriteProtectionStatus {
+            project_id,
+            principal_id,
+            permit_id,
+            issue_request_id,
+        } => {
+            storage
+                .project_write_protection_status(
+                    project_id,
+                    principal_id,
+                    permit_id,
+                    issue_request_id,
+                )
+                .await?
+        }
+        AdminIdentityRequest::ProtectedWriteOutcome {
+            project_id,
+            principal_id,
+            write_operation,
+            idempotency_key,
+        } => {
+            storage
+                .protected_write_outcome(project_id, principal_id, write_operation, idempotency_key)
+                .await?
+        }
         AdminIdentityRequest::ReviewMemoryEvidence { review } => {
             json!(storage.review_memory_evidence(admin, review).await?)
         }

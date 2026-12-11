@@ -12,6 +12,10 @@ pub(crate) const RESTART_MAX_GAP: Duration = Duration::from_secs(7 * 24 * 60 * 6
 
 pub(crate) trait ClockSource: Send + Sync + 'static {
     fn read(&self) -> (SystemTime, Duration);
+
+    fn monotonic(&self) -> Duration {
+        self.read().1
+    }
 }
 
 pub(crate) struct SystemClock(Instant);
@@ -26,18 +30,35 @@ impl ClockSource for SystemClock {
     fn read(&self) -> (SystemTime, Duration) {
         (SystemTime::now(), self.0.elapsed())
     }
+
+    fn monotonic(&self) -> Duration {
+        self.0.elapsed()
+    }
 }
 
 pub(crate) struct SecurityClock {
     source: Box<dyn ClockSource>,
-    process_anchor: Mutex<Option<(i64, Duration)>>,
+    process_anchor: Mutex<ClockState>,
+}
+
+#[derive(Default)]
+struct ClockState {
+    anchor: Option<(i64, Duration)>,
+    latest: Option<(i64, Duration)>,
+    permit_fault: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PermitDeadline {
+    pub(crate) wall_ms: i64,
+    pub(crate) monotonic_ms: i64,
 }
 
 impl SecurityClock {
     pub(crate) fn new(source: impl ClockSource) -> Self {
         Self {
             source: Box::new(source),
-            process_anchor: Mutex::new(None),
+            process_anchor: Mutex::new(ClockState::default()),
         }
     }
 
@@ -45,6 +66,14 @@ impl SecurityClock {
     /// observation even when auth is denied, otherwise an observed expiry could
     /// be forgotten by a rollback or restart. This writes no business state.
     pub(crate) fn observe(&self, conn: &Connection) -> Result<i64, StorageError> {
+        let result = self.observe_inner(conn);
+        if result.is_err() {
+            self.latch_permit_fault();
+        }
+        result
+    }
+
+    fn observe_inner(&self, conn: &Connection) -> Result<i64, StorageError> {
         if !conn.is_autocommit() {
             return Err(StorageError::ClockUnavailable);
         }
@@ -54,7 +83,7 @@ impl SecurityClock {
             .process_anchor
             .lock()
             .map_err(|_| StorageError::ClockUnavailable)?;
-        Self::validate(ms, monotonic, floor, *anchor)?;
+        Self::validate(ms, monotonic, floor, anchor.anchor)?;
         if ms != floor {
             let changed = conn
                 .execute(
@@ -66,7 +95,11 @@ impl SecurityClock {
                 return Err(StorageError::ClockUnavailable);
             }
         }
-        anchor.get_or_insert((ms, monotonic));
+        anchor.anchor.get_or_insert((ms, monotonic));
+        anchor.latest = Some((
+            anchor.latest.map_or(ms, |(wall, _)| wall.max(ms)),
+            monotonic,
+        ));
         Ok(ms)
     }
 
@@ -89,11 +122,16 @@ impl SecurityClock {
             .process_anchor
             .lock()
             .map_err(|_| StorageError::ClockUnavailable)?;
-        if floor == 0 || wall <= floor || Self::validate(wall, monotonic, floor, *anchor).is_ok() {
+        if floor == 0
+            || wall <= floor
+            || Self::validate(wall, monotonic, floor, anchor.anchor).is_ok()
+        {
             return Err(StorageError::Conflict(
                 "clock is not blocked on a forward sample".to_owned(),
             ));
         }
+        drop(anchor);
+        self.latch_permit_fault();
         Ok((floor, generation, wall, monotonic))
     }
 
@@ -101,7 +139,91 @@ impl SecurityClock {
         *self
             .process_anchor
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((wall, monotonic));
+            .unwrap_or_else(|e| e.into_inner()) = ClockState {
+            anchor: Some((wall, monotonic)),
+            latest: Some((wall, monotonic)),
+            permit_fault: false,
+        };
+    }
+
+    fn latch_permit_fault(&self) {
+        self.process_anchor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .permit_fault = true;
+    }
+
+    pub(crate) fn permit_fault(&self) -> bool {
+        self.process_anchor
+            .lock()
+            .map_or(true, |state| state.permit_fault)
+    }
+
+    pub(crate) fn deadline_for(
+        &self,
+        now: i64,
+        wall_ms: i64,
+    ) -> Result<PermitDeadline, StorageError> {
+        let state = self
+            .process_anchor
+            .lock()
+            .map_err(|_| StorageError::ClockUnavailable)?;
+        let (_, monotonic) = state
+            .latest
+            .filter(|_| !state.permit_fault)
+            .ok_or(StorageError::ClockUnavailable)?;
+        let monotonic_ms = millis(monotonic)?
+            .checked_add(wall_ms - now)
+            .ok_or(StorageError::ClockUnavailable)?;
+        let deadline = PermitDeadline {
+            wall_ms,
+            monotonic_ms,
+        };
+        drop(state);
+        self.check_permit_deadline(deadline)?;
+        Ok(deadline)
+    }
+
+    // Called inside the commit gate without touching SQLite (which owns the progress callback).
+    pub(crate) fn check_permit_deadline(
+        &self,
+        deadline: PermitDeadline,
+    ) -> Result<(), StorageError> {
+        let sample = self.sample();
+        let mut state = self
+            .process_anchor
+            .lock()
+            .map_err(|_| StorageError::ClockUnavailable)?;
+        if state.permit_fault {
+            return Err(StorageError::ClockUnavailable);
+        }
+        let valid = sample.and_then(|(wall, monotonic)| {
+            let floor = state.latest.map_or(0, |(ms, _)| ms);
+            Self::validate(wall, monotonic, floor, state.anchor)?;
+            Ok((wall, monotonic, millis(monotonic)?))
+        });
+        let (wall, monotonic, mono_ms) = valid.inspect_err(|_| state.permit_fault = true)?;
+        state.latest = Some((wall, monotonic));
+        if wall >= deadline.wall_ms || mono_ms >= deadline.monotonic_ms {
+            return Err(StorageError::WritePermitRequired);
+        }
+        Ok(())
+    }
+
+    /// An upper bound used only to disclose short-lived evidence. An old sample
+    /// cannot prove that a wall-time window is still open after long inactivity.
+    pub(crate) fn monotonic_deadline_reached(&self, deadline_ms: i64) -> bool {
+        millis(self.source.monotonic()).is_ok_and(|now| now >= deadline_ms)
+    }
+
+    pub(crate) fn disclosure_upper_ms(&self) -> Option<i64> {
+        let state = self.process_anchor.lock().ok()?;
+        let (wall, prior_mono) = state.latest.filter(|_| !state.permit_fault)?;
+        let elapsed = self.source.monotonic().checked_sub(prior_mono)?;
+        if elapsed > LIVE_DRIFT_TOLERANCE {
+            return None;
+        }
+        wall.checked_add(millis(elapsed.checked_add(LIVE_DRIFT_TOLERANCE)?).ok()?)
     }
 
     fn sample(&self) -> Result<(i64, Duration), StorageError> {
@@ -143,4 +265,8 @@ impl SecurityClock {
         }
         Ok(())
     }
+}
+
+fn millis(value: Duration) -> Result<i64, StorageError> {
+    i64::try_from(value.as_millis()).map_err(|_| StorageError::ClockUnavailable)
 }

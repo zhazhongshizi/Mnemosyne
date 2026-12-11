@@ -55,6 +55,29 @@ pub struct WslMount {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdminIdentityRequest {
+    EnableProjectWriteProtection {
+        project_id: ProjectId,
+        confirm: bool,
+    },
+    IssueProjectWritePermit {
+        permit: crate::write_guard::IssueWritePermit,
+    },
+    RevokeProjectWritePermit {
+        project_id: ProjectId,
+        permit_id: Uuid,
+    },
+    ProjectWriteProtectionStatus {
+        project_id: ProjectId,
+        principal_id: Option<PrincipalId>,
+        permit_id: Option<Uuid>,
+        issue_request_id: Option<Uuid>,
+    },
+    ProtectedWriteOutcome {
+        project_id: ProjectId,
+        principal_id: PrincipalId,
+        write_operation: crate::write_guard::WriteOperation,
+        idempotency_key: String,
+    },
     CreateProject {
         name: String,
     },

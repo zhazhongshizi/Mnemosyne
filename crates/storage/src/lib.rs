@@ -17,6 +17,7 @@ mod recovery_header;
 mod replay_guard;
 pub mod temp_dir;
 pub mod worker;
+mod write_guard;
 
 pub use backup::BackupStats;
 pub use error::StorageError;

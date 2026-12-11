@@ -101,6 +101,15 @@ pub fn configure_connection(
     busy_timeout: Duration,
     wal_autocheckpoint_pages: u32,
 ) -> Result<SqliteCapabilities, StorageError> {
+    configure_connection_for_worker(conn, busy_timeout, wal_autocheckpoint_pages, false)
+}
+
+pub(crate) fn configure_connection_for_worker(
+    conn: &Connection,
+    busy_timeout: Duration,
+    wal_autocheckpoint_pages: u32,
+    durable_wal: bool,
+) -> Result<SqliteCapabilities, StorageError> {
     conn.busy_timeout(busy_timeout)
         .map_err(StorageError::from_rusqlite)?;
 
@@ -113,8 +122,12 @@ pub fn configure_connection(
         )));
     }
 
-    conn.pragma_update(None, "synchronous", "NORMAL")
-        .map_err(StorageError::from_rusqlite)?;
+    conn.pragma_update(
+        None,
+        "synchronous",
+        if durable_wal { "FULL" } else { "NORMAL" },
+    )
+    .map_err(StorageError::from_rusqlite)?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(StorageError::from_rusqlite)?;
     conn.pragma_update(None, "secure_delete", "ON")
@@ -139,6 +152,11 @@ pub fn configure_connection(
     let synchronous: i64 = conn
         .pragma_query_value(None, "synchronous", |row| row.get(0))
         .map_err(StorageError::from_rusqlite)?;
+    if durable_wal && synchronous != 2 {
+        return Err(StorageError::IntegrityFailure(
+            "SQLite WAL FULL synchronization was not enabled".into(),
+        ));
+    }
     let page_size: i64 = conn
         .pragma_query_value(None, "page_size", |row| row.get(0))
         .map_err(StorageError::from_rusqlite)?;

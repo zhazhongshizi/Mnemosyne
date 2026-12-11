@@ -7,6 +7,9 @@ use mnemosyne_protocol::{CredentialBackendKind, identity::CredentialId, memory::
 use tokio::sync::oneshot;
 
 use super::*;
+
+#[path = "write_guard_tests.rs"]
+mod write_guard_tests;
 use crate::{
     DAEMON_BOOTSTRAP_MIGRATIONS, IsolatedTempDir, Migration, StorageConfig, StorageWorker,
 };
@@ -849,9 +852,23 @@ async fn committed_receipt_survives_response_timeout_cancellation_and_restart() 
     let (committed, notice) = oneshot::channel();
     let (release, waiting) = std::sync::mpsc::channel();
     let agent = f.agent;
+    let (clock_state, instance) = (f.storage.security_clock.clone(), f.storage.instance_id);
     let mut request = Box::pin(f.storage.write_at_security_time(
         MEMORY_OPTIONS,
-        move |tx, now| apply_mutation(tx, agent, mutation, digest, now),
+        move |tx, now| {
+            apply_mutation(
+                tx,
+                agent,
+                mutation,
+                digest,
+                now,
+                WriteAdmission {
+                    clock: &clock_state,
+                    instance,
+                    commit_check: &mut None,
+                },
+            )
+        },
         Some(Box::new(move || {
             committed.send(()).unwrap();
             waiting.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -988,7 +1005,7 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -1473,10 +1490,22 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
         .unwrap()
         .project_id;
     let (principal, agent) = store.create_agent(admin).await.unwrap();
-    let session = store
-        .set_project_grant(admin, principal, project, Some(Scope::Write))
+    let session = SessionId(Uuid::new_v4());
+    store
+        .write_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO identity_project_grants(principal_id, project_id, scope, session_id)
+                    VALUES (?1, ?2, 'write', ?3)",
+                params![
+                    principal.0.to_string(),
+                    project.0.to_string(),
+                    session.0.to_string()
+                ],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
         .await
-        .unwrap()
         .unwrap();
     let memory = Uuid::new_v4();
     let legacy_time = crate::migration::now_unix_ms();
@@ -1750,7 +1779,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
             .await
             .unwrap()
             .applied_versions,
-        [10, 11, 12]
+        [10, 11, 12, 13]
     );
     assert_eq!(
         store
@@ -1762,7 +1791,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
     store
         .read(|conn| {
             let health = crate::inspect_health(conn)?;
-            assert_eq!(health.user_version, 12);
+            assert_eq!(health.user_version, 13);
             assert_eq!(health.foreign_key_violations, 0);
             let preserved: (i64, i64, i64) = conn
                 .query_row(
