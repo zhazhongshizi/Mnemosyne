@@ -12,10 +12,6 @@ pub(crate) const RESTART_MAX_GAP: Duration = Duration::from_secs(7 * 24 * 60 * 6
 
 pub(crate) trait ClockSource: Send + Sync + 'static {
     fn read(&self) -> (SystemTime, Duration);
-
-    fn monotonic(&self) -> Duration {
-        self.read().1
-    }
 }
 
 pub(crate) struct SystemClock(Instant);
@@ -28,11 +24,9 @@ impl SystemClock {
 
 impl ClockSource for SystemClock {
     fn read(&self) -> (SystemTime, Duration) {
-        (SystemTime::now(), self.0.elapsed())
-    }
-
-    fn monotonic(&self) -> Duration {
-        self.0.elapsed()
+        // Read wall time last so it can reveal a suspend between these calls.
+        let monotonic = self.0.elapsed();
+        (SystemTime::now(), monotonic)
     }
 }
 
@@ -44,14 +38,58 @@ pub(crate) struct SecurityClock {
 #[derive(Default)]
 struct ClockState {
     anchor: Option<(i64, Duration)>,
+    watermark: Option<(i64, Duration)>,
+    // Read-only inspection may raise the watermark, but cannot renew freshness.
     latest: Option<(i64, Duration)>,
     permit_fault: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Discontinuity {
+    Forward,
+    Untrusted,
+}
+
+impl ClockState {
+    fn discontinuity(&self, ms: i64, mono: Duration, floor: i64) -> Result<(), Discontinuity> {
+        if ms < floor
+            || self
+                .watermark
+                .is_some_and(|(wall, prior)| ms < wall || mono < prior)
+        {
+            return Err(Discontinuity::Untrusted);
+        }
+        if let Some((wall, prior)) = self.anchor {
+            let elapsed = mono.checked_sub(prior).ok_or(Discontinuity::Untrusted)?;
+            let wall_elapsed = u64::try_from(ms - wall)
+                .map(Duration::from_millis)
+                .map_err(|_| Discontinuity::Untrusted)?;
+            if elapsed.abs_diff(wall_elapsed) > LIVE_DRIFT_TOLERANCE {
+                return Err(if wall_elapsed > elapsed {
+                    Discontinuity::Forward
+                } else {
+                    Discontinuity::Untrusted
+                });
+            }
+        } else if floor != 0 && Duration::from_millis((ms - floor) as u64) > RESTART_MAX_GAP {
+            return Err(Discontinuity::Forward);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PermitDeadline {
     pub(crate) wall_ms: i64,
     pub(crate) monotonic_ms: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DisclosureTime {
+    pub(crate) wall_ms: i64,
+    pub(crate) upper_wall_ms: i64,
+    pub(crate) monotonic_ms: i64,
+    pub(crate) recent_admission: bool,
 }
 
 impl SecurityClock {
@@ -62,44 +100,35 @@ impl SecurityClock {
         }
     }
 
-    /// Run only on the single worker, before the business transaction. Persist the
-    /// observation even when auth is denied, otherwise an observed expiry could
-    /// be forgotten by a rollback or restart. This writes no business state.
+    /// Persist the observation in autocommit before checking credentials. A rejected
+    /// or rolled back request must not undo an already observed expiration.
     pub(crate) fn observe(&self, conn: &Connection) -> Result<i64, StorageError> {
-        let result = self.observe_inner(conn);
-        if result.is_err() {
-            self.latch_permit_fault();
-        }
-        result
+        self.observe_inner(conn)
+            .inspect_err(|_| self.latch_permit_fault())
     }
 
     fn observe_inner(&self, conn: &Connection) -> Result<i64, StorageError> {
         if !conn.is_autocommit() {
             return Err(StorageError::ClockUnavailable);
         }
-        let (ms, monotonic) = self.sample()?;
         let floor = self.floor(conn)?.0;
-        let mut anchor = self
+        let mut state = self
             .process_anchor
             .lock()
             .map_err(|_| StorageError::ClockUnavailable)?;
-        Self::validate(ms, monotonic, floor, anchor.anchor)?;
+        let (ms, monotonic, result) = self.inspect_sample(&mut state, floor)?;
+        result.map_err(|_| StorageError::ClockUnavailable)?;
         if ms != floor {
-            let changed = conn
-                .execute(
-                    "UPDATE security_clock SET last_accepted_ms = ?1 WHERE singleton = 1 AND last_accepted_ms = ?2",
-                    [ms, floor],
-                )
-                .map_err(StorageError::from_rusqlite)?;
+            let changed = conn.execute(
+                "UPDATE security_clock SET last_accepted_ms = ?1 WHERE singleton = 1 AND last_accepted_ms = ?2",
+                [ms, floor],
+            ).map_err(StorageError::from_rusqlite)?;
             if changed != 1 {
                 return Err(StorageError::ClockUnavailable);
             }
         }
-        anchor.anchor.get_or_insert((ms, monotonic));
-        anchor.latest = Some((
-            anchor.latest.map_or(ms, |(wall, _)| wall.max(ms)),
-            monotonic,
-        ));
+        state.anchor.get_or_insert((ms, monotonic));
+        state.latest = Some((ms, monotonic));
         Ok(ms)
     }
 
@@ -116,22 +145,19 @@ impl SecurityClock {
         &self,
         conn: &Connection,
     ) -> Result<(i64, i64, i64, Duration), StorageError> {
-        let (floor, generation) = self.floor(conn)?;
-        let (wall, monotonic) = self.sample()?;
-        let anchor = self
+        let (floor, generation) = self
+            .floor(conn)
+            .inspect_err(|_| self.latch_permit_fault())?;
+        let mut state = self
             .process_anchor
             .lock()
             .map_err(|_| StorageError::ClockUnavailable)?;
-        if floor == 0
-            || wall <= floor
-            || Self::validate(wall, monotonic, floor, anchor.anchor).is_ok()
-        {
+        let (wall, monotonic, result) = self.inspect_sample(&mut state, floor)?;
+        if floor == 0 || wall <= floor || result != Err(Discontinuity::Forward) {
             return Err(StorageError::Conflict(
                 "clock is not blocked on a forward sample".to_owned(),
             ));
         }
-        drop(anchor);
-        self.latch_permit_fault();
         Ok((floor, generation, wall, monotonic))
     }
 
@@ -141,6 +167,7 @@ impl SecurityClock {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = ClockState {
             anchor: Some((wall, monotonic)),
+            watermark: Some((wall, monotonic)),
             latest: Some((wall, monotonic)),
             permit_fault: false,
         };
@@ -172,24 +199,22 @@ impl SecurityClock {
             .latest
             .filter(|_| !state.permit_fault)
             .ok_or(StorageError::ClockUnavailable)?;
-        let monotonic_ms = millis(monotonic)?
-            .checked_add(wall_ms - now)
-            .ok_or(StorageError::ClockUnavailable)?;
         let deadline = PermitDeadline {
             wall_ms,
-            monotonic_ms,
+            monotonic_ms: millis(monotonic)?
+                .checked_add(wall_ms - now)
+                .ok_or(StorageError::ClockUnavailable)?,
         };
         drop(state);
         self.check_permit_deadline(deadline)?;
         Ok(deadline)
     }
 
-    // Called inside the commit gate without touching SQLite (which owns the progress callback).
+    // Inside the commit gate, the last accepted preflight sample already includes the database floor.
     pub(crate) fn check_permit_deadline(
         &self,
         deadline: PermitDeadline,
     ) -> Result<(), StorageError> {
-        let sample = self.sample();
         let mut state = self
             .process_anchor
             .lock()
@@ -197,73 +222,60 @@ impl SecurityClock {
         if state.permit_fault {
             return Err(StorageError::ClockUnavailable);
         }
-        let valid = sample.and_then(|(wall, monotonic)| {
-            let floor = state.latest.map_or(0, |(ms, _)| ms);
-            Self::validate(wall, monotonic, floor, state.anchor)?;
-            Ok((wall, monotonic, millis(monotonic)?))
-        });
-        let (wall, monotonic, mono_ms) = valid.inspect_err(|_| state.permit_fault = true)?;
+        let (wall, monotonic, result) = self.inspect_sample(&mut state, 0)?;
+        result.map_err(|_| StorageError::ClockUnavailable)?;
         state.latest = Some((wall, monotonic));
-        if wall >= deadline.wall_ms || mono_ms >= deadline.monotonic_ms {
+        if wall >= deadline.wall_ms || millis(monotonic)? >= deadline.monotonic_ms {
             return Err(StorageError::WritePermitRequired);
         }
         Ok(())
     }
 
-    /// An upper bound used only to disclose short-lived evidence. An old sample
-    /// cannot prove that a wall-time window is still open after long inactivity.
-    pub(crate) fn monotonic_deadline_reached(&self, deadline_ms: i64) -> bool {
-        millis(self.source.monotonic()).is_ok_and(|now| now >= deadline_ms)
+    /// Inspect both clocks without writing SQLite or refreshing the last admission sample.
+    /// Some platform monotonic clocks do not advance during suspend.
+    pub(crate) fn disclosure_time(&self, floor: i64) -> Option<DisclosureTime> {
+        let mut state = self.process_anchor.lock().ok()?;
+        let (wall, mono, result) = self.inspect_sample(&mut state, floor).ok()?;
+        result.ok()?;
+        let (previous_wall, previous_mono) = state.latest.filter(|_| !state.permit_fault)?;
+        let elapsed = mono.checked_sub(previous_mono)?;
+        let wall_elapsed = Duration::from_millis(u64::try_from(wall - previous_wall).ok()?);
+        let recent_admission =
+            elapsed <= LIVE_DRIFT_TOLERANCE && wall_elapsed <= LIVE_DRIFT_TOLERANCE;
+        let projected_wall = previous_wall.checked_add(millis(elapsed).ok()?)?;
+        let upper_wall_ms = wall
+            .max(projected_wall)
+            .checked_add(millis(LIVE_DRIFT_TOLERANCE).ok()?)?;
+        Some(DisclosureTime {
+            wall_ms: wall,
+            upper_wall_ms,
+            monotonic_ms: millis(mono).ok()?,
+            recent_admission,
+        })
     }
 
-    pub(crate) fn disclosure_upper_ms(&self) -> Option<i64> {
-        let state = self.process_anchor.lock().ok()?;
-        let (wall, prior_mono) = state.latest.filter(|_| !state.permit_fault)?;
-        let elapsed = self.source.monotonic().checked_sub(prior_mono)?;
-        if elapsed > LIVE_DRIFT_TOLERANCE {
-            return None;
-        }
-        wall.checked_add(millis(elapsed.checked_add(LIVE_DRIFT_TOLERANCE)?).ok()?)
-    }
-
-    fn sample(&self) -> Result<(i64, Duration), StorageError> {
+    fn inspect_sample(
+        &self,
+        state: &mut ClockState,
+        floor: i64,
+    ) -> Result<(i64, Duration, Result<(), Discontinuity>), StorageError> {
         let (wall, monotonic) = self.source.read();
-        let ms = wall
+        let wall_ms = wall
             .duration_since(UNIX_EPOCH)
             .ok()
-            .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-            .filter(|&ms| ms > 0)
-            .ok_or(StorageError::ClockUnavailable)?;
-        Ok((ms, monotonic))
-    }
-
-    fn validate(
-        ms: i64,
-        monotonic: Duration,
-        floor: i64,
-        anchor: Option<(i64, Duration)>,
-    ) -> Result<(), StorageError> {
-        if ms < floor {
+            .and_then(|duration| millis(duration).ok())
+            .filter(|&ms| ms > 0 && millis(monotonic).is_ok());
+        let Some(ms) = wall_ms else {
+            state.permit_fault = true;
             return Err(StorageError::ClockUnavailable);
+        };
+        let result = state.discontinuity(ms, monotonic, floor);
+        if result.is_ok() {
+            state.watermark = Some((ms, monotonic));
+        } else {
+            state.permit_fault = true;
         }
-        if let Some((prior_wall, prior_mono)) = anchor {
-            let monotonic_elapsed = monotonic
-                .checked_sub(prior_mono)
-                .ok_or(StorageError::ClockUnavailable)?;
-            let wall_elapsed = u64::try_from(ms - prior_wall)
-                .map(Duration::from_millis)
-                .map_err(|_| StorageError::ClockUnavailable)?;
-            if wall_elapsed.abs_diff(monotonic_elapsed) > LIVE_DRIFT_TOLERANCE {
-                return Err(StorageError::ClockUnavailable);
-            }
-        } else if floor != 0
-            && Duration::from_millis(
-                u64::try_from(ms - floor).map_err(|_| StorageError::ClockUnavailable)?,
-            ) > RESTART_MAX_GAP
-        {
-            return Err(StorageError::ClockUnavailable);
-        }
-        Ok(())
+        Ok((ms, monotonic, result))
     }
 }
 

@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::*;
+use crate::clock::DisclosureTime;
 use crate::{StorageHandle, memory::validate_idempotency_key};
 
 fn invalid(message: &str) -> StorageError {
@@ -143,11 +144,20 @@ struct PermitStatus {
     id: String,
     closed: Option<String>,
     closed_at: Option<i64>,
+    issued_at: i64,
     expires: i64,
     mono_ms: i64,
     boot: String,
     generation: i64,
     result: Value,
+}
+
+fn permit_retention_cutoff(issued_at: i64, expires: i64, closed_at: Option<i64>) -> i64 {
+    // A late cleanup timestamp cannot extend disclosure past a known expiration.
+    // If closure has no trusted timestamp, issue time is the conservative bound.
+    closed_at
+        .map_or(issued_at, |closed| closed.min(expires))
+        .saturating_add(RETENTION_MS)
 }
 
 fn read_status(
@@ -157,6 +167,7 @@ fn read_status(
     project: &str,
     permit: Option<Uuid>,
     issue: Option<Uuid>,
+    time: Option<DisclosureTime>,
 ) -> Result<Option<Value>, StorageError> {
     let status = conn.query_row(
         "SELECT permit_id,closed_reason,closed_at_ms,expires_at_ms,monotonic_cutoff_ms,daemon_instance_id,
@@ -166,7 +177,7 @@ fn read_status(
                OR (?2 IS NULL AND ?3 IS NULL AND closed_reason IS NULL))",
         params![project,permit.map(|id|id.to_string()),issue.map(|id|id.to_string())],
         |r| Ok(PermitStatus {
-            id:r.get(0)?,closed:r.get(1)?,closed_at:r.get(2)?,expires:r.get(3)?,mono_ms:r.get(4)?,
+            id:r.get(0)?,closed:r.get(1)?,closed_at:r.get(2)?,issued_at:r.get(10)?,expires:r.get(3)?,mono_ms:r.get(4)?,
             boot:r.get(5)?,generation:r.get(6)?,result:json!({"project_id":project,
                 "principal_id":r.get::<_,String>(7)?,"credential_id":r.get::<_,String>(8)?,
                 "auth_version":r.get::<_,i64>(9)?,"issued_at_ms":r.get::<_,i64>(10)?,
@@ -179,12 +190,11 @@ fn read_status(
     let Some(mut status) = status else {
         return Ok(None);
     };
-    let (floor, generation) = clock.floor(conn)?;
-    if let Some(at) = status.closed_at
-        && floor >= at.saturating_add(RETENTION_MS)
-    {
+    let cutoff = permit_retention_cutoff(status.issued_at, status.expires, status.closed_at);
+    let Some(time) = time.filter(|t| t.upper_wall_ms < cutoff) else {
         return Ok(None);
-    }
+    };
+    let (_, generation) = clock.floor(conn)?;
     let state = if let Some(state) = &status.closed {
         state
     } else if status.generation != generation {
@@ -193,12 +203,9 @@ fn read_status(
         "daemon_restarted"
     } else if clock.permit_fault() {
         "clock_fault"
-    } else if status.expires <= floor || clock.monotonic_deadline_reached(status.mono_ms) {
+    } else if status.expires <= time.wall_ms || time.monotonic_ms >= status.mono_ms {
         "expired"
-    } else if clock
-        .disclosure_upper_ms()
-        .is_none_or(|upper| upper >= status.expires)
-    {
+    } else if time.upper_wall_ms >= status.expires {
         "eligibility_unknown"
     } else {
         "active"
@@ -314,7 +321,7 @@ impl StorageHandle {
                 [&issue_id],|r|Ok((crate::identity::id(r,0)?,r.get::<_,[u8;32]>(1)?))).optional().map_err(db)?;
             if let Some((permit,stored))=existing {
                 if !bool::from(stored.ct_eq(&digest)){return Err(conflict("write permit issuance request conflicts"));}
-                return read_status(tx,&clock,instance,&project,Some(permit),None)?
+                return read_status(tx,&clock,instance,&project,Some(permit),None,clock.disclosure_time(now))?
                     .ok_or_else(||conflict("write permit issuance outcome is no longer visible"));
             }
             if clock.permit_fault(){return Err(StorageError::ClockUnavailable);}
@@ -352,7 +359,7 @@ impl StorageHandle {
             }
             audit(tx,admin,&project,"issue",Some(&id),Some(now))?;
             *commit_check=Some(deadline);
-            read_status(tx,&clock,instance,&project,Some(permit),None)?
+            read_status(tx,&clock,instance,&project,Some(permit),None,clock.disclosure_time(now))?
                 .ok_or_else(||StorageError::IntegrityFailure("issued write permit is absent".into()))
         }).await
     }
@@ -363,13 +370,24 @@ impl StorageHandle {
         project: ProjectId,
         permit: Uuid,
     ) -> Result<Value, StorageError> {
+        let clock = self.security_clock.clone();
         self.write_tx(move |tx| {
             let project=project.0.to_string();
             let permit=permit.to_string();
-            let (reason,time)=tx.query_row("SELECT closed_reason,closed_at_ms FROM project_write_permits WHERE permit_id=?1 AND project_id=?2",
-                params![permit,project], |r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<i64>>(1)?)))
+            let (reason,time,issued,expires)=tx.query_row(
+                "SELECT closed_reason,closed_at_ms,issued_at_ms,expires_at_ms
+                 FROM project_write_permits WHERE permit_id=?1 AND project_id=?2",
+                params![permit,project], |r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<i64>>(1)?,
+                    r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))
                 .optional().map_err(db)?.ok_or(StorageError::NotFound)?;
-            if let Some(reason)=reason {return Ok(json!({"project_id":project,"permit_id":permit,"state":reason,"closed_at_ms":time}));}
+            if let Some(reason)=reason {
+                let cutoff = permit_retention_cutoff(issued, expires, time);
+                let (floor, _) = clock.floor(tx)?;
+                if clock.disclosure_time(floor).is_some_and(|t|t.upper_wall_ms<cutoff) {
+                    return Ok(json!({"project_id":project,"permit_id":permit,"state":reason,"closed_at_ms":time}));
+                }
+                return Ok(json!({"project_id":project,"permit_id":permit,"state":"inactive"}));
+            }
             // Revocation stays available even without a trustworthy wall clock.
             tx.execute("UPDATE project_write_permits SET closed_reason='revoked' WHERE permit_id=?1 AND project_id=?2",
                 params![permit,project]).map_err(db)?;
@@ -397,14 +415,15 @@ impl StorageHandle {
             let (floor,generation)=clock.floor(conn)?;
             result["last_accepted_ms"]=json!(floor);
             result["write_generation"]=json!(generation);
-            result["clock_unavailable"]=json!(clock.disclosure_upper_ms().is_none());
+            let time = clock.disclosure_time(floor);
+            result["clock_unavailable"]=json!(time.is_none());
             if let Some(principal)=principal {
                 result["grant"]=conn.query_row(
                     "SELECT scope,auth_version FROM identity_project_grants WHERE project_id=?1 AND principal_id=?2",
                     params![project,principal.0.to_string()],|r|Ok(json!({"scope":r.get::<_,String>(0)?,"auth_version":r.get::<_,i64>(1)?})),
                 ).optional().map_err(db)?.unwrap_or(Value::Null);
             }
-            result["permit"]=read_status(conn,&clock,instance,&project,permit,issue)?.unwrap_or(Value::Null);
+            result["permit"]=read_status(conn,&clock,instance,&project,permit,issue,time)?.unwrap_or(Value::Null);
             Ok(result)
         }).await
     }
@@ -424,14 +443,26 @@ impl StorageHandle {
             exists(conn,&project)?;
             let key=WriteKey {project:&project,principal:&principal.0.to_string(),operation:operation.as_str(),raw:&key};
             let Some(e)=key.evidence(conn)? else {return Ok(json!({"state":"not_observed"}));};
-            if let (Some(permit),Some(bytes),Some(at),Some(boot))=(e.permit_id,e.charged_bytes,e.committed_at_ms,e.instance)
-                && boot==instance
-                && clock.disclosure_upper_ms().is_some_and(|upper|upper<at.saturating_add(RETENTION_MS))
-                && clock.floor(conn)?.0<at.saturating_add(RETENTION_MS)
-            {
-                return Ok(json!({"state":"committed","permit_id":permit,"charged_bytes":bytes,"committed_at_ms":at}));
+            let (Some(permit), Some(bytes), Some(at), Some(boot)) =
+                (e.permit_id, e.charged_bytes, e.committed_at_ms, e.instance)
+            else {
+                return Ok(json!({"state":"reserved"}));
+            };
+            let cutoff = at.saturating_add(RETENTION_MS);
+            let (floor, _) = clock.floor(conn)?;
+            if floor >= cutoff {
+                return Ok(json!({"state":"reserved"}));
             }
-            Ok(json!({"state":"reserved"}))
+            let Some(time) = clock.disclosure_time(floor) else {
+                return Ok(json!({"state":"reserved","clock_unavailable":true}));
+            };
+            if time.wall_ms >= cutoff {
+                return Ok(json!({"state":"reserved"}));
+            }
+            if boot != instance || !time.recent_admission || time.upper_wall_ms >= cutoff {
+                return Ok(json!({"state":"reserved","clock_unavailable":true}));
+            }
+            Ok(json!({"state":"committed","permit_id":permit,"charged_bytes":bytes,"committed_at_ms":at}))
         }).await
     }
 }

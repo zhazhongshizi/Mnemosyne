@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::{self, JoinHandle, ThreadId},
     time::{Duration, Instant},
@@ -114,10 +114,45 @@ enum AbortReason {
     Timeout,
 }
 
+#[repr(u8)]
+enum RequestState {
+    Pending,
+    Cancelled,
+    Committing,
+}
+
+#[derive(Default)]
+struct RequestCancellation(AtomicU8);
+
+impl RequestCancellation {
+    fn cancel(&self) {
+        let _ = self.transition(RequestState::Cancelled);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == RequestState::Cancelled as u8
+    }
+
+    fn is_committing(&self) -> bool {
+        self.0.load(Ordering::Acquire) == RequestState::Committing as u8
+    }
+
+    // Cancellation and acquiring commit ownership race on this single transition.
+    fn transition(&self, state: RequestState) -> bool {
+        self.0
+            .compare_exchange(
+                RequestState::Pending as u8,
+                state as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
 struct ActiveExecution {
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<RequestCancellation>,
     deadline: Instant,
-    in_commit: bool,
     abort_reason: Option<AbortReason>,
 }
 
@@ -134,7 +169,7 @@ impl ExecutionGate {
         }
     }
 
-    fn activate(&self, cancelled: Arc<AtomicBool>, deadline: Instant) {
+    fn activate(&self, cancelled: Arc<RequestCancellation>, deadline: Instant) {
         let mut guard = self
             .slot
             .lock()
@@ -142,7 +177,6 @@ impl ExecutionGate {
         *guard = Some(ActiveExecution {
             cancelled,
             deadline,
-            in_commit: false,
             abort_reason: None,
         });
     }
@@ -156,10 +190,10 @@ impl ExecutionGate {
         let Some(active) = guard.as_mut() else {
             return false;
         };
-        if active.in_commit {
+        if active.cancelled.is_committing() {
             return false;
         }
-        if active.cancelled.load(Ordering::Acquire) {
+        if active.cancelled.is_cancelled() {
             active.abort_reason = Some(AbortReason::Cancelled);
             return true;
         }
@@ -188,7 +222,7 @@ impl ExecutionGate {
                     AbortReason::Timeout => StorageError::ExecutionTimeout { limit: timeout },
                 });
             }
-            if active.cancelled.load(Ordering::Acquire) {
+            if active.cancelled.is_cancelled() {
                 active.abort_reason = Some(AbortReason::Cancelled);
                 return Err(StorageError::Cancelled);
             }
@@ -197,7 +231,14 @@ impl ExecutionGate {
                 return Err(StorageError::ExecutionTimeout { limit: timeout });
             }
             verify()?;
-            active.in_commit = true;
+            if Instant::now() >= active.deadline {
+                active.abort_reason = Some(AbortReason::Timeout);
+                return Err(StorageError::ExecutionTimeout { limit: timeout });
+            }
+            if !active.cancelled.transition(RequestState::Committing) {
+                active.abort_reason = Some(AbortReason::Cancelled);
+                return Err(StorageError::Cancelled);
+            }
         }
         Ok(())
     }
@@ -215,7 +256,7 @@ struct RequestMeta {
     enqueued_at: Instant,
     queue_deadline: Instant,
     execution_timeout: Duration,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<RequestCancellation>,
 }
 
 type WorkerTask = Box<dyn FnOnce(&mut Connection, &ExecutionGate, RequestMeta) + Send>;
@@ -276,12 +317,12 @@ impl Drop for WorkerExit {
 }
 
 struct CancelOnDrop {
-    flag: Arc<AtomicBool>,
+    flag: Arc<RequestCancellation>,
     armed: bool,
 }
 
 impl CancelOnDrop {
-    fn new(flag: Arc<AtomicBool>) -> Self {
+    fn new(flag: Arc<RequestCancellation>) -> Self {
         Self { flag, armed: true }
     }
 
@@ -293,7 +334,7 @@ impl CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.flag.store(true, Ordering::Release);
+            self.flag.cancel();
         }
     }
 }
@@ -413,7 +454,7 @@ impl StorageWorker {
                     drop(slot);
                     let WorkerCommand { meta, is_closed, on_pre_abort, task } = command;
                     let now = Instant::now();
-                    if meta.cancelled.load(Ordering::Acquire) || is_closed() {
+                    if meta.cancelled.is_cancelled() || is_closed() {
                         on_pre_abort(StorageError::Cancelled);
                     } else if now >= meta.queue_deadline {
                         on_pre_abort(StorageError::QueueTimeout {
@@ -565,7 +606,7 @@ impl StorageHandle {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
     {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(RequestCancellation::default());
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
         let now = Instant::now();
         let meta = RequestMeta {
@@ -765,7 +806,7 @@ impl StorageHandle {
             + 'static,
     {
         let clock = self.security_clock.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(RequestCancellation::default());
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
         let now = Instant::now();
         let meta = RequestMeta {
@@ -965,7 +1006,7 @@ impl StorageHandle {
         &self,
         migrations: &'static [Migration],
     ) -> Result<MigrationReport, StorageError> {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(RequestCancellation::default());
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
         let now = Instant::now();
         let opts = self.default_options;
@@ -1080,7 +1121,7 @@ impl StorageHandle {
     ) -> Result<HealthReport, StorageError> {
         let src = backup_path.into();
         let dst_canonical = self.canonical_path.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(RequestCancellation::default());
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
         let now = Instant::now();
         let opts = self.default_options;

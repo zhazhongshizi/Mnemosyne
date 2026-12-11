@@ -28,3 +28,16 @@
 执行仓库的格式化、锁定 workspace 和独立 Storage 编译、Clippy 与全量 Rust 测试。本地真实旧二进制测试使用 `MNEMOSYNE_TEST_V12_BIN` 指向由 `d9c92b5378e02d0a1befa52728c2f81ffa7e9c22` 独立构建的 CLI，再运行 `cargo test --locked -p mnemosyne-cli --test cli_and_stdio_bridge write_guard::real_v12_binary_rejects_v13_database_and_v13_wal -- --ignored --exact`。[原生 CI](../.github/workflows/native.yml)在 Windows、Linux 和 macOS 上自动构建固定旧版本并运行此夹具，另外执行依赖审计。
 
 合成 HTTP/stdio 的服务端证据与官方桌面客户端的逐次人工审批是两项验收。对账保留期以可靠观测来披露，无法确认时优先隐藏历史明细。逻辑字节不覆盖 WAL、索引、备份和长期标记的磁盘占用。旧二进制可能检查锁、缓存 discovery 或 SQLite sidecar，拒绝测试验收的是未启动服务、未提交业务或版本变更。物理断电、设备故障、真实数据启用和正式恢复另走既有门禁。
+
+
+## 独立代码审查增量
+
+基线 `5d480b300d18d307f604b7fade99fae566398f09` 的独立审查结论为 NO-GO。以下四个确定性用例在该基线上先执行，均复现失败。修复待原 Reviewer 增量复审。
+
+| 发现 | 修复与回归 |
+| --- | --- |
+| 恢复预览漏置闩锁，普通观测忽略最终提交检查的水位 | 统一检查持久下界、进程水位和双时钟连续性。异常在返回前锁住旧证。用 `recovery_preview_faults_latch_the_current_permit` 验证回拨与无效取时，用 `first_read_after_commit_rejects_rollback_below_the_commit_sample` 验证普通读取拒绝低于已接受提交样本的墙钟。 |
+| 休眠后可能披露旧明细 | 用新墙钟与单调样本验证连续性。无法确认保留期时只返回 `reserved` 和 `clock_unavailable`，历史许可详情在逻辑上隐藏。用 `suspend_without_monotonic_progress_hides_outcome_and_historical_permit` 验证墙钟前进 25 小时但单调时钟仅前进 1 毫秒。数据库里仍保留原永久键和未清理明细。原有重启回归同时验证旧键不能用新证重写。 |
+| 最终检查期间取消仍可能提交 | 取消和取得提交权竞争同一次原子状态转换，最终许可证检查之后重验执行时限。用 `cancellation_during_the_final_permit_check_rolls_back` 在取时处放置挡板，验证提交权前取消清空业务状态、余额变化和回执。原有提交后丢回包用例继续验证只读对账。 |
+
+真实旧二进制拒绝夹具仍验收无服务发布及项目保护状态重开可见。该夹具未新增旧库重开后的余额与回执断言，归入待补覆盖。

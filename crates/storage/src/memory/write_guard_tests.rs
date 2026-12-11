@@ -399,7 +399,7 @@ async fn final_gate_expiry_and_shared_read_preflight_fault_latch() {
 #[tokio::test]
 async fn protected_commit_loss_idle_and_restart_only_reserve_original_key() {
     let (f, clock, start) = enabled().await;
-    let (agent, _) = permit(&f, &[(MemoryWrite, 1)], (1, 8192, 8192)).await;
+    let (agent, id) = permit(&f, &[(MemoryWrite, 1)], (1, 8192, 8192)).await;
     let (arrived, commit) = oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let ctx = f.storage.security_clock.clone();
@@ -436,8 +436,19 @@ async fn protected_commit_loss_idle_and_restart_only_reserve_original_key() {
     let known = outcome(&f.storage, &f, "unknown").await;
     assert_eq!(known["state"], "committed");
     assert!(known["charged_bytes"].is_u64());
+    let reserved = serde_json::json!({"state":"reserved","clock_unavailable":true});
+    clock.at(start + Duration::from_secs(10), Duration::from_secs(10));
+    assert_eq!(outcome(&f.storage, &f, "unknown").await, reserved);
+    // A fresh healthy dual-clock sample can still reconcile an active issuance
+    // after the CLI response window, without reopening the old write-detail view.
+    let active = f
+        .storage
+        .project_write_protection_status(f.project, None, Some(id), None)
+        .await
+        .unwrap();
+    assert_eq!(active["permit"]["state"], "active");
+    assert_eq!(outcome(&f.storage, &f, "unknown").await, reserved);
     clock.at(start + Duration::from_secs(3600), Duration::from_secs(3600));
-    let reserved = serde_json::json!({"state":"reserved"});
     assert_eq!(outcome(&f.storage, &f, "unknown").await, reserved);
 
     let Fixture {
@@ -591,6 +602,12 @@ async fn grant_downgrade_purge_and_retention_are_independent_from_the_permanent_
     ));
     let late = Duration::from_secs(24 * 60 * 60 + 2);
     clock.at(start + late, late);
+    let hidden = f
+        .storage
+        .project_write_protection_status(f.project, None, Some(id), None)
+        .await
+        .unwrap();
+    assert!(hidden["permit"].is_null());
     let (fresh, _) = permit(&f, &[(MemoryWrite, 1)], (1, 8192, 8192)).await;
     assert_eq!(
         outcome(&f.storage, &f, "purge").await,
@@ -650,4 +667,237 @@ fn v13_transaction_rolls_back_and_old_ledger_cannot_open_it() {
             max_supported: 12
         })
     ));
+}
+
+#[tokio::test]
+async fn recovery_preview_faults_latch_the_current_permit() {
+    for invalid_wall in [false, true] {
+        let (f, clock, start) = enabled().await;
+        let (agent, _) = permit(&f, &[(MemoryWrite, 1)], (1, 8192, 8192)).await;
+        let anomalous = if invalid_wall {
+            std::time::UNIX_EPOCH - Duration::from_secs(1)
+        } else {
+            start - Duration::from_secs(1)
+        };
+        clock.at(anomalous, Duration::from_millis(2));
+        assert!(f.storage.clock_recovery_preview().await.is_err());
+        clock.at(start + Duration::from_millis(3), Duration::from_millis(3));
+        assert_eq!(
+            f.storage
+                .create_memory(agent, create(f.project, "preview-fault", "sample"))
+                .await,
+            Err(StorageError::ClockUnavailable)
+        );
+        assert_eq!(f.counts().await, (0, 0, 0, 0));
+        f.worker.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn first_read_after_commit_rejects_rollback_below_the_commit_sample() {
+    let (f, clock, start) = enabled().await;
+    let (agent, _) = permit(&f, &[(MemoryWrite, 2)], (2, 8192, 12288)).await;
+    let ctx = f.storage.security_clock.clone();
+    let instance = f.storage.instance_id;
+    let later = clock.clone();
+    let mut mutation = Mutation::Create(create(f.project, "clock-first-commit", "sample"));
+    let digest = mutation.prepare().unwrap();
+    f.storage
+        .write_with_permit_check(MEMORY_OPTIONS, move |tx, now, commit_check| {
+            let saved = apply_mutation(
+                tx,
+                agent,
+                mutation,
+                digest,
+                now,
+                WriteAdmission {
+                    clock: &ctx,
+                    instance,
+                    commit_check,
+                },
+            )?;
+            later.at(
+                start + Duration::from_millis(100),
+                Duration::from_millis(100),
+            );
+            Ok(saved)
+        })
+        .await
+        .unwrap();
+    clock.at(
+        start + Duration::from_millis(90),
+        Duration::from_millis(101),
+    );
+    assert!(matches!(
+        f.storage
+            .authorized_project(agent, f.project, Scope::Read)
+            .await,
+        Err(StorageError::ClockUnavailable)
+    ));
+    clock.at(
+        start + Duration::from_millis(102),
+        Duration::from_millis(102),
+    );
+    assert_eq!(
+        f.storage
+            .create_memory(agent, create(f.project, "clock-second-commit", "sample"))
+            .await,
+        Err(StorageError::ClockUnavailable)
+    );
+    assert_eq!(f.counts().await, (1, 1, 1, 1));
+    f.worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn suspend_without_monotonic_progress_hides_outcome_and_historical_permit() {
+    let (f, clock, start) = enabled().await;
+    let (agent, id) = permit(&f, &[(MemoryWrite, 1)], (1, 8192, 8192)).await;
+    f.storage
+        .create_memory(agent, create(f.project, "suspended", "sample"))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&f.storage, &f, "suspended").await["state"],
+        "committed"
+    );
+    f.storage
+        .revoke_project_write_permit(f.admin, f.project, id)
+        .await
+        .unwrap();
+    let trusted_ms = i64::try_from(
+        (start + Duration::from_millis(1))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    f.storage
+        .write_tx(move |tx| {
+            tx.execute(
+                "UPDATE project_write_permits SET closed_at_ms=?1 WHERE permit_id=?2",
+                params![trusted_ms, id.to_string()],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // The wall clock sees a long suspend, but the platform monotonic clock only moved one millisecond.
+    clock.at(
+        start + Duration::from_secs(25 * 3600),
+        Duration::from_millis(2),
+    );
+    assert_eq!(
+        outcome(&f.storage, &f, "suspended").await,
+        serde_json::json!({"state":"reserved","clock_unavailable":true})
+    );
+    let history = f
+        .storage
+        .project_write_protection_status(f.project, None, Some(id), None)
+        .await
+        .unwrap();
+    assert!(history["permit"].is_null());
+    assert_eq!(history["last_accepted_ms"], trusted_ms);
+    let closed = f
+        .storage
+        .revoke_project_write_permit(f.admin, f.project, id)
+        .await
+        .unwrap();
+    assert_eq!(closed["state"], "inactive");
+    assert!(closed.get("closed_at_ms").is_none());
+    let retained: (i64, i64) = f
+        .storage
+        .read(|conn| {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM protected_write_keys),
+                        (SELECT count(*) FROM protected_write_outcomes)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(retained, (1, 1));
+    f.worker.shutdown().await.unwrap();
+}
+
+type ClockBarrier = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+#[derive(Clone)]
+struct BlockingClock {
+    time: TestClock,
+    barrier: std::sync::Arc<std::sync::Mutex<Option<ClockBarrier>>>,
+}
+
+impl crate::clock::ClockSource for BlockingClock {
+    fn read(&self) -> (std::time::SystemTime, Duration) {
+        if let Some((entered, proceed)) = self.barrier.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        self.time.read()
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_the_final_permit_check_rolls_back() {
+    let time = TestClock::new();
+    let start = time.wall();
+    let barrier = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let clock = BlockingClock {
+        time: time.clone(),
+        barrier: barrier.clone(),
+    };
+    let f = Fixture::new_with_clock("cancel-during-permit-gate", clock).await;
+    f.storage
+        .enable_project_write_protection(f.admin, f.project, true)
+        .await
+        .unwrap();
+    time.at(start + Duration::from_millis(1), Duration::from_millis(1));
+    let (agent, id) = permit(&f, &[(MemoryWrite, 1)], (1, 8192, 8192)).await;
+    let (entered, checking) = oneshot::channel();
+    let (proceed, wait) = std::sync::mpsc::channel();
+    let ctx = f.storage.security_clock.clone();
+    let instance = f.storage.instance_id;
+    let mut mutation = Mutation::Create(create(f.project, "cancel-final", "sample"));
+    let digest = mutation.prepare().unwrap();
+    let mut request = Box::pin(f.storage.write_with_permit_check(
+        MEMORY_OPTIONS,
+        move |tx, now, commit_check| {
+            let saved = apply_mutation(
+                tx,
+                agent,
+                mutation,
+                digest,
+                now,
+                WriteAdmission {
+                    clock: &ctx,
+                    instance,
+                    commit_check,
+                },
+            )?;
+            *barrier.lock().unwrap() = Some((entered, wait));
+            Ok(saved)
+        },
+    ));
+    tokio::select! {
+        result = &mut request => panic!("reply before final clock check: {result:?}"),
+        reached = checking => reached.unwrap(),
+    }
+    drop(request);
+    proceed.send(()).unwrap();
+    assert_eq!(f.counts().await, (0, 0, 0, 0));
+    assert_eq!(
+        outcome(&f.storage, &f, "cancel-final").await["state"],
+        "not_observed"
+    );
+    let status = f
+        .storage
+        .project_write_protection_status(f.project, None, Some(id), None)
+        .await
+        .unwrap();
+    assert_eq!(status["permit"]["used_writes"], 0);
+    f.worker.shutdown().await.unwrap();
 }
