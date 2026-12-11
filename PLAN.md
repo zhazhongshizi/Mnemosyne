@@ -1,7 +1,7 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
-> 版本：v0.3 / Windows 合成持久化跨启动与隔夜只读补验归档 · 2026-12-11
-> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 合成数据已验收。Phase 1D 已按 Windows 双官方 CLI 与双 App 的双向合成主流程限定验收，完整范围仍为 PARTIAL。Phase 1E 已合并限定合成加固、凭据签发对账及依赖维护。Windows 已取得[无模型 MCP 真实试用](docs/phase-1e-controlled-real-trial.md)、[Antigravity App 原生真实试用](docs/phase-1e-native-real-trial.md)、[Codex App 合成预检](docs/phase-1e-codex-native-precheck.md)、[Codex 写入 → Antigravity 只读恢复](docs/phase-1e-cross-vendor-handoff.md)的单向原生真实交接（`1f023c1` 上限定范围 PASS，反向未执行），以及同一私有 NTFS 持久化库的[跨启动与 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)（合成数据、正常停机，限定范围 PASS）。整体 Phase 1D/1E 仍为 PARTIAL，实际受管恢复按决策 A 保持关闭。异常断电恢复、Linux/macOS 真实试用、有限自举（待负责人单独批准）、正式自举、长期无人值守、旧快照及线上恢复和 Phase 2 维持原有门禁。见 [Phase 1E 阶段记录](docs/phase-1e.md)。
+> 版本：v0.3 / Windows 首次有限真实自举归档与需求候选 · 2026-12-11
+> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 合成数据已验收。Phase 1D 已按 Windows 双官方 CLI 与双 App 的双向合成主流程限定验收，完整范围仍为 PARTIAL。Phase 1E 已合并限定合成加固、凭据签发对账及依赖维护。Windows 已取得[无模型 MCP 真实试用](docs/phase-1e-controlled-real-trial.md)、[Antigravity App 原生真实试用](docs/phase-1e-native-real-trial.md)、[Codex App 合成预检](docs/phase-1e-codex-native-precheck.md)、[Codex 写入 → Antigravity 只读恢复](docs/phase-1e-cross-vendor-handoff.md)的单向原生真实交接（`1f023c1` 上限定范围 PASS，反向未执行）、同一私有 NTFS 持久化库的[跨启动与 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)（合成数据、正常停机，限定范围 PASS），以及 `91acc0d` 上[首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（结论 `PASS WITH PROCEDURAL DEVIATION`：数据完整性与停机清场通过，但写入会话因未关闭 Turbo 存在 `Request Review` 流程偏离；真实库跨停机只读恢复 `NOT RUN`）。整体 Phase 1D/1E 仍为 PARTIAL，实际受管恢复按决策 A 保持关闭。异常断电恢复、Linux/macOS 真实试用、正式自举、长期无人值守、旧快照及线上恢复和 Phase 2 维持原有门禁。见 [Phase 1E 阶段记录](docs/phase-1e.md)。
 >
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
@@ -418,6 +418,12 @@ M1b 完整路径 TOCTOU、真实官方客户端取消、断电恢复及其他未
 - **限定范围 PASS（合成数据、正常停机）**。复用 `d968b36` 构建的固定 Windows 二进制（SHA-256 `388a3293...`，Stage 1/2 对应 `1f023c1`，Stage 3 对应 `main` @ `a2b717c`，0 生产代码与 `Cargo.lock` 改动），在外部独立 PowerShell 托管与同一受保护私有 NTFS 持久化目录上顺序完成三阶段验证：Stage 1 写入 1 条合成 `experience` 记忆与 1 条 `working` checkpoint 后撤权停机；Stage 2 停机 `37.02s` 后原位启动新实例，确认旧写方凭据被拒、独立只读盲读恢复精确一致且只读负向写未落库；Stage 3 经 **`26.46` 小时（`95,258.48s`）**跨日正常停机后，未新建库、未恢复快照、零业务写入，由第三代独立实例、新短期 `os-keyring` 只读凭据（`< 780s`）与全新 Antigravity `2.39.0` 会话（独立插件 `mnem-po` / `mem-po`、`Request Review` 逐次审批）完整盲读恢复全部 2 条记录、正文与校验值、写方来源与检索命中。停机后 `mode=ro&immutable=1` 复核业务表零篡改、4/4 Windows 凭据槽 `CredReadW = 1168`、残留空闲测试桥已精确清理、0 存活进程。详见[持久化验证报告](docs/phase-1e-persistence-verification.md)与[脱敏证据 JSON](docs/evidence/phase-1e-persistence-verification-windows.sanitized.json)。
 - **边界维持不变**：本结果仅验证 Windows 正常停机后的本地合成持久化读回，**不代表**异常断电恢复、正式受管恢复（决策 A 关闭）、Linux/macOS 真实验证、有限自举（待负责人单独批准）或正式自举通过；整体 Phase 1D/1E 维持 PARTIAL。
 
+##### 1E Windows 首次有限真实自举与需求候选（2026-12-11）
+
+- **结论：`PASS WITH PROCEDURAL DEVIATION`**。在 `main` @ `91acc0d844e59cb987306d388a223aca4bbdf4e2`（CI Run `48748813978` 4/4 PASS；复用 `d968b36` 固定二进制 SHA-256 `388a3293...`，0 代码与依赖改动）上，经负责人批准新建独立受保护私有 NTFS 持久化真实目录，登记 Mnemosyne 项目与正式仓库工作区，经外部独立 PowerShell 托管 Daemon（存活约 `5.9` 分钟）写入 1 条经负责人预先确认的非敏感项目基线记忆（`2,093 B < 4 KiB`）与 1 个手动 checkpoint（`1,126 B`，绑定 `91acc0d`）。独立只读回读与停机后 `immutable` SQLite 核验确认正文与标题 SHA-256 100% 一致、中文 FTS5 命中准确、3/3 凭据槽 `CredReadW = 1168`、`shutdown.json` `failures = []`、释放空闲测试桥后 `0` 存活进程，真实持久化库（`356,352 B`，SHA-256 `836c769b...`）原位保留。
+- **如实登记的流程偏离与未测项**：Antigravity 写入会话实际在 **Turbo** 模式下执行，未切换回原定的 `Request Review` 逐次人工审批，**不按完全符合原审批要求记账**；从本次保留的真实库进行跨停机后新会话只读恢复为 **`NOT RUN`**，留待下次实际开发任务单独授权执行。
+- **后续需求候选（未批准实施，不改既有 ADR）**：基于本轮耗时与人工跨 3 窗口切窗痛点，整理了三项候选需求方向——服务端写入授权与硬性预算护栏、正式项目工作区低摩擦接入及 stdio 桥生命周期、安全的服务按需启动与托管机制，详见[首次有限真实自举报告](docs/phase-1e-limited-bootstrap.md)与[脱敏证据 JSON](docs/evidence/phase-1e-limited-bootstrap-windows.sanitized.json)。Phase 1D/1E 整体仍为 PARTIAL，Phase 2 与正式自举维持原有门禁。
+
 ##### 1E 验证、交付与停止条件
 
 每批核对旧证据和缺口、建立必要合成负例、最小实现、针对性回归、固定提交独立审查及增量修复。保持 Windows x86_64、Linux x86_64、macOS ARM64 原生 CI、Storage 单包、Clippy、cargo-deny 和 cargo-audit；不为绿灯削弱测试，不以协议测试冒充真实厂商行为。仅按负责人当次明确授权，在既有 Mnemosyne 仓库和指定开发分支正常提交/非强制推送、使用标准 CI 和隔离合成测试。负责人已单独批准公开**此仓库**；不授权创建其他公开仓库、公开镜像或未经批准的外发。禁止强制推送、改防火墙/扩大监听、读取厂商私有认证或会话、额外付费服务和修改用户实际数据目录。
@@ -488,4 +494,4 @@ Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认�
 
 项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
 
-以上首次开发任务为历史基线。当前 1C.3 已通过合成验收。Phase 1D 已按 Windows 双向合成主流程限定验收，Phase 1E 后续取得 [Windows Codex → Antigravity 单向原生真实交接](docs/phase-1e-cross-vendor-handoff.md)及 [Windows 合成持久化跨启动与 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)限定范围 PASS。整体 Phase 1D/1E 仍为 PARTIAL。反向原生真实交接、异常断电恢复与跨平台真实验证未执行，实际受管恢复按决策 A 保持关闭，有限自举（待负责人单独批准）、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。
+以上首次开发任务为历史基线。当前 1C.3 已通过合成验收。Phase 1D 已按 Windows 双向合成主流程限定验收，Phase 1E 后续取得 [Windows Codex → Antigravity 单向原生真实交接](docs/phase-1e-cross-vendor-handoff.md)与 [Windows 合成持久化跨启动及 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)限定范围 PASS，并完成 [Windows 首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（`PASS WITH PROCEDURAL DEVIATION`，存在 Turbo 替代 `Request Review` 流程偏离；真实库跨停机只读恢复 `NOT RUN`）。整体 Phase 1D/1E 仍为 PARTIAL。反向原生真实交接、异常断电恢复与跨平台真实验证未执行，实际受管恢复按决策 A 保持关闭，正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。
