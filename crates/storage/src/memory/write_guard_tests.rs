@@ -609,6 +609,20 @@ async fn grant_downgrade_purge_and_retention_are_independent_from_the_permanent_
         .unwrap();
     assert!(hidden["permit"].is_null());
     let (fresh, _) = permit(&f, &[(MemoryWrite, 1)], (1, 8192, 8192)).await;
+    // Late cleanup assigns a closing timestamp; it must not reopen disclosure.
+    let after_cleanup = f
+        .storage
+        .project_write_protection_status(f.project, None, Some(id), None)
+        .await
+        .unwrap();
+    assert!(after_cleanup["permit"].is_null());
+    assert_eq!(
+        f.storage
+            .revoke_project_write_permit(f.admin, f.project, id)
+            .await
+            .unwrap()["state"],
+        "inactive"
+    );
     assert_eq!(
         outcome(&f.storage, &f, "purge").await,
         serde_json::json!({"state":"reserved"})

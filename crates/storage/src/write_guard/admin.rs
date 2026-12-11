@@ -152,12 +152,10 @@ struct PermitStatus {
     result: Value,
 }
 
-fn permit_retention_cutoff(issued_at: i64, expires: i64, closed_at: Option<i64>) -> i64 {
-    // A late cleanup timestamp cannot extend disclosure past a known expiration.
-    // If closure has no trusted timestamp, issue time is the conservative bound.
-    closed_at
-        .map_or(issued_at, |closed| closed.min(expires))
-        .saturating_add(RETENTION_MS)
+fn permit_retention_cutoff(issued_at: i64) -> i64 {
+    // Closure can be stamped later by cleanup. Issue time is the immutable
+    // lower bound on closure, so a late cleanup cannot reopen disclosure.
+    issued_at.saturating_add(RETENTION_MS)
 }
 
 fn read_status(
@@ -190,7 +188,7 @@ fn read_status(
     let Some(mut status) = status else {
         return Ok(None);
     };
-    let cutoff = permit_retention_cutoff(status.issued_at, status.expires, status.closed_at);
+    let cutoff = permit_retention_cutoff(status.issued_at);
     let Some(time) = time.filter(|t| t.upper_wall_ms < cutoff) else {
         return Ok(None);
     };
@@ -374,14 +372,14 @@ impl StorageHandle {
         self.write_tx(move |tx| {
             let project=project.0.to_string();
             let permit=permit.to_string();
-            let (reason,time,issued,expires)=tx.query_row(
-                "SELECT closed_reason,closed_at_ms,issued_at_ms,expires_at_ms
+            let (reason,time,issued)=tx.query_row(
+                "SELECT closed_reason,closed_at_ms,issued_at_ms
                  FROM project_write_permits WHERE permit_id=?1 AND project_id=?2",
                 params![permit,project], |r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<i64>>(1)?,
-                    r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))
+                    r.get::<_,i64>(2)?)))
                 .optional().map_err(db)?.ok_or(StorageError::NotFound)?;
             if let Some(reason)=reason {
-                let cutoff = permit_retention_cutoff(issued, expires, time);
+                let cutoff = permit_retention_cutoff(issued);
                 let (floor, _) = clock.floor(tx)?;
                 if clock.disclosure_time(floor).is_some_and(|t|t.upper_wall_ms<cutoff) {
                     return Ok(json!({"project_id":project,"permit_id":permit,"state":reason,"closed_at_ms":time}));

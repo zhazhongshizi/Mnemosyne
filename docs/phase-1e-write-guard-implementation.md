@@ -37,7 +37,7 @@
 | 发现 | 修复与回归 |
 | --- | --- |
 | 恢复预览漏置闩锁，普通观测忽略最终提交检查的水位 | 统一检查持久下界、进程水位和双时钟连续性。异常在返回前锁住旧证。用 `recovery_preview_faults_latch_the_current_permit` 验证回拨与无效取时，用 `first_read_after_commit_rejects_rollback_below_the_commit_sample` 验证普通读取拒绝低于已接受提交样本的墙钟。 |
-| 休眠后可能披露旧明细 | 用新墙钟与单调样本验证连续性。无法确认保留期时只返回 `reserved` 和 `clock_unavailable`，历史许可详情在逻辑上隐藏。用 `suspend_without_monotonic_progress_hides_outcome_and_historical_permit` 验证墙钟前进 25 小时但单调时钟仅前进 1 毫秒。数据库里仍保留原永久键和未清理明细。原有重启回归同时验证旧键不能用新证重写。 |
+| 休眠后可能披露旧明细 | 用新墙钟与单调样本验证连续性。无法确认保留期时只返回 `reserved` 和 `clock_unavailable`，历史许可详情在逻辑上隐藏。用 `suspend_without_monotonic_progress_hides_outcome_and_historical_permit` 验证墙钟前进 25 小时但单调时钟仅前进 1 毫秒。数据库里仍保留原永久键和未清理明细。历史许可披露只以不可变的签发时间作为最早关闭时间，防止延迟清理补记关闭时间后重开详情。该相邻边界已在中间补丁复现。原有重启回归同时验证旧键不能用新证重写。 |
 | 最终检查期间取消仍可能提交 | 取消和取得提交权竞争同一次原子状态转换，最终许可证检查之后重验执行时限。用 `cancellation_during_the_final_permit_check_rolls_back` 在取时处放置挡板，验证提交权前取消清空业务状态、余额变化和回执。原有提交后丢回包用例继续验证只读对账。 |
 
 真实旧二进制拒绝夹具仍验收无服务发布及项目保护状态重开可见。该夹具未新增旧库重开后的余额与回执断言，归入待补覆盖。
