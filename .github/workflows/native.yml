@@ -52,7 +52,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - name: Check out the fixed v12 daemon baseline
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30ef803 # v6.1.0
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: d9c92b5378e02d0a1befa52728c2f81ffa7e9c22
           path: target/phase-1e-v12
