@@ -204,12 +204,24 @@
     "active_db_bytes": 356352,
     "active_wal_bytes": 193672,
     "active_shm_bytes": 32768,
-    "active_data_plus_runtime_bytes": 389848,
+    "active_sqlite_three_file_sum_bytes": 582792,
+    "active_data_plus_runtime_dir_enum_raw_bytes": 389848,
+    "active_data_plus_runtime_bytes": null,
+    "active_data_plus_runtime_same_instant_total_verified": false,
+    "active_sample_reconciliation_note": "Raw active sample combined two non-atomic PowerShell queries without printing per-file lengths: Get-ChildItem -Recurse -File returned 389848 B, whereas subsequent per-file Get-Item queries reported active_db_bytes=356352, active_wal_bytes=193672, and active_shm_bytes=32768 (three-file sum 582792 B > 389848 B). Known non-WAL files sum to 389816 B (32 B below 389848 B, consistent with NTFS directory-entry size lag on an open WAL file or differing sampling points), but because per-file enumeration output was not captured, the same-instant active data+runtime total is marked unverified and not reconstructed.",
     "preserved_post_stop_db_bytes": 356352,
+    "post_stop_data_plus_runtime_bytes": 356601,
     "wal_limit_mib": 16,
+    "wal_within_limit": true,
     "data_plus_runtime_limit_mib": 64,
+    "active_data_plus_runtime_within_limit": null,
+    "post_stop_data_plus_runtime_within_limit": true,
     "free_disk_at_least_1_gib": true,
-    "within_all_limits": true
+    "within_all_limits": null,
+    "within_all_limits_verified": false,
+    "unverified_limits": [
+      "active_data_plus_runtime_same_instant_total"
+    ]
   },
   "teardown": {
     "reader_grant_removed": true,
