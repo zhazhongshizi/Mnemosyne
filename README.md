@@ -6,6 +6,8 @@ Phase 1E 已合并限定合成安全加固、普通 Agent 凭据签发对账及�
 
 [PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。历史 Windows 失败及后续 CI 见[阶段记录](docs/phase-1e.md#写入许可证与测试就绪判定)。[ADR-010](docs/adr/010-project-discovery.md) 的 `project_list` 已合入（PR #13）。B 批限定合成验收通过。Windows Codex CLI／Desktop 加载生成配置通过，桌面逐次审批及拒绝通过；Antigravity 仅通过仓外导出、校验、直连和独立无秘密探针，生成插件 App 全链路仍未验证。Antigravity 自动安装关闭；Linux/macOS 官方客户端 NOT RUN。 [脱敏验收记录](docs/phase-1de-b-windows-local-acceptance.md)。
 
+C 批在 Windows 三款官方客户端的限定合成验收通过：Codex CLI 需手动重载 MCP，Codex Desktop 需同工作区新开会话；Antigravity App 在硬截止后可由原会话下一次调用按需拉桥，空闲组的新桥触发动作未确认。三个参数仍默认关闭。 [C 批验收档案](docs/phase-1de-c-windows-local-acceptance.md)。
+
 整体 Phase 1D/1E 仍为 **PARTIAL**。异常断电恢复、Linux/macOS 真实试用、开放真实写入、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。实际受管恢复按决策 A 保持关闭。[Phase 1E 阶段记录](docs/phase-1e.md)
 
 - [Phase 1C.3 独立终审](docs/phase-1c3-final-review.md) · [主线合并收尾](docs/phase-1c3.md#主线合并收尾)

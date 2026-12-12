@@ -132,3 +132,7 @@ Linux x86_64 / Rust 1.96.0：`cargo test --offline --locked -p mnemosyne-storage
 ## B 批工作区接入验收
 
 B 批限定合成验收通过。Windows Codex CLI／Desktop 加载生成配置通过，桌面逐次审批及拒绝通过；Antigravity 仅通过仓外导出、校验、直连和独立无秘密探针，生成插件 App 全链路仍未验证。Antigravity 自动安装关闭；Linux/macOS 官方客户端 NOT RUN。 [脱敏归档](phase-1de-b-windows-local-acceptance.md)。两家桌面 App 的空闲 stdio 桥滞留留作 C 批输入；一次性 Codex 信任条目待操作者清理。整体仍 PARTIAL，真实写入、正式恢复决策 A、C 批及 Phase 2 门禁不变。
+
+## C 批 stdio 桥生命周期验收
+
+C 批在 Windows 三款官方客户端的限定合成验收通过：Codex CLI 需手动重载 MCP，Codex Desktop 需同工作区新开会话；Antigravity App 在硬截止后可由原会话下一次调用按需拉桥，空闲组的新桥触发动作未确认。三个参数仍默认关闭。 [Windows 脱敏归档](phase-1de-c-windows-local-acceptance.md)。阶段整体仍为 PARTIAL，不开放真实数据、正式恢复或后续批次。
