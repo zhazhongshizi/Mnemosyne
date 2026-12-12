@@ -103,6 +103,18 @@ async fn protected_http_and_stdio_share_receipts_and_budget() {
         "content":{"title":"synthetic","body":"蓝😀"}}),
         )
     };
+    let discover = arguments("project_list", json!({}));
+    let (code, without_permit) = http(10, "tools/call", discover.clone()).await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            without_permit["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        json!({"items":[{"project_id":project,"name":"isolated"}],"next_after_project_id":null})
+    );
     let (status_code, denied) = http(1, "tools/call", write("same-key")).await;
     assert_eq!(status_code, 200);
     assert_eq!(denied["error"]["data"]["reason"], "write_permit_required");
@@ -179,6 +191,27 @@ async fn protected_http_and_stdio_share_receipts_and_budget() {
     )
     .await;
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    let permit = || {
+        identity(
+            &dir,
+            &[
+                "project-write-protection-status",
+                project,
+                "--permit-id",
+                issued["permit_id"].as_str().unwrap(),
+            ],
+            None,
+        )["permit"]
+            .clone()
+    };
+    let before = permit();
+    assert_eq!(before["used_writes"], 1);
+    let (code, via_http) = http(11, "tools/call", discover.clone()).await;
+    assert_eq!(code, 200);
+    let via_stdio = rpc(&mut input, &mut output, 12, "tools/call", discover).await;
+    assert_eq!(via_http["result"], without_permit["result"]);
+    assert_eq!(via_stdio["result"], without_permit["result"]);
+    assert_eq!(permit(), before);
     let duplicate = rpc(&mut input, &mut output, 2, "tools/call", write("same-key")).await;
     assert_eq!(duplicate["result"], accepted["result"]);
     let http = http(4, "tools/call", write("blocked")).await;

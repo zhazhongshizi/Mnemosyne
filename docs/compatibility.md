@@ -136,3 +136,7 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 | Windows x86_64 · Antigravity App `2.39.0`（`agy` `1.5.25`）· 保留真实库跨停机新会话只读恢复（`29m 27.88s` 间隔） | **限定范围 `PASS`**（不覆盖首次写入偏离，不扩大至写入或异常断电场景）。`main` @ `d9c92b5`（复用同二进制），正常停机后原位复用保留真实库（`boot_seq = 2`，总运行 `9m 10.68s`），独立短期只读凭据（`< 780s`）与隔离插件 `mnem-bsr` / `mem-bsr`（`agy plugin validate --strict --json` 通过），全新会话**全程 `Request Review` 逐次审批**完成盲读（0 写入、0 本地仓库读取；未授权 UUID 返回 `HTTP 403`）。停机后 `immutable` 校验确认业务表与 2 条记录 SHA-256 100% 不变（仅生命周期与身份审计元数据正常更新）、Win32 `CredEnumerateW = 0 (1168)`、再次精确释放 `HOST-AGY-APP-239-MCP-01` 残留空闲只读桥后 `0` 存活进程。实证暴露纯 MCP 缺少 `project_id` 发现机制（已登记为 `REQ-CAND-04` 后续集成设计候选）。[只读恢复报告](phase-1e-real-db-readonly-recovery.md) |
 
 整体 Phase 1D/1E 仍为 PARTIAL。开放真实写入、正式自举、长期无人值守、异常断电与受管恢复（决策 A 关闭）及 Phase 2 维持原有门禁。
+
+## Phase 1E 合并基线与项目发现
+
+[PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。[合并记录](phase-1e.md#写入许可证与测试就绪判定)保留失败与修复边界。三平台 CI 使用真实 v12 程序和合成 v13 数据验证旧程序拒绝启动。实际保留库迁移未执行。[项目发现](adr/010-project-discovery.md)通过 `tools/list` 判断支持情况，不根据控制版本推断。Codex / Antigravity App 和 CLI 使用新工具均为 NOT RUN。

@@ -415,6 +415,79 @@ async fn agent_stdio_pins_credential_across_reconnect_revocation_and_slot_replac
     )
     .await;
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    let discover = |args| json!({"name":"project_list","arguments":args});
+    let decoded = |body: &Value| -> Value {
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    // The bridge runs in B, but its selector belongs to Alice, who can only read A.
+    let found = rpc(
+        &mut input,
+        &mut output,
+        20,
+        "tools/call",
+        discover(json!({})),
+    )
+    .await;
+    assert_eq!(
+        decoded(&found),
+        json!({"items":[{"project_id":a,"name":"a"}],"next_after_project_id":null})
+    );
+    let invalid = rpc(
+        &mut input,
+        &mut output,
+        21,
+        "tools/call",
+        discover(json!({"principal_id":bob_id})),
+    )
+    .await;
+    assert_eq!(invalid["result"]["isError"], true);
+    let other = admin(&["create-project", "a"]);
+    let other_id = other["project_id"].as_str().unwrap();
+    admin(&["grant", alice_id, other_id, "read"]);
+    let (first_project, last_project) = if a < other_id {
+        (a, other_id)
+    } else {
+        (other_id, a)
+    };
+    let head = rpc(
+        &mut input,
+        &mut output,
+        24,
+        "tools/call",
+        discover(json!({"limit":1})),
+    )
+    .await;
+    assert_eq!(
+        decoded(&head),
+        json!({"items":[{"project_id":first_project,"name":"a"}],"next_after_project_id":first_project})
+    );
+    let tail = rpc(
+        &mut input,
+        &mut output,
+        25,
+        "tools/call",
+        discover(json!({"after_project_id":first_project})),
+    )
+    .await;
+    assert_eq!(
+        decoded(&tail),
+        json!({"items":[{"project_id":last_project,"name":"a"}],"next_after_project_id":null})
+    );
+    admin(&["remove-grant", alice_id, other_id]);
+    admin(&["remove-grant", alice_id, a]);
+    let none = rpc(
+        &mut input,
+        &mut output,
+        22,
+        "tools/call",
+        discover(json!({})),
+    )
+    .await;
+    assert_eq!(
+        decoded(&none),
+        json!({"items":[],"next_after_project_id":null})
+    );
+    admin(&["grant", alice_id, a, "read"]);
     let read = |project| json!({"name":"project_context", "arguments":{"project_id":project}});
     let result = rpc(&mut input, &mut output, 2, "tools/call", read(a)).await;
     let text: Value =
@@ -525,6 +598,20 @@ async fn agent_stdio_pins_credential_across_reconnect_revocation_and_slot_replac
     let denied = rpc(&mut input, &mut output, 6, "tools/call", read(b)).await;
     assert!(
         denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("UNAUTHENTICATED")
+    );
+    let revoked = rpc(
+        &mut input,
+        &mut output,
+        23,
+        "tools/call",
+        discover(json!({})),
+    )
+    .await;
+    assert!(
+        revoked["error"]["message"]
             .as_str()
             .unwrap()
             .contains("UNAUTHENTICATED")
@@ -968,6 +1055,7 @@ async fn stdio_thin_bridge_protocol_integrity_token_rotation_daemon_restart_and_
             "memory_write",
             "project_check_write",
             "project_context",
+            "project_list",
             "session_checkpoint"
         ]
     );

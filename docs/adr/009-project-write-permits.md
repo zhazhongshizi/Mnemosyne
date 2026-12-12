@@ -1,5 +1,7 @@
 # ADR-009 · 项目写入保护与短期许可证
 
+> 后续状态见[合并记录](../phase-1e.md#写入许可证与测试就绪判定)。PR #11 已合入 v13 合成实现，PR #12 修正测试就绪判定。以下保留原阶段记录，未逐项证明的验收标准不据 CI 整体结果改判。
+
 **状态** Proposed · 2026-12-11 · Phase 1E。负责人批准下列决策，设计修订待独立增量复审。配套[实现合同](../phase-1e-write-guard-contract.md)与[合成验收](../phase-1e-write-guard-verification.md)。
 
 ## 背景

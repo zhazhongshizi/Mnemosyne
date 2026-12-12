@@ -4,6 +4,20 @@
 
 整体 Phase 1E 仍为 **PARTIAL**，实际受管恢复按 A 保持关闭。异常断电恢复、Linux/macOS 真实试用、开放真实写入、正式自举、长期无人值守、既有快照/线上恢复及 Phase 2 维持原有门禁。
 
+## 写入许可证与测试就绪判定
+
+[PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。项目保护须由管理员显式启用，未启用项目保留原有写入规则。受保护写入还须满足原有 grant、确切凭据、授权版本、实例、代次、操作、时间及预算要求。详见[实现记录](phase-1e-write-guard-implementation.md)。既有真实库恢复证据来自旧版本，不证明 v13 真实迁移或真实写入已获批准。
+
+| 被测提交 | CI 与审查结论 |
+| --- | --- |
+| #11 分支 `09c07cf` | [48778370929](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48778370929) 4/4 PASS。PR 记录针对修复后的独立增量复审 GO，保留 `5d480b3` 原 NO-GO。 |
+| #11 合并 `5a6cfdb` | [48781706717](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48781706717) 3/4，[Windows 149971535895](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48781706717/job/149971535895) 在 workspace 测试失败。当时仅有通用超时，具体触发原因仍未知。 |
+| #12 审查头 `1c3cb09` → 合并 `0ec0629` | [48928022751](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/48928022751) 4/4 PASS。Windows 150483164733、Linux 150483164812、macOS 150483164745、审计 150483164459。四个测试文件改为核验同实例认证 status、统一 5 秒截止并保留脱敏诊断，生产启动与 CI 配置均未改。 |
+
+### Phase 1D/1E A 批
+
+[项目发现合同](adr/010-project-discovery.md)仅为已认证普通主体提供有界的可读项目列表。HTTP 与 stdio 经同一服务授权。真实工作区接入、客户端重载和空闲桥清理另行验收。本批不改变受管恢复决策 A 或其他阶段门禁。
+
 ## E1 已验证的有限合成流程
 
 在 Linux x86_64 云端、原生 ext4 隔离锚点、Rust/Cargo 1.96.0，用当前源码和锁定依赖执行：

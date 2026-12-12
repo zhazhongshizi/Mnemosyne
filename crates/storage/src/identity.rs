@@ -2,8 +2,8 @@ use mnemosyne_protocol::identity::{AgentCredentialInfo, AgentCredentialPage, Cre
 use mnemosyne_protocol::{
     CredentialBackendKind,
     identity::{
-        AgentId, AgentProject, CredentialId, PrincipalId, ProjectId, ProjectInfo, Scope, SessionId,
-        WorkspaceId, WorkspaceInfo,
+        AgentId, AgentProject, CredentialId, ListProjects, PrincipalId, ProjectId, ProjectInfo,
+        ProjectPage, Scope, SessionId, WorkspaceId, WorkspaceInfo,
     },
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -126,7 +126,71 @@ fn lookup_workspace(
     }
 }
 
+// Keep the cursor on the grant join: a live credential with no matching grant
+// yields one NULL row, whereas a revoked or expired credential yields no row.
+const LIST_PROJECTS: &str = "
+    SELECT g.project_id, p.name
+    FROM identity_agent_credentials c
+    LEFT JOIN identity_project_grants g ON g.principal_id = c.principal_id
+        AND g.project_id > ?4 AND g.scope IN ('read', 'write')
+    LEFT JOIN identity_projects p ON p.project_id = g.project_id
+    WHERE c.credential_id = ?1 AND c.principal_id = ?2
+        AND c.revoked_at_ms IS NULL AND c.expires_at_ms > ?3
+    ORDER BY g.project_id LIMIT ?5";
+
 impl StorageHandle {
+    pub async fn list_projects(
+        &self,
+        agent: AuthenticatedAgent,
+        request: ListProjects,
+    ) -> Result<ProjectPage, StorageError> {
+        let limit = request.limit;
+        if !(1..=mnemosyne_protocol::memory::MAX_PAGE_SIZE).contains(&limit) {
+            return Err(StorageError::InvalidArgument(
+                "page limit must be between 1 and 16".into(),
+            ));
+        }
+        let after = request
+            .after_project_id
+            .map(|id| id.0.to_string())
+            .unwrap_or_default();
+        self.read_at_security_time(self.default_options(), move |conn, now| {
+            let mut stmt = conn.prepare_cached(LIST_PROJECTS).map_err(db)?;
+            let mut rows = stmt
+                .query(params![
+                    agent.credential_id.0.to_string(),
+                    agent.principal_id.0.to_string(),
+                    now,
+                    after,
+                    limit + 1
+                ])
+                .map_err(db)?;
+            let mut row = rows
+                .next()
+                .map_err(db)?
+                .ok_or(StorageError::Unauthenticated)?;
+            let mut items = Vec::new();
+            while !matches!(row.get_ref(0).map_err(db)?, rusqlite::types::ValueRef::Null) {
+                items.push(ProjectInfo {
+                    project_id: ProjectId(id(row, 0).map_err(db)?),
+                    name: row.get(1).map_err(db)?,
+                });
+                let Some(next) = rows.next().map_err(db)? else {
+                    break;
+                };
+                row = next;
+            }
+            let more = items.len() > usize::from(limit);
+            items.truncate(usize::from(limit));
+            let next_after_project_id = items.last().filter(|_| more).map(|p| p.project_id);
+            Ok(ProjectPage {
+                items,
+                next_after_project_id,
+            })
+        })
+        .await
+    }
+
     pub async fn list_agent_credentials(
         &self,
         principal_id: PrincipalId,
@@ -538,4 +602,28 @@ pub(crate) fn project_access(
                 },
             ).optional().map_err(db)?;
     Ok(record.unwrap_or(ProjectAccess::Unauthenticated))
+}
+
+#[cfg(test)]
+#[test]
+fn project_list_seeks_authorized_range_without_sorting() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::apply_migrations(&mut conn, crate::DAEMON_BOOTSTRAP_MIGRATIONS).unwrap();
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {LIST_PROJECTS}"))
+        .unwrap();
+    let plan = stmt
+        .query_map(params!["credential", "principal", 1, "bound", 9], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("SEARCH c ") && plan.contains("SEARCH g ") && plan.contains("SEARCH p "),
+        "{plan}"
+    );
+    assert!(plan.contains("(principal_id=? AND project_id>?)"), "{plan}");
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
 }

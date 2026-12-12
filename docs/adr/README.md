@@ -12,4 +12,6 @@
 | [006 通信与凭据安全](006-security.md) | **accepted** | 本地受认证 HTTP + `mnemosyne mcp` `stdio` 薄桥、OS 安全凭据存储与无桌面 Linux `0700`/`0600` 分级安全回退（禁静默明文降级）、WSL2 Interop 跨边界策略 |
 | [007 工程规范与治理](007-release.md) | **accepted** | `MIT OR Apache-2.0` 双许可、Rust Edition 2024 / `1.96.0`、MSRV 实测原则、`cargo-audit` + `cargo-deny` 审计、GitHub Actions 全量 40 位 Commit SHA 锁定 |
 
-Phase 1E 候选：[ADR-009 项目写入保护与短期许可证](009-project-write-permits.md)，状态 **Proposed**。
+Phase 1E 候选：[ADR-008 受限离线封存与恢复](008-offline-recovery.md) 和[ADR-009 项目写入保护与短期许可证](009-project-write-permits.md)，状态均为 **Proposed**。写入许可证已在合成范围合并，见[阶段记录](../phase-1e.md#写入许可证与测试就绪判定)。
+
+Phase 1D/1E A 批：[ADR-010 普通 Agent 的 MCP 项目发现](010-project-discovery.md)，状态 **Accepted**。

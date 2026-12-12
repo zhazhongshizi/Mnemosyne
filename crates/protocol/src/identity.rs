@@ -159,6 +159,45 @@ pub struct ProjectInfo {
     pub name: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListProjects {
+    /// Maximum number of readable projects to return (default 8).
+    #[serde(default = "default_project_limit")]
+    #[schemars(range(min = 1, max = 16))]
+    pub limit: u16,
+    /// Exclusive lower bound from the preceding page, in canonical UUID form.
+    #[serde(
+        default,
+        deserialize_with = "project_cursor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        with = "String",
+        regex(pattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    )]
+    pub after_project_id: Option<ProjectId>,
+}
+
+fn default_project_limit() -> u16 {
+    8
+}
+
+fn project_cursor<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ProjectId>, D::Error> {
+    let text = String::deserialize(d)?;
+    let id = Uuid::parse_str(&text)
+        .ok()
+        .filter(|id| id.to_string() == text)
+        .ok_or_else(|| serde::de::Error::custom("expected a canonical project UUID"))?;
+    Ok(Some(ProjectId(id)))
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectPage {
+    pub items: Vec<ProjectInfo>,
+    pub next_after_project_id: Option<ProjectId>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorkspaceInfo {
     pub workspace_id: WorkspaceId,
