@@ -84,10 +84,10 @@ fn id_key(val: &Value) -> Option<String> {
     }
 }
 
-fn inspect_frame(line: &str) -> Result<ParsedFrame, Option<Value>> {
-    let parsed: Value = serde_json::from_str(line).map_err(|_| None)?;
+fn inspect_frame(line: &[u8]) -> Result<ParsedFrame, i64> {
+    let parsed: Value = serde_json::from_slice(line).map_err(|_| -32700)?;
     let Some(obj) = parsed.as_object() else {
-        return Err(None);
+        return Err(-32600);
     };
     let id = obj.get("id").cloned().filter(|v| !v.is_null());
     let method = obj.get("method").and_then(Value::as_str).map(str::to_owned);
@@ -95,7 +95,7 @@ fn inspect_frame(line: &str) -> Result<ParsedFrame, Option<Value>> {
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
         || method.as_ref().is_none_or(String::is_empty)
     {
-        return Err(None);
+        return Err(-32600);
     }
 
     let cancel_target_id = if method.as_deref() == Some("notifications/cancelled") {
@@ -107,7 +107,7 @@ fn inspect_frame(line: &str) -> Result<ParsedFrame, Option<Value>> {
         None
     };
 
-    let compact = serde_json::to_string(&parsed).map_err(|_| id.clone())?;
+    let compact = serde_json::to_string(&parsed).map_err(|_| -32600)?;
     Ok(ParsedFrame {
         raw_json: compact,
         id,
@@ -390,16 +390,13 @@ where
             if frame.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let frame = std::str::from_utf8(&frame)
-                .map_err(|_| None)
-                .and_then(inspect_frame);
-            let frame = match frame {
+            let frame = match inspect_frame(&frame) {
                 Ok(frame) => frame,
-                Err(id) => {
+                Err(code) => {
                     queue_output(
                         format_jsonrpc_error(
-                            id.unwrap_or(Value::Null),
-                            -32700,
+                            Value::Null,
+                            code,
                             "INVALID_ARGUMENT: malformed JSON-RPC frame",
                         ),
                         None,
@@ -668,7 +665,9 @@ async fn forward_jsonrpc_frame(
     gate: &DispatchGate,
 ) -> Option<String> {
     let mut preconnect_attempt = 0_usize;
-    let mut reloaded_auth = false;
+    // This single per-frame retry budget spans handshake, notification and
+    // application dispatch. Two different instances are not a stable verdict.
+    let mut first_rejection = None;
     let is_initialize = frame.method.as_deref() == Some("initialize");
     let error = |code, message: &str| {
         frame
@@ -766,13 +765,13 @@ async fn forward_jsonrpc_frame(
                     "UNAVAILABLE: upstream interrupted or timed out; result unknown; request not auto-replayed",
                 );
             }
-            Ok(response) if response.authentication_rejected && !reloaded_auth => {
+            Ok(response) if response.authentication_rejected && first_rejection.is_none() => {
                 invalidate_link(cache, &token).await;
-                reloaded_auth = true;
+                first_rejection = Some(endpoint.instance_id);
             }
             Ok(response) if response.authentication_rejected => {
                 let reply = error(-32002, "UNAUTHENTICATED: daemon rejected the credential");
-                if config.exit_on_auth_failure {
+                if config.exit_on_auth_failure && first_rejection == Some(endpoint.instance_id) {
                     let session = cache.lock().await;
                     if session
                         .token

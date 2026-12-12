@@ -214,9 +214,16 @@ async fn idle_survives_concurrent_notification_ping_and_flush_then_resets() {
     assert!(!b.task.is_finished());
     // Invalid frames are answered but are not keepalives. A partial frame
     // cannot hold the bridge while the sender keeps stdin open either.
-    b.input.write_all(b" \n{}\n{").await.unwrap();
-    let invalid = b.lines.next_line().await.unwrap().unwrap();
-    assert!(invalid.contains("INVALID_ARGUMENT"));
+    b.input.write_all(b" \n{}\n{\n{").await.unwrap();
+    for expected in [-32600, -32700] {
+        let line = timeout(WAIT, b.lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let invalid: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(invalid["error"]["code"], expected);
+    }
     advance_while_busy(500).await;
     assert!(b.task.is_finished());
     b.stopped("").await;
@@ -471,4 +478,29 @@ async fn runtime_bounds_a_stalled_stdout_even_with_auth_shutdown_enabled() {
     advance_while_busy(2200).await;
     let err = timeout(WAIT, b.task).await.unwrap().unwrap().unwrap_err();
     assert!(err.to_string().contains("runtime deadline"));
+}
+
+#[tokio::test]
+async fn tagged_rejections_across_instances_exhaust_one_frame_not_the_bridge() {
+    let mut peer = Peer::new().await;
+    peer.config.exit_on_auth_failure = true;
+    let mut b = peer.start(4096);
+    b.send("tools/call", Some(10)).await;
+    let first = peer.received("tools/call", Some(10)).await;
+    // Switch discovery before allowing the first instance's response through.
+    let mut next = peer.ep.clone();
+    next.instance_id = Uuid::new_v4();
+    fs::remove_file(&peer.config.paths.endpoint_file).unwrap();
+    write_endpoint_atomic(&peer.config.paths, &next).unwrap();
+    peer.respond(first, 401, true, Value::Null).await;
+    peer.ep = next;
+    let second = peer.received("tools/call", Some(10)).await;
+    peer.respond(second, 401, true, Value::Null).await;
+    assert!(b.reply(10).await.to_string().contains("UNAUTHENTICATED"));
+    // No third send of id 10, nor any permanent-auth decision for this new link.
+    b.send("ping", Some(11)).await;
+    peer.ok(peer.received("ping", Some(11)).await, 11).await;
+    b.reply(11).await;
+    b.input.shutdown().await.unwrap();
+    b.stopped("").await;
 }
