@@ -41,3 +41,7 @@ agy plugin validate $exportDir --strict
 4. AGY Windows 定向探针（协调者转交）：CLI 1.5.25，A 不排除、B 只排除 mcp_config.json、C 排除整插件目录。三组 strict validate 均识别一个 MCP，直接 stdio 对照均正常；普通 Git 加入干跑 A 两文件、B 仅 manifest、C 均不加入。隔离 CLI 三组 plugin list 为空、mcp list 无服务，A 正控也未发现，**无法归因于 Git 排除**。ACP A 初始化成功但建会话需登录；B/C ACP 与 App 2.39.0.0 未测。这不是对本分支生成文件的端到端验证。
 5. 下次由本机 Agent 在人工监督下使用独立获准测试账号，三份独立空合成 Git 根，先做 A 正控，再比较 B/C；复制**无凭据和机器秘密的独立合成探针**，不得把当前导出文件放到未排除目录。逐项记录 validate、发现、新桥、工具枚举、实际调用、逐次 Request Review（Turbo 关闭）和人工拒绝。A 失败记环境/发现阻塞，只有 A 成功 B/C 失败才调查排除差异。Codex 另核 trusted project、角色工具集、prompt 与拒绝。任何全局信任写入未授权则停，按 NOT RUN 记账。不跑真实项目或付费模型。
 6. 异常立即停，记录脱敏分类：版本或环境、Git 保护、身份/许可、静态格式、未发现、桥连接、工具/审批、清理冲突。关闭测试客户端，精确撤权撤凭据、确认合成桥 PID 和实例、按清单移除、停机并核对无残留；不杀同名邻居，不自动重发或覆盖。保留异常现场，人工核对后仅清独立合成目录。
+
+## 最终 Windows 本机合成记录
+
+见[脱敏归档](phase-1de-b-windows-local-acceptance.md)。上文未登录 CLI 探针保留为历史证据；后续 Antigravity App 独立无秘密 A/B/C 全过，不能代替生成插件端到端验证。Codex 生成配置的 Windows CLI 和 Desktop 已通过。自动安装仍关闭。

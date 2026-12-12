@@ -143,4 +143,4 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 
 ## Phase 1D/1E B · 工作区配置（合成验证）
 
-[本地交付与 Windows 验收清单](phase-1de-workspace-config.md)：Codex 仅新建已精确排除的项目 TOML。Antigravity 仅预览与仓外私有导出。两者当前版本的本批官方客户端加载及审批均为 unknown；未开放真实接入。
+[本地交付与 Windows 验收清单](phase-1de-workspace-config.md)：Codex 仅新建已精确排除的项目 TOML。Antigravity 仅预览与仓外私有导出。B 批限定合成验收通过。Windows Codex CLI／Desktop 加载生成配置通过，桌面逐次审批及拒绝通过；Antigravity 仅通过仓外导出、校验、直连和独立无秘密探针，生成插件 App 全链路仍未验证。Antigravity 自动安装关闭；Linux/macOS 官方客户端 NOT RUN。 [Windows 证据](phase-1de-b-windows-local-acceptance.md)。ACP 登录会话 NOT RUN；未开放真实接入。
