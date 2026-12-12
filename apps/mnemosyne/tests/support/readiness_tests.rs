@@ -279,12 +279,18 @@ fn guard_terminates_blocked_child_on_unwind() {
     );
     assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none());
     let stderr = capture(child.0.as_mut().unwrap().stderr.take().unwrap());
+    let deadline = Instant::now() + BUDGET;
     let failure = std::panic::catch_unwind(move || {
         let _owned = child;
         panic!("synthetic probe panic");
     });
     assert!(failure.is_err());
-    assert!(stderr.recv_timeout(BUDGET).is_ok());
+    assert!(
+        stderr
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+    );
+    assert!(Instant::now() < deadline, "guard waited for natural exit");
 }
 
 #[test]
