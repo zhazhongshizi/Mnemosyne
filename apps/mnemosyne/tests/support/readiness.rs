@@ -86,6 +86,14 @@ struct Probe {
 }
 
 fn decode(code: Option<i32>, stdout: &[u8], stderr: &[u8], expected: Uuid) -> Probe {
+    // LIMIT + 1 marks truncation. A valid JSON prefix can conceal an invalid tail.
+    if code == Some(0) && stdout.len() as u64 > LIMIT {
+        return Probe {
+            code,
+            error: "oversized_status",
+            ready: None,
+        };
+    }
     let body = serde_json::from_slice::<Value>(stdout).unwrap_or_default();
     let error = match (code, body["state"].as_str()) {
         (Some(0), Some("running")) if body["status"]["instance_id"] == expected.to_string() => {

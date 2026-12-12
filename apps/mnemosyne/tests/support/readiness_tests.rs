@@ -35,6 +35,14 @@ fn child_fixture() {
             eprintln!("protected DACL /private/path Authorization: Bearer fake-secret");
             std::process::exit(3);
         }
+        Ok("park") => {
+            // Signal startup independently of stdin, then outlive the assertion window.
+            std::io::stdout()
+                .write_all(&vec![b'x'; LIMIT as usize + 1])
+                .unwrap();
+            std::io::stdout().flush().unwrap();
+            thread::sleep(BUDGET * 3);
+        }
         Ok("flood") => {
             let bytes = vec![b'x'; LIMIT as usize * 4];
             std::io::stdout().write_all(&bytes).unwrap();
@@ -255,8 +263,21 @@ fn blocked_real_status_is_terminated_and_closes_connection_at_deadline() {
 }
 
 #[test]
-fn guard_closes_child_pipes_even_on_unwind() {
-    let mut child = synthetic();
+fn guard_terminates_blocked_child_on_unwind() {
+    let mut child = StdChildGuard(Some(
+        fixture("park")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let started = capture(child.0.as_mut().unwrap().stdout.take().unwrap());
+    assert_eq!(
+        started.recv_timeout(BUDGET).unwrap().len(),
+        LIMIT as usize + 1
+    );
+    assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none());
     let stderr = capture(child.0.as_mut().unwrap().stderr.take().unwrap());
     let failure = std::panic::catch_unwind(move || {
         let _owned = child;
@@ -264,4 +285,23 @@ fn guard_closes_child_pipes_even_on_unwind() {
     });
     assert!(failure.is_err());
     assert!(stderr.recv_timeout(BUDGET).is_ok());
+}
+
+#[test]
+fn truncated_success_cannot_hide_invalid_trailing_output() {
+    let id = Uuid::new_v4();
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "state": "running", "status": {"instance_id": id}
+    }))
+    .unwrap();
+    bytes.resize(LIMIT as usize, b' ');
+    assert_eq!(decode(Some(0), &bytes, b"", id).ready, Some(id));
+    bytes.extend_from_slice(b" !invalid");
+    let prefix = capture(std::io::Cursor::new(bytes))
+        .recv_timeout(BUDGET)
+        .unwrap();
+    assert_eq!(prefix.len(), LIMIT as usize + 1);
+    let result = decode(Some(0), &prefix, b"", id);
+    assert!(result.ready.is_none());
+    assert_eq!(result.error, "oversized_status");
 }
