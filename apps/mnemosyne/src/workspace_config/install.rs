@@ -1,7 +1,6 @@
 use super::*;
 use mnemosyne_platform::{
-    DataDirLock, ensure_private_dir, read_private_file_checked, verify_private_file,
-    write_private_file_atomic,
+    ensure_private_dir, read_private_file_checked, verify_private_file, write_private_file_atomic,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -90,6 +89,35 @@ fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
         }
         return Ok(());
     }
+    for ancestor in t.root.ancestors().skip(1) {
+        if !absent(&ancestor.join(".git")) {
+            return Err(GIT);
+        }
+    }
+    // Never turn a project operation into an edit of Codex's global config.
+    let home = env::home_dir().ok_or(PATH)?;
+    if home.canonicalize().map_err(|_| PATH)? == t.root {
+        return Err(PATH);
+    }
+    if let Some(config) = env::var_os("CODEX_HOME") {
+        let config = PathBuf::from(config);
+        if !config.is_absolute() {
+            return Err(PATH);
+        }
+        let global = if absent(&config) {
+            config
+                .parent()
+                .ok_or(PATH)?
+                .canonicalize()
+                .map_err(|_| PATH)?
+                .join(config.file_name().ok_or(PATH)?)
+        } else {
+            config.canonicalize().map_err(|_| PATH)?
+        };
+        if global.starts_with(&t.root) || t.root.starts_with(&global) {
+            return Err(PATH);
+        }
+    }
     managed_key(&t.root.join(".git"), true).map_err(|_| GIT)?;
     managed_key(&t.root.join(".git/info/exclude"), false).map_err(|_| GIT)?;
     if !absent(&t.root.join(".git/commondir")) {
@@ -175,12 +203,12 @@ fn record(t: &Target) -> Result<Option<Receipt>> {
     Ok(Some(serde_json::from_slice(&bytes).map_err(|_| CONFLICT)?))
 }
 
-fn lock(t: &Target) -> Result<DataDirLock> {
-    DataDirLock::try_acquire(
-        &t.paths.data_dir.join("workspace-config.lock"),
-        Uuid::new_v4(),
-    )
-    .map_err(|_| "local configuration lock unavailable")
+pub(super) fn lock(t: &Target) -> Result<fs::File> {
+    let lock = mnemosyne_platform::fs_sec::open_configuration_lock(&t.paths.data_dir)
+        .map_err(|_| "local configuration lock unavailable")?;
+    lock.try_lock()
+        .map_err(|_| "local configuration lock busy")?;
+    Ok(lock)
 }
 
 fn identity(path: &Path) -> Result<(String, String)> {
@@ -287,15 +315,14 @@ pub(super) fn destination(
     Ok(Some((principal_hash, binding, value)))
 }
 
-pub(super) async fn apply(
+pub(super) fn apply(
     o: &Options,
     t: &Target,
     files: &[&str],
     packet: &[String],
     principal: PrincipalId,
 ) -> Result<Value> {
-    let _guard = lock(t)?;
-    preflight(t, files).await?;
+    verify_dirs(t, files)?;
     let Some((principal_hash, binding, value)) = destination(o, t, files, packet, principal)?
     else {
         return Ok(json!({"action":"unchanged"}));
@@ -351,16 +378,7 @@ pub(super) async fn apply(
         };
         let bytes = serde_json::to_vec(&r).map_err(|_| BLOCK)?;
         write_private_file_atomic(&t.paths.data_dir.join(RECORD), &bytes).map_err(|_| BLOCK)?;
-        for (linked, (src, name)) in staged.iter().zip(files).enumerate() {
-            let target = t.root.join(name);
-            if managed_key(&parent, true).ok().as_ref() != Some(&r.parent_key)
-                || fs::hard_link(src, target).is_err()
-            {
-                rollback(t, files, &r, linked)?;
-                return Err(CONFLICT);
-            }
-            fs::remove_file(src).map_err(|_| BLOCK)?;
-        }
+        publish(t, &parent, &staged, files, &r)?;
         if match_owner(o, t, files, &r).is_err() {
             rollback(t, files, &r, files.len())?;
             return Err(BLOCK);
@@ -376,4 +394,81 @@ pub(super) async fn apply(
     }
     fs::remove_dir(staging).map_err(|_| BLOCK)?;
     result
+}
+
+fn publish(
+    t: &Target,
+    parent: &Path,
+    staged: &[PathBuf],
+    files: &[&str],
+    r: &Receipt,
+) -> Result<()> {
+    for (linked, (src, name)) in staged.iter().zip(files).enumerate() {
+        let target = t.root.join(name);
+        if managed_key(parent, true).ok().as_ref() != Some(&r.parent_key)
+            || fs::hard_link(src, target).is_err()
+        {
+            rollback(t, files, r, linked)?;
+            return Err(CONFLICT);
+        }
+        fs::remove_file(src).map_err(|_| BLOCK)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn second_file_race_rolls_back_first_and_preserves_competing_file() {
+        let tmp = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(Uuid::new_v4().to_string());
+        ensure_private_dir(&tmp).unwrap();
+        let dest = tmp.join("export");
+        ensure_private_dir(&dest).unwrap();
+        let paths =
+            mnemosyne_platform::resolve_and_prepare_paths(Some(&tmp.join("data")), None).unwrap();
+        let key = managed_key(&dest, true).unwrap();
+        let t = Target {
+            source: dest.clone(),
+            source_key: key.clone(),
+            root: dest.clone(),
+            key: key.clone(),
+            export: true,
+            paths,
+            runtime: tmp.clone(),
+        };
+        let names = ["mcp_config.json", "plugin.json"];
+        let staged = [tmp.join("stage1"), tmp.join("stage2")];
+        for name in &staged {
+            write_private_file_atomic(name, b"synthetic").unwrap();
+        }
+        let r = Receipt {
+            client: Client::Antigravity,
+            role: Role::Read,
+            project: Uuid::new_v4(),
+            workspace: Uuid::new_v4(),
+            root_key: key.clone(),
+            source_key: key.clone(),
+            parent_key: key,
+            principal_hash: "synthetic".into(),
+            files: staged.iter().map(|p| identity(p).unwrap()).collect(),
+        };
+        write_private_file_atomic(
+            &t.paths.data_dir.join(RECORD),
+            &serde_json::to_vec(&r).unwrap(),
+        )
+        .unwrap();
+        fs::write(dest.join("plugin.json"), "competing").unwrap();
+        assert_eq!(publish(&t, &dest, &staged, &names, &r), Err(CONFLICT));
+        assert!(absent(&dest.join("mcp_config.json")));
+        assert_eq!(
+            fs::read_to_string(dest.join("plugin.json")).unwrap(),
+            "competing"
+        );
+        assert!(record(&t).unwrap().is_none());
+        fs::remove_dir_all(tmp).unwrap();
+    }
 }

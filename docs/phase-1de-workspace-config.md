@@ -5,10 +5,10 @@
 ## 合同
 
 - 仅限受治理的原生本地文件系统，单账户、独占维护、已关闭相关客户端。显式指定已经运行的合成实例的私有数据目录、可选运行基址（缺省为数据目录下 runtime）、明确的 file / os-keyring 后端。拒绝链接祖先、UNC、相对路径、控制字符、参数插值、非 UTF-8、WSL 映射和身份不符。使用当前可信可执行文件的绝对路径；安装后不要移动或替换程序。Windows 扩展长度路径由 PAL 产生，客户端是否支持仍须实测。预览只返回相对目标和脱敏模板，目的地预检为 false 时不得照抄模板。
-- 用管理员 LookupWorkspace 按路径及对象核对登记，再比对 project / workspace / native 环境 / 规范路径。普通 selector 不是 Bearer；用签发记录关联 principal、确定已提交且未撤销，由受控后端读取同一 selector，以普通身份只读调用 `project_list(limit=2)`，只接受显式目标唯一可见且无下一页；不读取 checkpoint。管理查询正向核对 grant.scope，读方必须恰好为 read。写方额外要求保护开启、当前实例/时钟有效、精确凭据与主体、授权版本及写入代次一致的 active permit、首轮双操作配额（write 和 checkpoint 各一次，8/12 KiB）、仍有剩余额度。不签发或消费许可证；后续调用仍由服务端逐笔判定。到期、撤销、解绑、切换等变化不靠配置文件执行授权。切换之前先收权、撤凭据、确认旧桥退出。不要提升交付中主体的 scope 或扩大项目集合。
+- 用管理员 LookupWorkspace 按路径及对象核对登记，再比对 project / workspace / native 环境 / 规范路径。普通 selector 不是 Bearer；用签发记录关联 principal、确定已提交且未撤销，由受控后端读取同一 selector，以普通身份只读调用 `project_list(limit=2)`，只接受显式目标唯一可见且无下一页；不读取 checkpoint。管理查询正向核对 grant.scope，读方必须恰好为 read。写方额外要求保护开启、当前实例/时钟有效、精确凭据与主体、授权版本及写入代次一致的 active permit、首轮双操作配额（write 和 checkpoint 各一次，8/12 KiB）、实际证有效跨度 1–720000 ms、到期不晚于凭据和运行截止且仍有剩余额度。不签发或消费许可证；后续调用仍由服务端逐笔判定。到期、撤销、解绑、切换等变化不靠配置文件执行授权。切换之前先收权、撤凭据、确认旧桥退出。不要提升交付中主体的 scope 或扩大项目集合。
 - 每个数据目录同时最多一份活动交付。首次交付将主体指纹绑定至项目、客户端、角色；移除后保留该非秘密绑定，不允许换角色或共用主体。按项目、客户端、读写角色使用不同普通主体。只核对本工具管理的配置，不扫描其他客户端、服务器或用户全局配置。写角色只在隔离合成实例使用、仍需逐次审批。Antigravity 不声称有工具白名单，权限以服务端为准。
-- **Codex**：信任已核验的项目后，固定 `.codex/config.toml`，独立 mnemosyne_r / mnemosyne_w 服务、prompt、角色工具白名单。已有任何文件（含其他服务）均不覆盖、不合并。只接受标准 Git 主工作区，要求操作者先在本地 `.git/info/exclude` 独占一行 `/.codex/config.toml`。不改共享规则、全局配置或 .gitignore。逐项核对 git ls-files（含大小写别名）及 check-ignore -v 的实际来源和精确规则，拒绝已跟踪、负规则、宽泛规则、linked worktree。保留排除直至清场。Git 忽略不防强行 add；禁止并发修改 Git 和客户端配置。项目及 Git 程序须可信。
-- **Antigravity**：不安装到工作区，不改全局设置。只允许预览或明确导出到 Git 之外、现有独占空目录 mnem-r 或 mnem-w，产生 mcp_config.json、plugin.json（固定短名称与独立服务键）。导出不代表安装或发现。使用 [官方插件格式](https://antigravity.google/docs/build-plugins)，不走独立 .agents/mcp_config.json。Codex 参照[官方 MCP 文档](https://developers.openai.com/codex/mcp/)及仓库 Phase 1D 适配器。
+- **Codex**：信任已核验的项目后，固定 `.codex/config.toml`，独立 mnemosyne_r / mnemosyne_w 服务、prompt、角色工具白名单。已有任何文件（含其他服务）均不覆盖、不合并。只接受标准 Git 主工作区，要求操作者先在本地 `.git/info/exclude` 独占一行 `/.codex/config.toml`。不改共享规则、全局配置或 .gitignore。逐项核对 git ls-files（含大小写别名）及 check-ignore -v 的实际来源和精确规则，拒绝已跟踪、负规则、宽泛规则、linked worktree、Git 嵌套根、用户主目录和与 CODEX_HOME 重叠的目标。保留排除直至清场。Git 忽略不防强行 add；禁止并发修改 Git 和客户端配置。项目及 Git 程序须可信。
+- **Antigravity**：不安装到工作区，不改全局设置。只允许预览或明确导出到 Git 之外、仅限私有数据目录下预建的 workspace-config-exports/mnem-r 或 workspace-config-exports/mnem-w 独占空目录（父目录也须受保护），产生 mcp_config.json、plugin.json（固定短名称与独立服务键）。导出不代表安装或发现。使用 [官方插件格式](https://antigravity.google/docs/build-plugins)，不走独立 .agents/mcp_config.json。Codex 参照[官方 MCP 文档](https://developers.openai.com/codex/mcp/)及仓库 Phase 1D 适配器。
 - 每份配置最多 16 KiB；普通 selector 和本机路径只进本地文件，不输出原文。调用 Git 用 argv、净化环境、每次 3s / 4096 B 上限；授权检查外层 15s。文件系统和本机凭据提供者不承诺硬实时。锁定私有清单，预写父目录与文件对象身份和 SHA-256，在 .git 内或仓外私有目录准备权限受限的临时文件，硬链接原子创建、绝不覆盖；不支持硬链接即拒绝。逐文件操作，不宣称清单与多文件跨卷事务。普通发布冲突回滚已发布且仍匹配条目；崩溃、状态矛盾、清理失败保留排除并人工核对，勿强删或重复交付。预先存在、被编辑、同内容但对象替换、归属不符均拒绝接管。空目录、锁和角色绑定可保留。预检不是授权锁，不解决同 OS 用户恶意并发替换或完整 TOCTOU。
 - remove 仅核对本地对象和清单，不依赖有效凭据或在线服务。不撤权、不停止旧桥。正式恢复 A、C 批、托管、Hooks、Phase 2 和真实库未开启。
 
@@ -28,7 +28,7 @@ $cx = $binding + @('--client','codex','--agent-credential',$reader)
 git -C $root status --porcelain --untracked-files=all
 # 关闭并核对桥，撤权、撤销该普通凭据后
 & $bin @common remove @cx --confirm
-# $exportDir 是另建的、仓外私有空目录 mnem-r；$agyReader 属于另一主体
+# $exportDir 是另建的、仓外私有空目录 $data/workspace-config-exports/mnem-r；$agyReader 属于另一主体
 $ag = $binding + @('--client','antigravity','--agent-credential',$agyReader,'--export-dir',$exportDir)
 & $bin @common preview @ag
 & $bin @common export @ag --confirm

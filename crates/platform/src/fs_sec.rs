@@ -90,6 +90,11 @@ pub fn verify_private_file(path: &Path) -> Result<(), PlatformError> {
     verify_open_object(path, &file, false, true)
 }
 
+/// Like the daemon lock, but never writes or truncates diagnostic contents.
+pub fn open_configuration_lock(data_dir: &Path) -> Result<fs::File, PlatformError> {
+    open_private_lock(&data_dir.join("workspace-config.lock"), true)
+}
+
 pub(crate) fn open_private_lock(path: &Path, create: bool) -> Result<fs::File, PlatformError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         verify_private_dir(parent)?;

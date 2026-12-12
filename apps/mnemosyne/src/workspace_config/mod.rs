@@ -1,4 +1,5 @@
 //! Workspace configuration is delivery, never an authorization source.
+#[path = "../../../../plugins/workspace_config.rs"]
 mod adapters;
 mod install;
 
@@ -68,12 +69,12 @@ pub struct Options {
     client: Client,
     #[arg(long, value_enum, default_value_t = Role::Read)]
     role: Role,
-    /// Existing empty private directory named mnem-r or mnem-w, outside Git. Antigravity export only.
+    /// Existing empty private <data>/workspace-config-exports/mnem-r or mnem-w. Antigravity export only.
     #[arg(long)]
     export_dir: Option<PathBuf>,
     /// Public selector only; never supply a token. Not needed for removal.
     #[arg(long)]
-    agent_credential: Option<Uuid>,
+    agent_credential: Option<String>,
     /// Confirm exclusive local maintenance with clients closed.
     #[arg(long)]
     confirm: bool,
@@ -159,15 +160,15 @@ impl Options {
             (Client::Antigravity, Action::Preview, None) => {}
             (Client::Antigravity, Action::Export | Action::Remove | Action::Preview, Some(dir)) => {
                 let dir = private_root(dir)?;
-                if dir.file_name().and_then(|n| n.to_str())
-                    != Some(if self.role == Role::Read {
-                        "mnem-r"
-                    } else {
-                        "mnem-w"
-                    })
-                    || [&t.source, &t.paths.data_dir, &t.runtime]
-                        .into_iter()
-                        .any(|p| dir.starts_with(p) || p.starts_with(&dir))
+                let base = private_root(&t.paths.data_dir.join("workspace-config-exports"))?;
+                let name = if self.role == Role::Read {
+                    "mnem-r"
+                } else {
+                    "mnem-w"
+                };
+                if dir != base.join(name)
+                    || dir.starts_with(&t.runtime)
+                    || t.runtime.starts_with(&dir)
                 {
                     return Err(PATH);
                 }
@@ -187,6 +188,8 @@ impl Options {
         }
         let cred = CredentialId(
             self.agent_credential
+                .as_deref()
+                .and_then(|s| Uuid::parse_str(s).ok())
                 .ok_or("--agent-credential selector required")?,
         );
         let (backend, expected) = match policy {
@@ -215,11 +218,19 @@ impl Options {
                 &cred.0.to_string(),
             ],
         )?;
+        // Keep the private lock across preflight and the last authorization
+        // check. No Git subprocess may delay publication after that check.
+        let _guard = (self.action != Action::Preview)
+            .then(|| install::lock(&t))
+            .transpose()?;
         let git = if self.client == Client::Antigravity && !t.export {
             Err(PATH)
         } else {
             install::preflight(&t, &layout).await
         };
+        if self.action != Action::Preview {
+            git?;
+        }
         let principal = tokio::time::timeout(
             Duration::from_secs(15),
             self.authorize(&t, cred, policy, expected),
@@ -234,9 +245,7 @@ impl Options {
                 "--data-dir","<data>","--runtime-dir","<runtime>","--credential-backend",backend,"mcp","--agent-credential","<selector>"])?}),
             );
         }
-        git?;
-
-        install::apply(&self, &t, &layout, &packet, principal).await
+        install::apply(&self, &t, &layout, &packet, principal)
     }
 
     async fn authorize(
@@ -311,15 +320,34 @@ impl Options {
         }
         match self.role {
             Role::Read if status["grant"]["scope"] == "read" => Ok(principal),
-            Role::Write if permit_matches(&status, principal, cred) => Ok(principal),
+            Role::Write
+                if permit_matches(&status, principal, cred, info.expires_at_ms.ok_or(ACCESS)?) =>
+            {
+                Ok(principal)
+            }
             _ => Err(ACCESS),
         }
     }
 }
 
-fn permit_matches(status: &Value, principal: PrincipalId, cred: CredentialId) -> bool {
+fn permit_matches(
+    status: &Value,
+    principal: PrincipalId,
+    cred: CredentialId,
+    credential_expiry: i64,
+) -> bool {
     let p = &status["permit"];
-    status["state"] == "protected"
+    let (Some(issued), Some(expires), Some(deadline)) = (
+        p["issued_at_ms"].as_i64(),
+        p["expires_at_ms"].as_i64(),
+        p["run_deadline_ms"].as_i64(),
+    ) else {
+        return false;
+    };
+    matches!(expires.checked_sub(issued), Some(1..=720_000))
+        && expires <= deadline
+        && expires <= credential_expiry
+        && status["state"] == "protected"
         && status["grant"]["scope"] == "write"
         && p["state"] == "active"
         && p["project_id"] == status["project_id"]
@@ -341,4 +369,25 @@ fn permit_matches(status: &Value, principal: PrincipalId, cred: CredentialId) ->
                         .any(|op| op["operation"] == *name && op["max_writes"] == 1)
                 })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn permit_delivery_obeys_effective_window_and_both_deadlines() {
+        let principal = PrincipalId(Uuid::new_v4());
+        let credential = CredentialId(Uuid::new_v4());
+        let mut s = json!({"project_id":"p","state":"protected","grant":{"scope":"write","auth_version":1},"write_generation":1,
+        "permit":{"project_id":"p","state":"active","principal_id":principal,"credential_id":credential,"auth_version":1,"write_generation":1,
+        "issued_at_ms":100,"expires_at_ms":720100,"run_deadline_ms":720200,"max_writes":2,"max_total_bytes":12288,"max_bytes_per_write":8192,
+        "used_bytes":0,"used_writes":0,"operations":[{"operation":"memory_write","max_writes":1},{"operation":"session_checkpoint","max_writes":1}]}});
+        assert!(permit_matches(&s, principal, credential, 720100));
+        assert!(!permit_matches(&s, principal, credential, 720099));
+        s["permit"]["expires_at_ms"] = json!(720101);
+        assert!(!permit_matches(&s, principal, credential, 720200));
+        s["permit"]["expires_at_ms"] = json!(720100);
+        s["permit"]["run_deadline_ms"] = json!(720099);
+        assert!(!permit_matches(&s, principal, credential, 720200));
+    }
 }

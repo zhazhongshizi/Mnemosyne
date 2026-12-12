@@ -8,8 +8,8 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
     let base = tmp.0.canonicalize().unwrap();
     let dir = base.join("数据 local");
     let root = base.join("项目 git");
-    let export = base.join("mnem-r");
-    ensure_private_dir(&export).unwrap();
+    let exports = dir.join("workspace-config-exports");
+    let export = exports.join("mnem-r");
     fs::create_dir(&root).unwrap();
     let git = |args: &[&str]| {
         let r = Command::new("git")
@@ -75,6 +75,14 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
             serde_json::from_str::<Value>(&out).unwrap_or(Value::Null)
         };
     let codex = |action: &str, ok: bool| run(action, "codex", "read", &cred, &[], ok);
+    run(
+        "preview",
+        "codex",
+        "read",
+        "invalid-synthetic-sentinel",
+        &[],
+        false,
+    );
     let target = root.join(".codex/config.toml");
     assert_eq!(codex("preview", true)["destination_preflight"], false);
     codex("apply", false);
@@ -82,6 +90,30 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
     fs::write(root.join(".git/info/exclude"), "/.codex/config.toml\n").unwrap();
     assert_eq!(codex("preview", true)["destination_preflight"], true);
     assert!(!target.exists());
+    let global = cli_command(
+        &dir,
+        None,
+        None,
+        &[
+            "workspace-config",
+            "apply",
+            "--root",
+            root.to_str().unwrap(),
+            "--project-id",
+            project,
+            "--workspace-id",
+            ws,
+            "--client",
+            "codex",
+            "--agent-credential",
+            &cred,
+            "--confirm",
+        ],
+    )
+    .env("CODEX_HOME", root.join(".codex"))
+    .output()
+    .unwrap();
+    assert!(!global.status.success() && !target.exists());
     fs::create_dir(root.join(".codex")).unwrap();
     fs::write(&target, "user-owned").unwrap();
     codex("apply", false);
@@ -97,6 +129,10 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
         assert!(target.is_symlink());
         fs::remove_file(&target).unwrap();
     }
+    // Even a valid inner exclusion cannot protect an outer repository index.
+    fs::create_dir(base.join(".git")).unwrap();
+    codex("apply", false);
+    fs::remove_dir(base.join(".git")).unwrap();
     let other = id(&["create-project", "other"]);
     let other = other["project_id"].as_str().unwrap();
     id(&["grant", &reader, other, "read"]);
@@ -109,6 +145,14 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
     assert!(!original.contains("memory_write") && !original.contains("admin-probe"));
     assert_eq!(codex("apply", true)["action"], "unchanged");
     assert!(git(&["status", "--porcelain", "--untracked-files=all"]).is_empty());
+    let saved = base.join("original");
+    fs::rename(&target, &saved).unwrap();
+    write_private_file_atomic(&base.join("replacement"), original.as_bytes()).unwrap();
+    fs::rename(base.join("replacement"), &target).unwrap();
+    codex("remove", false);
+    assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    fs::remove_file(&target).unwrap();
+    fs::rename(&saved, &target).unwrap();
     fs::write(&target, "edited").unwrap();
     codex("apply", false);
     codex("remove", false);
@@ -119,6 +163,8 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
     assert_eq!(codex("remove", true)["action"], "removed");
     assert_eq!(codex("remove", true)["action"], "absent");
 
+    ensure_private_dir(&exports).unwrap();
+    ensure_private_dir(&export).unwrap();
     let (_, second) = new_reader();
     let agy = |act: &str, folder: &Path, ok: bool| {
         run(
@@ -134,6 +180,10 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
     let unsafe_dir = root.join("mnem-r");
     ensure_private_dir(&unsafe_dir).unwrap();
     agy("export", &unsafe_dir, false);
+    let outside = base.join("mnem-r");
+    ensure_private_dir(&outside).unwrap();
+    agy("export", &outside, false);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     assert_eq!(agy("export", &export, true)["action"], "exported");
     assert_eq!(agy("export", &export, true)["action"], "unchanged");
     assert!(!root.join(".agents").exists());
@@ -141,9 +191,13 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
     let config = export.join("mcp_config.json");
     let mcp: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     assert_eq!(mcp["mcpServers"]["mem-r"]["args"][8], second);
+    let original_manifest = fs::read(&manifest).unwrap();
     fs::write(&manifest, "modified").unwrap();
     agy("remove", &export, false);
     assert!(config.exists());
+    fs::write(&manifest, original_manifest).unwrap();
+    assert_eq!(agy("remove", &export, true)["action"], "removed");
+    assert!(!config.exists() && !manifest.exists());
     assert_eq!(run_cli_json(&dir, &["stop"]).0, 0);
 }
 
