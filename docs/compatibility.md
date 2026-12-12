@@ -144,3 +144,7 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 ## Phase 1D/1E B · 工作区配置（合成验证）
 
 [本地交付与 Windows 验收清单](phase-1de-workspace-config.md)：Codex 仅新建已精确排除的项目 TOML。Antigravity 仅预览与仓外私有导出。B 批限定合成验收通过。Windows Codex CLI／Desktop 加载生成配置通过，桌面逐次审批及拒绝通过；Antigravity 仅通过仓外导出、校验、直连和独立无秘密探针，生成插件 App 全链路仍未验证。Antigravity 自动安装关闭；Linux/macOS 官方客户端 NOT RUN。 [Windows 证据](phase-1de-b-windows-local-acceptance.md)。ACP 登录会话 NOT RUN；未开放真实接入。
+
+## Phase 1D/1E C 批 · stdio 桥主动退出
+
+[生命周期合同和 Windows 定向清单](phase-1de-bridge-lifecycle.md)。空闲、总运行时限及持续认证失败后关桥均独立选启；默认不选。B 批发现的进程滞留不证明主动退出后能重拉。Codex CLI、Codex Desktop、Antigravity App 的自动重拉、手工重连或重开、身份保持和逐次审批在本批均为 **NOT RUN**；三平台合成测试不替代官方客户端行为。Antigravity 自动安装仍关闭。

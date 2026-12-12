@@ -56,6 +56,8 @@ enum Role {
 
 #[derive(Debug, Args)]
 pub struct Options {
+    #[command(flatten)]
+    limits: super::BridgeLimits,
     #[arg(value_enum)]
     action: Action,
     /// Trusted native Git root (not a linked worktree).
@@ -202,21 +204,36 @@ impl Options {
         let exe = env::current_exe()
             .and_then(fs::canonicalize)
             .map_err(|_| PATH)?;
-        let packet = adapters::render(
-            self.client,
-            self.role,
-            adapters::literal(&exe)?,
-            &[
+        let idle = self.limits.idle_timeout_secs.map(|n| n.to_string());
+        let total = self.limits.max_runtime_secs.map(|n| n.to_string());
+        let packet_for = |exe: &str, data: &str, runtime: &str, selector: &str| {
+            let mut args = vec![
                 "--data-dir",
-                adapters::literal(&t.paths.data_dir)?,
+                data,
                 "--runtime-dir",
-                adapters::literal(&t.runtime)?,
+                runtime,
                 "--credential-backend",
                 backend,
                 "mcp",
                 "--agent-credential",
-                &cred.0.to_string(),
-            ],
+                selector,
+            ];
+            if let Some(seconds) = &idle {
+                args.extend(["--idle-timeout-secs", seconds]);
+            }
+            if let Some(seconds) = &total {
+                args.extend(["--max-runtime-secs", seconds]);
+            }
+            if self.limits.exit_on_auth_failure {
+                args.push("--exit-on-auth-failure");
+            }
+            adapters::render(self.client, self.role, exe, &args)
+        };
+        let packet = packet_for(
+            adapters::literal(&exe)?,
+            adapters::literal(&t.paths.data_dir)?,
+            adapters::literal(&t.runtime)?,
+            &cred.0.to_string(),
         )?;
         // Keep the private lock across preflight and the last authorization
         // check. No Git subprocess may delay publication after that check.
@@ -241,8 +258,7 @@ impl Options {
             return Ok(
                 json!({"action":"preview","client":self.client,"role":self.role,
                 "relative_files":layout,"destination_preflight":git.is_ok() && install::destination(&self,&t,&layout,&packet,principal).is_ok(),"workspace_install_supported":self.client==Client::Codex,
-                "redacted_files":adapters::render(self.client,self.role,"<executable>",&[
-                "--data-dir","<data>","--runtime-dir","<runtime>","--credential-backend",backend,"mcp","--agent-credential","<selector>"])?}),
+                "redacted_files":packet_for("<executable>", "<data>", "<runtime>", "<selector>")?}),
             );
         }
         install::apply(&self, &t, &layout, &packet, principal)

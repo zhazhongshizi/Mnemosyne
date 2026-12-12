@@ -34,3 +34,20 @@
 | 门禁 | fmt/check/Clippy/全量 locked 测试，三平台原生 CI 及依赖审计，独立固定 SHA 代码复核；Windows Codex CLI/Desktop、Antigravity App 分别实测主动退出后的新 PID、同会话恢复/重连/重开、身份与审批。未测为 NOT RUN，不用合成对端代替 |
 
 仅限隔离合成，不操作真实自举库或真实写入。恢复决策 A、正式自举、托管、Hooks、Phase 2 门禁不变。
+
+## 实现和复验索引
+
+合同修订 `f970bc3`。三项参数都默认关闭；只想试空闲回收，可以仅加 `--idle-timeout-secs 120`。这是给有人监督测试的观察窗口，不是推荐生产默认值。给相同的 `workspace-config preview/apply/export` 命令传入同样参数，其他绑定、审批与清理同 [B 批](phase-1de-workspace-config.md)。不能靠编辑已交付文件改策略。需要恢复旧行为时，受控清理后重新生成不带这些参数的配置。不能用进程退出证明授权失效或业务未提交。
+
+- [桥事件循环及派发门](../crates/bridge/src/stdio_bridge.rs)、[HTTP 派发点](../crates/bridge/src/http_client.rs)：运行定时器独立于请求、输出和阻塞式凭据读取。输出队列在结束时关闭，单帧限制和总排水限制取先到者。终止性 401 与最终派发在同一同步门内排序，失效快照只影响对应原请求。无上游 ID 的通知不会伪造错误回复。断流后仅凭收到的有效完整回复判断结果；可能提交的写操作只读对账。没有发起任何服务端事务撤销、许可更新或重新派发动作。
+- [定向集成测试](../apps/mnemosyne/tests/support/bridge_lifecycle.rs)：用临时受保护目录、合成密钥、真实 TCP 连接、受控 HTTP 对端和单调时间推进核对各分支。完整 CLI 子进程另用短实时时限验证持管退出。可用 `cargo test --locked -p mnemosyne-cli --test cli_and_stdio_bridge bridge_lifecycle::`、`cargo test --locked -p mnemosyne-bridge` 和 `cargo test --locked -p mnemosyne-cli workspace_config` 定向复核。仅 CLI 测试额外打开 Tokio 的 test-util，未增加生产依赖。
+- 复用 `cli_and_stdio_bridge` 中的凭据槽错配、撤权、管理令牌轮换、Daemon 重启、EOF、重复 ID、过载、取消、派发后不重放、`protected_http_and_stdio_share_receipts_and_budget`；Daemon `project_list_schema_and_auth_failures_are_not_empty_results` 覆盖服务端凭据过期。不是对 OS 钥匙串异常、物理休眠或官方客户端重连的模拟替代。使用 `cargo test --workspace --locked` 回归。
+- 云端 Linux x86_64、Rust 1.96.0、Node 24：fmt/check、Storage 单包 check、全目标 Clippy、142 项 Rust 测试、MCP probe、3 项轨迹测试、合成 stdio smoke 通过。忽略的专用夹具不计入，真实 v12 二进制拒绝测试另由标准 CI 执行。跨平台 CI 与独立复核按最终 SHA 单列，不复用主线结果。
+
+## Windows 定向验收交接（Neon，未执行）
+
+1. 仅使用协调者给出的完整已审 SHA，在新隔离 checkout 里核对 `git rev-parse HEAD`、`git status --short`、工具链、客户端版本。运行 `cargo build --locked -p mnemosyne-cli`，记录本地程序摘要。用单独终端管理临时私有合成 Daemon，不复用正式项目、已有实际数据目录、现有凭据或全局配置。每个客户端独立空 Git 工作区、短时只读主体、一个可读合成项目和不可见的对照项目；授权及有效时间足够本组观察即可。没有获准的测试账号、信任范围或安全临时插件交付路径则停在该项 NOT RUN。
+2. 按 B 批步骤分别测 **Codex CLI、Codex Desktop、Antigravity App**。Codex 走精确本地排除的项目配置；Antigravity 仅仓外导出、校验。App 测试仅在获得临时项目手工装载授权后按 B 批已验证的本机排除规则放置临时副本，绝不自动安装，不接触正式工作区。记录实际客户端启动进程，工具发现、调用、逐次审批和拒绝，不能用直接运行导出 argv 冒充 App 实测。
+3. 依次对照：无新参数；仅 `--idle-timeout-secs 120`；仅 `--max-runtime-secs 180`。每次换配置先清场。只读调用 `project_list` 以及目标 `project_context`，验证在阈值前正常使用，批准一次、拒绝一次，确认拒绝未执行；保持会话静默跨过阈值，区分 stdin EOF、持续 ping/通知、桥主动退出和服务异常。持续心跳保活不是空闲失败；看不到心跳时不能凭 UI 静止证明空闲。总时限可在阈值前再次调用，证明活动不延长它。若发现频繁自动重启，立即停止该组。
+4. 每次退出后先观察是否自动换 PID，再用原会话新发只读请求，按需依次尝试客户端公开的 MCP 重连、重开会话、重开工作区；记录最小恢复动作及是否丢失工具。新桥必须保持原只读主体、只见目标、审批不降级；重新发证前先撤旧身份，旧桥不得切为新身份。可单测 `--exit-on-auth-failure`：使用短时只读凭据自然过期后再发只读请求；只有两次带标记的拒绝才预期终止。普通撤销后本机槽已删除不能替代双 401 证据。
+5. 分类记录：环境/授权受阻、未发现配置、非空闲、按预期退出、未自动重拉但手动恢复、无法恢复、身份或审批异常、清理冲突。分别报告客户端版本、组别、相对时间、是否出现新进程、恢复路径及 PASS/PARTIAL/NOT RUN/FAIL。身份或审批异常立即停，结果未知不重发。撤权、撤凭据、关闭测试会话、核对并仅清理已确认属于本次的临时桥与测试副本、按清单 remove、停止测试 Daemon，复核残留和 Git 状态。信任项如需操作者清理则单列。不上报原始路径、令牌、selector、用户配置或敏感日志。

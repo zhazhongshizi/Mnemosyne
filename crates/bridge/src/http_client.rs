@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
+use crate::stdio_bridge::DispatchGate;
 use bytes::Bytes;
 use http::{
     HeaderValue, Method, Request,
@@ -62,6 +63,14 @@ impl Drop for ConnectionTask {
 pub(crate) async fn send_bound_loopback_http_once(
     spec: LoopbackRequest<'_>,
     instance: Option<Uuid>,
+) -> Result<LoopbackHttpResponse, UpstreamCallError> {
+    send_gated_loopback_http_once(spec, instance, None).await
+}
+
+pub(crate) async fn send_gated_loopback_http_once(
+    spec: LoopbackRequest<'_>,
+    instance: Option<Uuid>,
+    gate: Option<&DispatchGate>,
 ) -> Result<LoopbackHttpResponse, UpstreamCallError> {
     let LoopbackRequest {
         addr,
@@ -131,13 +140,22 @@ pub(crate) async fn send_bound_loopback_http_once(
     // Once `send_request` begins, bytes may have reached the Daemon; any error or timeout from
     // here onward MUST be classified as `PostSend` so mutating calls are never auto-replayed.
     match tokio::time::timeout(request_timeout, async {
-        let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+        // The lock only spans synchronous dispatch, never awaiting the peer.
+        let sent = match gate {
+            Some(gate) => gate
+                .dispatch(|| sender.send_request(req))
+                .ok_or("bridge closed")?,
+            None => sender.send_request(req),
+        };
+        let resp = sent.await.map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         let authentication_rejected = status == 401
             && instance_value.as_deref().is_some_and(|id| {
-                resp.headers()
-                    .get(DAEMON_INSTANCE_HEADER)
+                let mut markers = resp.headers().get_all(DAEMON_INSTANCE_HEADER).iter();
+                markers
+                    .next()
                     .is_some_and(|header| header.as_bytes() == id.as_bytes())
+                    && markers.next().is_none()
             });
         let limited = Limited::new(resp.into_body(), MAX_RESPONSE_BODY_BYTES);
         let collected = limited
