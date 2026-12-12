@@ -140,3 +140,7 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 ## Phase 1E 合并基线与项目发现
 
 [PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。[合并记录](phase-1e.md#写入许可证与测试就绪判定)保留失败与修复边界。三平台 CI 使用真实 v12 程序和合成 v13 数据验证旧程序拒绝启动。实际保留库迁移未执行。[项目发现](adr/010-project-discovery.md)通过 `tools/list` 判断支持情况，不根据控制版本推断。Codex / Antigravity App 和 CLI 使用新工具均为 NOT RUN。
+
+## Phase 1D/1E B · 工作区配置（合成验证）
+
+[本地交付与 Windows 验收清单](phase-1de-workspace-config.md)：Codex 仅新建已精确排除的项目 TOML。Antigravity 仅预览与仓外私有导出。两者当前版本的本批官方客户端加载及审批均为 unknown；未开放真实接入。

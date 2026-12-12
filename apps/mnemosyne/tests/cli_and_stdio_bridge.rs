@@ -1528,3 +1528,6 @@ async fn stdio_caps_in_flight_requests_and_closes_them_at_eof() {
         );
     }
 }
+
+#[path = "support/workspace_config.rs"]
+mod workspace_config;

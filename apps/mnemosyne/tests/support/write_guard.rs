@@ -2,7 +2,7 @@ use mnemosyne_bridge::{LoopbackRequest, send_loopback_http_once};
 
 use super::*;
 
-fn identity(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Value {
+pub(super) fn identity(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Value {
     let mut command = vec!["identity"];
     command.extend(args);
     let mut child = cli_command(dir, None, None, &command)

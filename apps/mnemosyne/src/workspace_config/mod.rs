@@ -1,0 +1,344 @@
+//! Workspace configuration is delivery, never an authorization source.
+mod adapters;
+mod install;
+
+use clap::{Args, ValueEnum};
+use mnemosyne_bridge::ControlClient;
+use mnemosyne_platform::{
+    CredentialPolicy, ResolvedPaths,
+    paths::existing_explicit_paths,
+    verify_private_dir,
+    workspace::{CanonicalWorkspace, canonical_workspace, managed_key},
+};
+use mnemosyne_protocol::{
+    CredentialBackendKind,
+    identity::{
+        AdminIdentityRequest as Admin, AgentIssuanceInfo, AgentIssuanceState, CredentialId,
+        PrincipalId, ProjectId, WorkspaceInfo, WorkspaceLocation,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, &'static str>;
+const PATH: &str = "expected trusted absolute native paths, data and runtime outside Git";
+const ACCESS: &str = "workspace, credential, single-project grant or permit check failed";
+const CONFLICT: &str = "configuration conflict; preserve local state and inspect manually";
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+enum Action {
+    Preview,
+    Apply,
+    Export,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Client {
+    Codex,
+    Antigravity,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Role {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Args)]
+pub struct Options {
+    #[arg(value_enum)]
+    action: Action,
+    /// Trusted native Git root (not a linked worktree).
+    #[arg(long)]
+    root: PathBuf,
+    #[arg(long)]
+    workspace_id: Uuid,
+    #[arg(long)]
+    project_id: Uuid,
+    #[arg(long, value_enum)]
+    client: Client,
+    #[arg(long, value_enum, default_value_t = Role::Read)]
+    role: Role,
+    /// Existing empty private directory named mnem-r or mnem-w, outside Git. Antigravity export only.
+    #[arg(long)]
+    export_dir: Option<PathBuf>,
+    /// Public selector only; never supply a token. Not needed for removal.
+    #[arg(long)]
+    agent_credential: Option<Uuid>,
+    /// Confirm exclusive local maintenance with clients closed.
+    #[arg(long)]
+    confirm: bool,
+}
+
+fn local_dir(path: &Path) -> Result<CanonicalWorkspace> {
+    let location = WorkspaceLocation {
+        path: adapters::literal(path)?.into(),
+        wsl: None,
+    };
+    let info = canonical_workspace(&location).map_err(|_| PATH)?;
+    if managed_key(path, true).map_err(|_| PATH)? != info.object_key {
+        return Err(PATH);
+    }
+    Ok(info)
+}
+
+fn private_root(path: &Path) -> Result<PathBuf> {
+    let canonical = PathBuf::from(local_dir(path)?.path);
+    verify_private_dir(&canonical).map_err(|_| PATH)?;
+    for ancestor in canonical.ancestors() {
+        if !matches!(fs::symlink_metadata(ancestor.join(".git")), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            return Err(PATH);
+        }
+    }
+    Ok(canonical)
+}
+
+struct Target {
+    source: PathBuf,
+    source_key: String,
+    export: bool,
+    root: PathBuf,
+    key: String,
+    paths: ResolvedPaths,
+    runtime: PathBuf,
+}
+
+impl Target {
+    fn open(root: &Path, data: Option<&Path>, runtime: Option<&Path>) -> Result<Self> {
+        let workspace = local_dir(root)?;
+        let root = PathBuf::from(workspace.path);
+        let data = private_root(data.ok_or(PATH)?)?;
+        let runtime = private_root(
+            &runtime
+                .map(Path::to_owned)
+                .unwrap_or_else(|| data.join("runtime")),
+        )?;
+        if root.starts_with(&data)
+            || root.starts_with(&runtime)
+            || data.starts_with(&root)
+            || runtime.starts_with(&root)
+        {
+            return Err(PATH);
+        }
+        let paths = existing_explicit_paths(&data, &runtime).map_err(|_| PATH)?;
+        Ok(Self {
+            source: root.clone(),
+            source_key: workspace.object_key.clone(),
+            export: false,
+            root,
+            key: workspace.object_key,
+            paths,
+            runtime,
+        })
+    }
+}
+
+impl Options {
+    pub async fn run(
+        self,
+        data: Option<&Path>,
+        runtime: Option<&Path>,
+        policy: CredentialPolicy,
+    ) -> Result<Value> {
+        if self.action != Action::Preview && !self.confirm {
+            return Err("preview first; close clients and use --confirm");
+        }
+        let mut t = Target::open(&self.root, data, runtime)?;
+        match (self.client, self.action, &self.export_dir) {
+            (Client::Codex, Action::Preview | Action::Apply | Action::Remove, None) => {}
+            (Client::Antigravity, Action::Preview, None) => {}
+            (Client::Antigravity, Action::Export | Action::Remove | Action::Preview, Some(dir)) => {
+                let dir = private_root(dir)?;
+                if dir.file_name().and_then(|n| n.to_str())
+                    != Some(if self.role == Role::Read {
+                        "mnem-r"
+                    } else {
+                        "mnem-w"
+                    })
+                    || [&t.source, &t.paths.data_dir, &t.runtime]
+                        .into_iter()
+                        .any(|p| dir.starts_with(p) || p.starts_with(&dir))
+                {
+                    return Err(PATH);
+                }
+                t.key = managed_key(&dir, true).map_err(|_| PATH)?;
+                t.root = dir;
+                t.export = true;
+            }
+            _ => {
+                return Err(
+                    "Codex: preview/apply/remove; Antigravity: preview/export/remove with --export-dir, no automatic installation",
+                );
+            }
+        }
+        let layout = adapters::layout(self.client, self.role);
+        if self.action == Action::Remove {
+            return install::remove(&self, &t, &layout).await;
+        }
+        let cred = CredentialId(
+            self.agent_credential
+                .ok_or("--agent-credential selector required")?,
+        );
+        let (backend, expected) = match policy {
+            CredentialPolicy::ProtectedFileOnly => {
+                ("file", CredentialBackendKind::ProtectedSecretFile)
+            }
+            CredentialPolicy::OsKeyringOnly => ("os-keyring", CredentialBackendKind::OsKeyring),
+            _ => return Err("set explicit --credential-backend file or os-keyring"),
+        };
+        let exe = env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|_| PATH)?;
+        let packet = adapters::render(
+            self.client,
+            self.role,
+            adapters::literal(&exe)?,
+            &[
+                "--data-dir",
+                adapters::literal(&t.paths.data_dir)?,
+                "--runtime-dir",
+                adapters::literal(&t.runtime)?,
+                "--credential-backend",
+                backend,
+                "mcp",
+                "--agent-credential",
+                &cred.0.to_string(),
+            ],
+        )?;
+        let git = if self.client == Client::Antigravity && !t.export {
+            Err(PATH)
+        } else {
+            install::preflight(&t, &layout).await
+        };
+        let principal = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.authorize(&t, cred, policy, expected),
+        )
+        .await
+        .map_err(|_| ACCESS)??;
+        if self.action == Action::Preview {
+            return Ok(
+                json!({"action":"preview","client":self.client,"role":self.role,
+                "relative_files":layout,"destination_preflight":git.is_ok() && install::destination(&self,&t,&layout,&packet,principal).is_ok(),"workspace_install_supported":self.client==Client::Codex,
+                "redacted_files":adapters::render(self.client,self.role,"<executable>",&[
+                "--data-dir","<data>","--runtime-dir","<runtime>","--credential-backend",backend,"mcp","--agent-credential","<selector>"])?}),
+            );
+        }
+        git?;
+
+        install::apply(&self, &t, &layout, &packet, principal).await
+    }
+
+    async fn authorize(
+        &self,
+        t: &Target,
+        cred: CredentialId,
+        policy: CredentialPolicy,
+        backend: CredentialBackendKind,
+    ) -> Result<PrincipalId> {
+        let c = ControlClient::new(t.paths.clone(), policy);
+        let (endpoint, status) = c.status().await.map_err(|_| ACCESS)?;
+        if endpoint.data_dir_id != t.paths.data_dir_id
+            || endpoint.instance_id != status.instance_id
+            || endpoint.credential_backend != backend
+        {
+            return Err(ACCESS);
+        }
+        let project = ProjectId(self.project_id);
+        let binding: WorkspaceInfo = serde_json::from_value(
+            c.identity(&Admin::LookupWorkspace {
+                location: WorkspaceLocation {
+                    path: adapters::literal(&t.source)?.into(),
+                    wsl: None,
+                },
+            })
+            .await
+            .map_err(|_| ACCESS)?,
+        )
+        .map_err(|_| ACCESS)?;
+        if binding.project_id != project
+            || binding.workspace_id.0 != self.workspace_id
+            || binding.environment != "native"
+            || binding.canonical_path != adapters::literal(&t.source)?
+        {
+            return Err(ACCESS);
+        }
+        let info: AgentIssuanceInfo = serde_json::from_value(
+            c.identity(&Admin::AgentIssuanceStatus {
+                credential_id: cred,
+            })
+            .await
+            .map_err(|_| ACCESS)?,
+        )
+        .map_err(|_| ACCESS)?;
+        let principal = info.principal_id.ok_or(ACCESS)?;
+        if info.credential_id != cred
+            || info.state != AgentIssuanceState::Committed
+            || info.revoked_at_ms.is_some()
+            || info.credential_backend != Some(backend)
+            || info.data_dir_id.is_some_and(|v| v != t.paths.data_dir_id)
+            || !c
+                .is_only_agent_project(status.instance_id, policy, cred, project)
+                .await
+                .map_err(|_| ACCESS)?
+        {
+            return Err(ACCESS);
+        }
+        let status = c
+            .identity(&Admin::ProjectWriteProtectionStatus {
+                project_id: project,
+                principal_id: Some(principal),
+                permit_id: None,
+                issue_request_id: None,
+            })
+            .await
+            .map_err(|_| ACCESS)?;
+        if c.discover_endpoint().map_err(|_| ACCESS)? != endpoint
+            || status["clock_unavailable"] != false
+            || status["project_id"] != project.0.to_string()
+        {
+            return Err(ACCESS);
+        }
+        match self.role {
+            Role::Read if status["grant"]["scope"] == "read" => Ok(principal),
+            Role::Write if permit_matches(&status, principal, cred) => Ok(principal),
+            _ => Err(ACCESS),
+        }
+    }
+}
+
+fn permit_matches(status: &Value, principal: PrincipalId, cred: CredentialId) -> bool {
+    let p = &status["permit"];
+    status["state"] == "protected"
+        && status["grant"]["scope"] == "write"
+        && p["state"] == "active"
+        && p["project_id"] == status["project_id"]
+        && p["credential_id"] == cred.0.to_string()
+        && p["principal_id"] == principal.0.to_string()
+        && p["auth_version"].is_i64()
+        && p["auth_version"] == status["grant"]["auth_version"]
+        && p["write_generation"].is_i64()
+        && p["write_generation"] == status["write_generation"]
+        && p["max_writes"] == 2
+        && p["max_total_bytes"] == 12288
+        && p["max_bytes_per_write"] == 8192
+        && p["used_bytes"].as_u64().is_some_and(|n| n < 12288)
+        && p["used_writes"].as_u64().is_some_and(|n| n < 2)
+        && p["operations"].as_array().is_some_and(|ops| {
+            ops.len() == 2
+                && ["memory_write", "session_checkpoint"].iter().all(|name| {
+                    ops.iter()
+                        .any(|op| op["operation"] == *name && op["max_writes"] == 1)
+                })
+        })
+}

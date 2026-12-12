@@ -96,6 +96,25 @@ pub fn resolve_and_prepare_paths(
     ensure_private_dir(&runtime_base)?;
     let runtime_dir = runtime_base.join(&data_dir_id);
     ensure_private_dir(&runtime_dir)?;
+    Ok(layout(canonical_data, data_dir_id, runtime_dir))
+}
+
+/// Read-only configuration preflight must not create a missing runtime tree.
+pub fn existing_explicit_paths(
+    data: &Path,
+    runtime_base: &Path,
+) -> Result<ResolvedPaths, PlatformError> {
+    verify_private_dir(data)?;
+    verify_private_dir(runtime_base)?;
+    let canonical = fs::canonicalize(data)
+        .map_err(|_| PlatformError::InvalidArgument("invalid private data root".into()))?;
+    let id = compute_data_dir_id(&canonical);
+    let runtime = runtime_base.join(&id);
+    verify_private_dir(&runtime)?;
+    Ok(layout(canonical, id, runtime))
+}
+
+fn layout(canonical_data: PathBuf, data_dir_id: String, runtime_dir: PathBuf) -> ResolvedPaths {
     let lock_file = canonical_data.join("daemon.lock");
     let db_file = canonical_data.join("mnemosyne.db");
     let endpoint_file = runtime_dir.join("endpoint.json");
@@ -103,7 +122,7 @@ pub fn resolve_and_prepare_paths(
     let keyring_service = "mnemosyne-local-daemon".to_owned();
     let keyring_account = format!("instance-{data_dir_id}");
 
-    Ok(ResolvedPaths {
+    ResolvedPaths {
         data_dir: canonical_data,
         runtime_dir,
         lock_file,
@@ -113,7 +132,7 @@ pub fn resolve_and_prepare_paths(
         data_dir_id,
         keyring_service,
         keyring_account,
-    })
+    }
 }
 
 fn resolve_default_runtime_base(data_dir: &Path, has_explicit_data_dir: bool) -> PathBuf {
