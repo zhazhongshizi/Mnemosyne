@@ -10,7 +10,7 @@
 
 ## v1 合同
 
-- 通过现有 `tools/list` 发现 `project_list`。用 `tools/call` 调用，参数对象 `{}` 或 `{"limit":8,"after_project_id":"11111111-1111-4111-8111-111111111111"}`。仅这两个可选字段。limit 为整数 1–16，缺省 8。游标为小写带连字符的规范 UUID 文本。拒绝显式 null、未知字段、类型或范围不符、非法或非规范 UUID。沿用 MCP 参数错误，勿回显项目查询细节。
+- 通过现有 `tools/list` 发现 `project_list`。用 `tools/call` 调用，参数对象 `{}` 或 `{"limit":8,"after_project_id":"11111111-1111-4111-8111-111111111111"}`。仅这两个可选字段。limit 为整数 1–16，缺省 8。游标为小写带连字符的规范 UUID 文本。拒绝显式 null、未知字段、类型或范围不符、非法或非规范 UUID。类型、未知字段和游标解析失败由 rmcp 返回 `isError: true`。通过解析但超出 1–16 的 u16 返回 JSON-RPC -32602。两者都不附带项目查询结果。
 - 沿用文本 JSON 结果，例如 `{"items":[{"project_id":"11111111-1111-4111-8111-111111111111","name":"Example"}],"next_after_project_id":null}`。每项复用 `ProjectInfo`，仅 ID 和名称，不披露 scope、主体、凭据、工作区、路径、许可、记忆、时间、全局总数或偏移。无 grant 或页尾返回 `{"items":[],"next_after_project_id":null}`。
 - 按规范项目 ID 文本升序，以游标作排他下界。任意合法下界不查其存在性或归属。仅在有更多**授权**行时返回本页最后一项 ID 作为下页游标。无跨页快照，不缓存授权，变更后可从首页重查。默认请求上限 32 KiB，业务 JSON 至多 12 KiB，超限整页失败。
 - [Daemon 入口](../../crates/daemon/src/lib.rs)和 [MCP handler](../../crates/daemon/src/mcp_server.rs)共用现有 `McpAuth`。普通 Agent 走 [StorageWorker](../../crates/storage/src/worker.rs) 的 `read_at_security_time`，默认队列 2 秒、执行 5 秒、进度中断及外层请求预算不变。单条 SQL 在授权读取点重验确切 credential、principal、未撤销、到期时间严格大于可信当前时间。由有效凭据左连接该主体的 read / write grant。下界和 scope 条件置于授权连接的 ON 中，利用 (principal_id, project_id) 主键按项目 ID 范围检索，关联项目，按授权项目键排序取 limit + 1。区分凭据行不存在和左连接空页。使用参数绑定，不先查全库再过滤。仅保证结果隔离，不作时间侧信道保证。

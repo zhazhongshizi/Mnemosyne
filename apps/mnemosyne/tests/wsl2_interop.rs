@@ -313,6 +313,7 @@ print(json.dumps({
                 "memory_write",
                 "project_check_write",
                 "project_context",
+                "project_list",
                 "session_checkpoint"
             ])
         );
