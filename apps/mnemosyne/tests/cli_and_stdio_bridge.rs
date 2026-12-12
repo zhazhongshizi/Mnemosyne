@@ -30,6 +30,10 @@ use uuid::Uuid;
 #[path = "support/write_guard.rs"]
 mod write_guard;
 
+#[path = "support/readiness.rs"]
+mod readiness;
+use readiness::await_ready;
+
 fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mnemosyne"))
 }
@@ -111,38 +115,11 @@ fn foreground_daemon(data_dir: &Path, runtime_base: Option<&Path>) -> StdChildGu
     StdChildGuard(Some(
         cli_command(data_dir, runtime_base, None, &["daemon"])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn foreground Daemon"),
     ))
-}
-
-fn await_ready(child: &mut StdChildGuard, dir: &Path, runtime_base: Option<&Path>) -> Uuid {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let daemon = child.0.as_mut().unwrap();
-        if let Some(status) = daemon.try_wait().unwrap() {
-            use std::io::Read;
-            let mut stderr = String::new();
-            daemon
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut stderr)
-                .unwrap();
-            panic!("foreground Daemon exited before readiness: {status}; {stderr}");
-        }
-        let (code, response) = run_cli_args(dir, runtime_base, None, &["status"]);
-        if code == 0 {
-            return serde_json::from_value(response["status"]["instance_id"].clone()).unwrap();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Daemon did not become ready"
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
 }
 
 #[test]
@@ -795,55 +772,15 @@ fn cli_concurrent_startup_race_forcible_kill_stale_endpoint_and_recovery() {
     assert_eq!(neighbor_code, 0);
     let neighbor_instance = neighbor_before["status"]["instance_id"].clone();
 
-    let child = Command::new(bin_path())
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--runtime-dir")
-        .arg(&runtime_base)
-        .env_remove(mnemosyne_platform::ENV_AUTH_TOKEN_VAR)
-        .arg("--credential-backend")
-        .arg("file")
-        .arg("--json")
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn foreground daemon");
-    let mut fg_guard = StdChildGuard(Some(child));
-
-    // Wait until status is running
-    let mut killed_instance_id = String::new();
-    for _ in 0..100 {
-        if let Some(c) = fg_guard.0.as_mut()
-            && let Ok(Some(exit_status)) = c.try_wait()
-        {
-            let mut err_buf = String::new();
-            if let Some(mut stderr) = c.stderr.take() {
-                use std::io::Read;
-                let _ = stderr.read_to_string(&mut err_buf);
-            }
-            panic!(
-                "foreground daemon exited prematurely with status {exit_status}; stderr: {err_buf}"
-            );
-        }
-        let (c, b) = run(&["status"]);
-        if c == 0 {
-            killed_instance_id = b["status"]["instance_id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    let mut fg_guard = foreground_daemon(&data_dir, Some(&runtime_base));
+    let killed_instance_id = await_ready(&mut fg_guard, &data_dir, Some(&runtime_base)).to_string();
     assert!(
         !killed_instance_id.is_empty(),
         "foreground daemon did not become ready"
     );
 
     // Forcibly kill daemon so `endpoint.json` remains stale on disk and OS kernel releases `daemon.lock`
-    let mut victim = fg_guard.0.take().expect("take daemon child");
+    let victim = fg_guard.0.as_mut().expect("take daemon child");
     victim.kill().expect("forcibly kill daemon");
     let _ = victim.wait();
 

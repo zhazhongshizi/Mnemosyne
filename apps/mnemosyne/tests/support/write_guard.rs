@@ -230,8 +230,9 @@ fn real_v12_binary_rejects_v13_database_and_v13_wal() {
         };
         let mut old = StdChildGuard(Some(
             old_daemon()
+                .arg("--json")
                 .stderr(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
         ));
