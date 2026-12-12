@@ -1,6 +1,8 @@
 
 # Phase 1E · 写入护栏代码审查材料
 
+> 后续状态见[合并记录](phase-1e.md#写入许可证与测试就绪判定)。PR #11 已合入 v13 合成实现，PR #12 修正测试就绪判定。以下保留原阶段记录，未逐项证明的验收标准不据 CI 整体结果改判。
+
 实现分支以 `main` 的 `9d7b54b57b47d76860d9bd4f6c0bc416c716c6e1` 为父基线，包含 PR #10 归档。设计输入为 `38b7cbd8ac8d3072632b48ad3f1c6a710740a07b` 的[合同](phase-1e-write-guard-contract.md)、[验收矩阵](phase-1e-write-guard-verification.md)和 [ADR-009](adr/009-project-write-permits.md)。复核按实现分支的固定提交查看。实际受管恢复仍按决策 A 关闭。
 
 ## 审查路径
@@ -32,7 +34,7 @@
 
 ## 独立代码审查增量
 
-基线 `5d480b300d18d307f604b7fade99fae566398f09` 的独立审查结论为 NO-GO。以下四个确定性用例在该基线上先执行，均复现失败。修复待原 Reviewer 增量复审。
+基线 `5d480b300d18d307f604b7fade99fae566398f09` 的独立审查结论为 NO-GO。以下四个确定性用例在该基线上先执行，均复现失败。原记录待复审。后续 [PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 记录修复头 `09c07cf` 增量复审 GO，仅限合成范围。
 
 | 发现 | 修复与回归 |
 | --- | --- |

@@ -1,5 +1,7 @@
 # Phase 1E · 服务端写入硬护栏设计合同
 
+> 后续状态见[合并记录](phase-1e.md#写入许可证与测试就绪判定)。PR #11 已合入 v13 合成实现，PR #12 修正测试就绪判定。以下保留原阶段记录，未逐项证明的验收标准不据 CI 整体结果改判。
+
 状态 **Proposed** · 第一批增量，待独立复审 · 2026-12-11。代码设计基线 `d9c92b5378e02d0a1befa52728c2f81ffa7e9c22`，审阅父提交 `bf647977f31a91d5594e0c7f26497985a64ceac3`。
 
 [候选 ADR-009](adr/009-project-write-permits.md)记录决策，[验收矩阵](phase-1e-write-guard-verification.md)定义证据。采用 Astra 的方案 A。历史 [Turbo 审批偏离](phase-1e-limited-bootstrap.md)继续按原报告记账。[PR #10](https://github.com/zhazhongshizi/Mnemosyne/pull/10) 已合并到 `main` 的 `9d7b54b`，其中跨停机只读结论按原范围独立成立。服务器按已授权的项目、写操作、次数和逻辑字节准入。官方客户端仍须逐次人工审批。服务端看不到可靠的人工审批证明或客户端会话身份，许可证也无法证明某段正文已经获得授权。

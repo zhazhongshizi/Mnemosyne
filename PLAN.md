@@ -1,6 +1,8 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
-> 版本：v0.3 / Windows 首次真实自举库跨停机只读恢复归档 · 2026-12-11
+> 版本：v0.3 / Phase 1D/1E 项目发现 A 批 · 2026-12-12
+>
+> [PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。历史 Windows 失败及后续 CI 见[阶段记录](docs/phase-1e.md#写入许可证与测试就绪判定)。本分支的 [ADR-010](docs/adr/010-project-discovery.md) 定义只读 MCP 工具 `project_list`，官方客户端接入尚未验收。
 > 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 合成数据已验收。Phase 1D 已按 Windows 双官方 CLI 与双 App 的双向合成主流程限定验收，完整范围仍为 PARTIAL。Phase 1E 已合并限定合成加固、凭据签发对账及依赖维护。Windows 已取得[无模型 MCP 真实试用](docs/phase-1e-controlled-real-trial.md)、[Antigravity App 原生真实试用](docs/phase-1e-native-real-trial.md)、[Codex App 合成预检](docs/phase-1e-codex-native-precheck.md)、[Codex 写入 → Antigravity 只读恢复](docs/phase-1e-cross-vendor-handoff.md)的单向原生真实交接（`1f023c1` 上限定范围 PASS，反向未执行）、同一私有 NTFS 持久化库的[跨启动与 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)（合成数据、正常停机，限定范围 PASS）、`91acc0d` 上[首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（写入阶段保留 `PASS WITH PROCEDURAL DEVIATION`：数据完整性与停机清场通过，但写入会话因未关闭 Turbo 存在 `Request Review` 流程偏离），以及 `d9c92b5` 上对同一保留真实库的[跨停机只读恢复](docs/phase-1e-real-db-readonly-recovery.md)（正常停机 `29m 27.88s` 后原位盲读、全程 `Request Review` 逐次审批、业务记录零变更，限定范围 PASS，不覆盖首次写入流程偏离）。整体 Phase 1D/1E 仍为 PARTIAL，实际受管恢复按决策 A 保持关闭。异常断电恢复、Linux/macOS 真实试用、开放真实写入、正式自举、长期无人值守、旧快照及线上恢复和 Phase 2 维持原有门禁。见 [Phase 1E 阶段记录](docs/phase-1e.md)。
 >
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
@@ -198,6 +200,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 
 | Tool | 阶段 | 最小输入与作用 |
 |---|---|---|
+| project_list | 1D/1E A 批 | limit?, after_project_id?；仅枚举当前普通主体有读权的项目 ID 和不可信名称，不推定目录归属 |
 | project_context | 1 | project_id；有效项目摘要、最新检查点引用 |
 | memory_search | 1 | project_id, query, kind?, limit?；返回有出处的命中 |
 | memory_get | 1C.2 | project_id, memory_id, revision?；读取当前或历史快照 |
@@ -298,7 +301,7 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 1C.2 · Memory Transactions | 已合并；独立审查原件已归档 | [事务契约](docs/phase-1c2.md)、[Claude 原文](docs/phase-1c2-review.md)与[主线合并 CI](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47766295741)。合成数据限定 |
 | 1C.3 · Retrieval & Memory Lifecycle | 合成数据验收通过；已保留历史合并到 `main` | [开发与主线收尾](docs/phase-1c3.md#主线合并收尾)及[最终独立复核](docs/phase-1c3-final-review.md)。真实数据、旧快照及线上恢复 NO-GO |
 | 1D · Dual-client Integration | Windows 合成主流程限定验收、已合并；完整范围 PARTIAL | [独立终审](docs/phase-1d-final-review.md)及[阶段记录](docs/phase-1d.md)；主线合并 `bf8d902`，[CI 47828082479](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479) 第 2 次运行 4/4 PASS；其余组合按延期清单保留 NOT RUN / PARTIAL |
-| 1E · Security Acceptance & Self-hosting | 限定合成加固（`308d789`）、凭据签发对账（`0927352`）及依赖维护（`d968b36`）已合并。Windows [Codex 写 → Antigravity 读](docs/phase-1e-cross-vendor-handoff.md)原生真实交接限定范围 PASS，整体仍 **PARTIAL** | 反向原生真实交接未执行。E1 实际受管恢复按决策 A 保持关闭。Linux/macOS 真实试用、有限自举、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。见[阶段记录](docs/phase-1e.md)及[风险登记](docs/phase-1e-risk-register.md) |
+| 1E · Security Acceptance & Self-hosting | 限定合成加固（`308d789`）、凭据签发对账（`0927352`）及依赖维护（`d968b36`）、写入许可证（`5a6cfdb`）和测试就绪加固（`0ec0629`）已合并。Windows [Codex 写 → Antigravity 读](docs/phase-1e-cross-vendor-handoff.md)原生真实交接限定范围 PASS，整体仍 **PARTIAL** | 反向原生真实交接未执行。E1 实际受管恢复按决策 A 保持关闭。Linux/macOS 真实试用、有限自举、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。见[阶段记录](docs/phase-1e.md)及[风险登记](docs/phase-1e-risk-register.md) |
 
 #### Phase 1B.1 收尾与未关闭风险
 
@@ -499,4 +502,4 @@ Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认�
 
 项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
 
-以上首次开发任务为历史基线。当前 1C.3 已通过合成验收。Phase 1D 已按 Windows 双向合成主流程限定验收，Phase 1E 后续取得 [Windows Codex → Antigravity 单向原生真实交接](docs/phase-1e-cross-vendor-handoff.md)与 [Windows 合成持久化跨启动及 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)限定范围 PASS，并完成 [Windows 首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（`PASS WITH PROCEDURAL DEVIATION`，存在 Turbo 替代 `Request Review` 流程偏离；真实库跨停机只读恢复 `NOT RUN`）。整体 Phase 1D/1E 仍为 PARTIAL。反向原生真实交接、异常断电恢复与跨平台真实验证未执行，实际受管恢复按决策 A 保持关闭，正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。
+以上首次开发任务为历史基线。当前 1C.3 已通过合成验收。Phase 1D 已按 Windows 双向合成主流程限定验收，Phase 1E 后续取得 [Windows Codex → Antigravity 单向原生真实交接](docs/phase-1e-cross-vendor-handoff.md)与 [Windows 合成持久化跨启动及 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)限定范围 PASS，并完成 [Windows 首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（`PASS WITH PROCEDURAL DEVIATION`，存在 Turbo 替代 `Request Review` 流程偏离；后续[真实库跨停机只读恢复](docs/phase-1e-real-db-readonly-recovery.md)限定 PASS，保留原写入偏离）。整体 Phase 1D/1E 仍为 PARTIAL。反向原生真实交接、异常断电恢复与跨平台真实验证未执行，实际受管恢复按决策 A 保持关闭，正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。

@@ -43,6 +43,8 @@ Phase 1C.1 通过独立的 Agent 验证值和本机管理员入口隔离凭据�
 
 Phase 1C.2 在每个记忆写事务中重验凭据、主体、项目和 write scope，然后才允许查询幂等回执、检查 CAS 或修改数据。旧快照可能带回旧验证值和 grant，真实恢复须先经防回退设计与独立验收。[事务与恢复边界](phase-1c2.md)
 
+[项目发现](adr/010-project-discovery.md)在同一授权读取中只返回当前主体拥有 read 或 write grant 的项目 ID 和名称。每页重验凭据与授权，名称属于可能敏感的不可信数据。发现不授予权限，不扣减写入预算。工作目录和自报身份不决定列表。后续读取和写入均独立鉴权。显式启用[写入保护](phase-1e-write-guard-implementation.md)后，write grant 还须通过 v13 事务内的许可证检查，原审批要求不变。
+
 ### Phase 1C 准入契约
 
 - 管理凭据与普通 Agent 凭据必须分离。服务将凭据绑定 `principal_id`，每次按服务端项目授权与 scope 校验。Agent 不获得实例管理、轮换或撤销其他主体凭据、Purge 的权限。HTTP 和 stdio 调用共享同一授权入口。同一 OS 用户下的逻辑授权约束服务入口，进程和文件仍受 OS 账户权限约束。
