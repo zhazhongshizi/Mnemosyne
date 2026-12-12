@@ -24,6 +24,20 @@ use serde::Serialize;
 use uuid::Uuid;
 
 mod identity_cli;
+
+#[derive(Debug, clap::Args)]
+struct BridgeLimits {
+    /// Stop after N seconds with no jobs or pending replies (1..86400, off by default).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    idle_timeout_secs: Option<u64>,
+    /// Stop dispatch after N seconds of bridge runtime (1..86400, off by default).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    max_runtime_secs: Option<u64>,
+    /// Exit on a second instance-confirmed pre-dispatch authentication rejection.
+    #[arg(long)]
+    exit_on_auth_failure: bool,
+}
+
 mod workspace_config;
 use identity_cli::IdentityAction;
 
@@ -115,6 +129,8 @@ enum Commands {
     },
     /// Run the stateless MCP stdio thin bridge connecting stdin/stdout to the local daemon.
     Mcp {
+        #[command(flatten)]
+        limits: BridgeLimits,
         /// Public selector returned by identity issue-credential.
         #[arg(
             long,
@@ -265,6 +281,7 @@ async fn run(cli: Cli) -> ExitCode {
             }
         }
         Commands::Mcp {
+            limits,
             connect_timeout_ms,
             request_timeout_ms,
             agent_credential,
@@ -290,6 +307,9 @@ async fn run(cli: Cli) -> ExitCode {
                 (None, true) => StdioBridgeConfig::admin_probe(paths, policy),
                 _ => return ExitCode::FAILURE,
             };
+            cfg.idle_timeout = limits.idle_timeout_secs.map(Duration::from_secs);
+            cfg.max_runtime = limits.max_runtime_secs.map(Duration::from_secs);
+            cfg.exit_on_auth_failure = limits.exit_on_auth_failure;
             cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(50));
             cfg.request_timeout = Duration::from_millis(request_timeout_ms.max(100));
             if let Err(err) = run_stdio_bridge(cfg).await {

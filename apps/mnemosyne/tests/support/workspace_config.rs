@@ -141,6 +141,32 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
     run("apply", "codex", "write", &cred, &[], false);
     assert_eq!(codex("apply", true)["action"], "installed");
     let original = fs::read_to_string(&target).unwrap();
+    assert!(
+        !original.contains("timeout-secs")
+            && !original.contains("exit-on-auth-failure")
+            && !original.contains("max-runtime")
+    );
+    let limits = [
+        "--idle-timeout-secs",
+        "60",
+        "--max-runtime-secs",
+        "600",
+        "--exit-on-auth-failure",
+    ];
+    run("apply", "codex", "read", &cred, &limits, false);
+    let preview = run("preview", "codex", "read", &cred, &limits, true);
+    let redacted = preview["redacted_files"][0]
+        .as_str()
+        .unwrap()
+        .lines()
+        .nth(2)
+        .unwrap()
+        .strip_prefix("args = ")
+        .unwrap();
+    let args: Vec<String> = serde_json::from_str(redacted).unwrap();
+    assert_eq!(args[9..], limits);
+    assert_eq!(args[8], "<selector>");
+    assert_eq!(fs::read_to_string(&target).unwrap(), original);
     assert!(original.contains(&cred) && original.contains("project_list"));
     assert!(!original.contains("memory_write") && !original.contains("admin-probe"));
     assert_eq!(codex("apply", true)["action"], "unchanged");
@@ -198,6 +224,13 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
     fs::write(&manifest, original_manifest).unwrap();
     assert_eq!(agy("remove", &export, true)["action"], "removed");
     assert!(!config.exists() && !manifest.exists());
+    let mut extra = vec!["--export-dir", export.to_str().unwrap()];
+    extra.extend(limits);
+    run("export", "antigravity", "read", &second, &extra, true);
+    let mcp: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let args = mcp["mcpServers"]["mem-r"]["args"].as_array().unwrap();
+    assert_eq!(json!(&args[9..]), json!(limits));
+    agy("remove", &export, true);
     assert_eq!(run_cli_json(&dir, &["stop"]).0, 0);
 }
 

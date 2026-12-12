@@ -64,3 +64,7 @@ Linux x86_64 / Rust 1.96.0，`cargo test --offline --locked -p mnemosyne-daemon 
 ### B 批验收补记
 
 [Windows 验收](phase-1de-b-windows-local-acceptance.md)观察到两家桌面 App 空闲 stdio 桥滞留，交 C 批评估，未启用生命周期变更。一次性 Codex 信任条目待操作者清理。Antigravity 生成插件官方 App 全链路、登录后的 ACP 和非 Windows 官方客户端均 NOT RUN；自动安装关闭。
+
+### C 批验收补记
+
+[Windows 定向档案](phase-1de-c-windows-local-acceptance.md)：桥退出不等于撤权，也不保证同会话恢复。Codex CLI 手动重载，Desktop 同工作区新开会话；Antigravity 硬截止后原会话按需启动，空闲组启动触发未确认。三个开关仍默认关闭。真实休眠、OS 钥匙串异常及 Linux/macOS 官方客户端 NOT RUN。临时 Codex 项目信任及对应侧栏工作区待操作者清理。
