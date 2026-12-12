@@ -13,3 +13,5 @@
 | [007 工程规范与治理](007-release.md) | **accepted** | `MIT OR Apache-2.0` 双许可、Rust Edition 2024 / `1.96.0`、MSRV 实测原则、`cargo-audit` + `cargo-deny` 审计、GitHub Actions 全量 40 位 Commit SHA 锁定 |
 
 Phase 1E 候选：[ADR-009 项目写入保护与短期许可证](009-project-write-permits.md)，状态 **Proposed**。
+
+Phase 1D/1E A 批候选：[ADR-010 普通 Agent 的 MCP 项目发现](010-project-discovery.md)，状态 **Proposed**。
