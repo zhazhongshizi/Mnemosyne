@@ -24,6 +24,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 mod identity_cli;
+mod workspace_config;
 use identity_cli::IdentityAction;
 
 const DEFAULT_STOP_WAIT_MS: u64 = 3000;
@@ -73,6 +74,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Preview, install or remove one local project MCP adapter.
+    WorkspaceConfig(workspace_config::Options),
     /// Run the single-instance Mnemosyne daemon in the foreground.
     Daemon {
         #[arg(long, default_value_t = 0)]
@@ -246,6 +249,21 @@ async fn run(cli: Cli) -> ExitCode {
     let policy = CredentialPolicy::from(cli.credential_backend);
 
     match cli.command {
+        Commands::WorkspaceConfig(options) => {
+            match options
+                .run(cli.data_dir.as_deref(), cli.runtime_dir.as_deref(), policy)
+                .await
+            {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(reason) => {
+                    eprintln!("workspace-config: {reason}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Mcp {
             connect_timeout_ms,
             request_timeout_ms,

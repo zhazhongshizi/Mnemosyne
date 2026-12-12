@@ -183,6 +183,58 @@ impl ControlClient {
         }
     }
 
+    /// Authenticate through the ordinary MCP route, never with the admin token.
+    /// No workspace inference, pagination or logging of project names.
+    pub async fn is_only_agent_project(
+        &self,
+        instance: uuid::Uuid,
+        policy: CredentialPolicy,
+        credential: mnemosyne_protocol::identity::CredentialId,
+        project: mnemosyne_protocol::identity::ProjectId,
+    ) -> Result<bool, BridgeError> {
+        let endpoint = self.discover_endpoint()?;
+        if endpoint.instance_id != instance {
+            return Ok(false);
+        }
+        let token =
+            CredentialManager::for_agent(&self.paths, policy, credential).load_agent(credential)?;
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"project_list","arguments":{"limit":2}}});
+        let res = send_bound_loopback_http_once(
+            LoopbackRequest {
+                addr: endpoint.http_addr,
+                method: Method::POST,
+                path: &endpoint.mcp_path,
+                token: &token,
+                mcp_protocol_version: Some("2025-11-25"),
+                body: Some(Bytes::from(body.to_string())),
+                connect_timeout: self.connect_timeout,
+                request_timeout: self.request_timeout,
+            },
+            Some(instance),
+        )
+        .await
+        .map_err(|_| BridgeError::Unreachable("agent check failed".into()))?;
+        let invalid = || BridgeError::InvalidResponse("invalid project page".into());
+        if res.status != 200 {
+            return Ok(false);
+        }
+        let msg: serde_json::Value = serde_json::from_slice(&res.body).map_err(|_| invalid())?;
+        let result = &msg["result"];
+        if msg["id"] != 1 || msg.get("error").is_some() || result["isError"] == true {
+            return Ok(false);
+        }
+        let page: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+        Ok(
+            page.get("next_after_project_id") == Some(&serde_json::Value::Null)
+                && page["items"]
+                    .as_array()
+                    .is_some_and(|v| v.len() == 1 && v[0]["project_id"] == project.0.to_string()),
+        )
+    }
+
     pub async fn status(&self) -> Result<(EndpointMetadata, DaemonStatusPayload), BridgeError> {
         self.call_control(Method::GET, "/status", None).await
     }

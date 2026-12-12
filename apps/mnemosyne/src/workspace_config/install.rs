@@ -1,0 +1,474 @@
+use super::*;
+use mnemosyne_platform::{
+    ensure_private_dir, read_private_file_checked, verify_private_file, write_private_file_atomic,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{ErrorKind, Read},
+    process::Stdio,
+};
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+
+const GIT: &str =
+    "need ordinary Git root, untracked targets and exact local .git/info/exclude rules";
+const BLOCK: &str = "local transaction incomplete; retain exclusions and inspect before retrying";
+const RECORD: &str = "workspace-config-v1.json";
+
+fn absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path),Err(e) if e.kind()==ErrorKind::NotFound)
+}
+fn digest(bytes: &[u8]) -> String {
+    {
+        use std::fmt::Write;
+        let mut s = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            let _ = write!(s, "{byte:02x}");
+        }
+        s
+    }
+}
+
+async fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root).env_clear();
+    for var in ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+        if let Some(value) = env::var_os(var) {
+            cmd.env(var, value);
+        }
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    timeout(Duration::from_secs(3), async {
+        let mut child = cmd.spawn().map_err(|_| GIT)?;
+        let mut data = Vec::new();
+        child
+            .stdout
+            .take()
+            .ok_or(GIT)?
+            .take(4097)
+            .read_to_end(&mut data)
+            .await
+            .map_err(|_| GIT)?;
+        if data.len() > 4096 || !child.wait().await.map_err(|_| GIT)?.success() {
+            return Err(GIT);
+        }
+        Ok(data)
+    })
+    .await
+    .map_err(|_| GIT)?
+}
+
+fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
+    if managed_key(&t.root, true).map_err(|_| PATH)? != t.key {
+        return Err(PATH);
+    }
+    if managed_key(&t.source, true).map_err(|_| PATH)? != t.source_key {
+        return Err(PATH);
+    }
+    if t.export {
+        private_root(&t.root)?;
+        for entry in fs::read_dir(&t.root).map_err(|_| PATH)?.take(3) {
+            if !files
+                .iter()
+                .any(|n| entry.as_ref().is_ok_and(|e| e.file_name() == *n))
+            {
+                return Err(CONFLICT);
+            }
+        }
+        return Ok(());
+    }
+    for ancestor in t.root.ancestors().skip(1) {
+        if !absent(&ancestor.join(".git")) {
+            return Err(GIT);
+        }
+    }
+    // Never turn a project operation into an edit of Codex's global config.
+    let home = env::home_dir().ok_or(PATH)?;
+    if home.canonicalize().map_err(|_| PATH)? == t.root {
+        return Err(PATH);
+    }
+    if let Some(config) = env::var_os("CODEX_HOME") {
+        let config = PathBuf::from(config);
+        if !config.is_absolute() {
+            return Err(PATH);
+        }
+        let global = if absent(&config) {
+            config
+                .parent()
+                .ok_or(PATH)?
+                .canonicalize()
+                .map_err(|_| PATH)?
+                .join(config.file_name().ok_or(PATH)?)
+        } else {
+            config.canonicalize().map_err(|_| PATH)?
+        };
+        if global.starts_with(&t.root) || t.root.starts_with(&global) {
+            return Err(PATH);
+        }
+    }
+    managed_key(&t.root.join(".git"), true).map_err(|_| GIT)?;
+    managed_key(&t.root.join(".git/info/exclude"), false).map_err(|_| GIT)?;
+    if !absent(&t.root.join(".git/commondir")) {
+        return Err(GIT);
+    }
+    for name in files {
+        let parent = Path::new(name).parent().ok_or(PATH)?;
+        for ancestor in parent.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let dir = t.root.join(ancestor);
+            if !absent(&dir) {
+                managed_key(&dir, true).map_err(|_| PATH)?;
+                if !absent(&dir.join(".git")) {
+                    return Err(GIT);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
+    verify_dirs(t, files)?;
+    if t.export {
+        return Ok(());
+    }
+    if git(
+        &t.root,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-prefix",
+            "--git-dir",
+        ],
+    )
+    .await?
+        != b"true\n\n.git\n"
+    {
+        return Err(GIT);
+    }
+    for name in files {
+        let spec = format!(":(icase,literal){name}");
+        if !git(&t.root, &["ls-files", "--cached", "-z", "--", &spec])
+            .await?
+            .is_empty()
+        {
+            return Err(GIT);
+        }
+        // All managed relative paths are fixed ASCII literals. -z would
+        // require --stdin, so insist on the exact single verbose result.
+        let out = git(&t.root, &["check-ignore", "-v", "--", name]).await?;
+        let line = std::str::from_utf8(&out)
+            .map_err(|_| GIT)?
+            .strip_prefix(".git/info/exclude:")
+            .and_then(|s| s.strip_suffix(&format!(":/{name}\t{name}\n")))
+            .ok_or(GIT)?;
+        if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(GIT);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    client: Client,
+    role: Role,
+    project: Uuid,
+    workspace: Uuid,
+    source_key: String,
+    root_key: String,
+    parent_key: String,
+    principal_hash: String,
+    files: Vec<(String, String)>,
+}
+
+fn record(t: &Target) -> Result<Option<Receipt>> {
+    let path = t.paths.data_dir.join(RECORD);
+    if absent(&path) {
+        return Ok(None);
+    }
+    let bytes = read_private_file_checked(&path, 4096).map_err(|_| CONFLICT)?;
+    Ok(Some(serde_json::from_slice(&bytes).map_err(|_| CONFLICT)?))
+}
+
+pub(super) fn lock(t: &Target) -> Result<fs::File> {
+    let lock = mnemosyne_platform::fs_sec::open_configuration_lock(&t.paths.data_dir)
+        .map_err(|_| "local configuration lock unavailable")?;
+    lock.try_lock()
+        .map_err(|_| "local configuration lock busy")?;
+    Ok(lock)
+}
+
+fn identity(path: &Path) -> Result<(String, String)> {
+    let key = managed_key(path, false).map_err(|_| CONFLICT)?;
+    verify_private_file(path).map_err(|_| CONFLICT)?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| CONFLICT)?
+        .take(16385)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CONFLICT)?;
+    if bytes.len() > 16384 || managed_key(path, false).map_err(|_| CONFLICT)? != key {
+        return Err(CONFLICT);
+    }
+    Ok((key, digest(&bytes)))
+}
+
+fn match_owner(o: &Options, t: &Target, files: &[&str], r: &Receipt) -> Result<()> {
+    if r.client != o.client
+        || r.role != o.role
+        || r.workspace != o.workspace_id
+        || r.project != o.project_id
+        || r.source_key != t.source_key
+        || r.root_key != t.key
+        || r.files.len() != files.len()
+        || managed_key(t.root.join(files[0]).parent().ok_or(PATH)?, true).map_err(|_| CONFLICT)?
+            != r.parent_key
+    {
+        return Err(CONFLICT);
+    }
+    for (name, expected) in files.iter().zip(&r.files) {
+        if identity(&t.root.join(name))? != *expected {
+            return Err(CONFLICT);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn remove(o: &Options, t: &Target, files: &[&str]) -> Result<Value> {
+    let _guard = lock(t)?;
+    preflight(t, files).await?;
+    let Some(r) = record(t)? else {
+        if files.iter().all(|p| absent(&t.root.join(p))) {
+            return Ok(json!({"action":"absent"}));
+        }
+        return Err(CONFLICT);
+    };
+    match_owner(o, t, files, &r)?;
+    rollback(t, files, &r, files.len())?;
+    Ok(json!({"action":"removed","revoked":false}))
+}
+
+// Only unlink entries whose identity, parent and bytes still match our
+// pre-published receipt. Never traverse or recursively remove user trees.
+fn rollback(t: &Target, files: &[&str], r: &Receipt, count: usize) -> Result<()> {
+    for i in (0..count).rev() {
+        let target = t.root.join(files[i]);
+        if managed_key(target.parent().ok_or(PATH)?, true).map_err(|_| BLOCK)? != r.parent_key
+            || identity(&target).map_err(|_| BLOCK)? != r.files[i]
+        {
+            return Err(BLOCK);
+        }
+        fs::remove_file(target).map_err(|_| BLOCK)?;
+    }
+    if record(t)?.as_ref() != Some(r) {
+        return Err(BLOCK);
+    }
+    fs::remove_file(t.paths.data_dir.join(RECORD)).map_err(|_| BLOCK)
+}
+
+pub(super) fn destination(
+    o: &Options,
+    t: &Target,
+    files: &[&str],
+    packet: &[String],
+    principal: PrincipalId,
+) -> Result<Option<(String, PathBuf, String)>> {
+    let principal_hash = digest(principal.0.as_bytes());
+    if let Some(r) = record(t)? {
+        match_owner(o, t, files, &r)?;
+        if r.principal_hash != principal_hash
+            || packet
+                .iter()
+                .zip(r.files)
+                .any(|(s, (_, hash))| digest(s.as_bytes()) != hash)
+        {
+            return Err(CONFLICT);
+        }
+        return Ok(None);
+    }
+    if files.iter().any(|p| !absent(&t.root.join(p))) {
+        return Err(CONFLICT);
+    }
+    let binding = t
+        .paths
+        .data_dir
+        .join(format!("workspace-role-{principal_hash}.json"));
+    let value = json!([o.project_id, o.client, o.role]).to_string();
+    if !absent(&binding)
+        && read_private_file_checked(&binding, 256).map_err(|_| CONFLICT)? != value.as_bytes()
+    {
+        return Err(CONFLICT);
+    }
+    Ok(Some((principal_hash, binding, value)))
+}
+
+pub(super) fn apply(
+    o: &Options,
+    t: &Target,
+    files: &[&str],
+    packet: &[String],
+    principal: PrincipalId,
+) -> Result<Value> {
+    verify_dirs(t, files)?;
+    let Some((principal_hash, binding, value)) = destination(o, t, files, packet, principal)?
+    else {
+        return Ok(json!({"action":"unchanged"}));
+    };
+    if absent(&binding) {
+        write_private_file_atomic(&binding, value.as_bytes()).map_err(|_| BLOCK)?;
+    }
+
+    let parent = t.root.join(files[0]).parent().ok_or(PATH)?.to_path_buf();
+    for dir in parent
+        .ancestors()
+        .take_while(|p| *p != t.root)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if absent(dir) {
+            fs::create_dir(dir).map_err(|_| CONFLICT)?;
+        }
+        managed_key(dir, true).map_err(|_| PATH)?;
+    }
+    let parent_key = managed_key(&parent, true).map_err(|_| PATH)?;
+    let staging = if t.export {
+        t.root.clone()
+    } else {
+        t.root.join(".git")
+    }
+    .join(format!("mnemosyne-{}", Uuid::new_v4()));
+    ensure_private_dir(&staging).map_err(|_| BLOCK)?;
+    let mut staged = Vec::new();
+    let result = (|| {
+        let mut ids = Vec::new();
+        for (i, s) in packet.iter().enumerate() {
+            let path = staging.join(i.to_string());
+            write_private_file_atomic(&path, s.as_bytes()).map_err(|_| BLOCK)?;
+            let id = identity(&path)?;
+            if id.1 != digest(s.as_bytes()) {
+                return Err(BLOCK);
+            }
+            staged.push(path);
+            ids.push(id);
+        }
+        let r = Receipt {
+            client: o.client,
+            role: o.role,
+            project: o.project_id,
+            workspace: o.workspace_id,
+            source_key: t.source_key.clone(),
+            root_key: t.key.clone(),
+            parent_key,
+            principal_hash,
+            files: ids,
+        };
+        let bytes = serde_json::to_vec(&r).map_err(|_| BLOCK)?;
+        write_private_file_atomic(&t.paths.data_dir.join(RECORD), &bytes).map_err(|_| BLOCK)?;
+        publish(t, &parent, &staged, files, &r)?;
+        if match_owner(o, t, files, &r).is_err() {
+            rollback(t, files, &r, files.len())?;
+            return Err(BLOCK);
+        }
+        Ok(
+            json!({"action":if t.export{"exported"}else{"installed"},"client":o.client,"role":o.role}),
+        )
+    })();
+    for path in staged {
+        if !absent(&path) {
+            fs::remove_file(path).map_err(|_| BLOCK)?;
+        }
+    }
+    fs::remove_dir(staging).map_err(|_| BLOCK)?;
+    result
+}
+
+fn publish(
+    t: &Target,
+    parent: &Path,
+    staged: &[PathBuf],
+    files: &[&str],
+    r: &Receipt,
+) -> Result<()> {
+    for (linked, (src, name)) in staged.iter().zip(files).enumerate() {
+        let target = t.root.join(name);
+        if managed_key(parent, true).ok().as_ref() != Some(&r.parent_key)
+            || fs::hard_link(src, target).is_err()
+        {
+            rollback(t, files, r, linked)?;
+            return Err(CONFLICT);
+        }
+        fs::remove_file(src).map_err(|_| BLOCK)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn second_file_race_rolls_back_first_and_preserves_competing_file() {
+        let tmp = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(Uuid::new_v4().to_string());
+        ensure_private_dir(&tmp).unwrap();
+        let dest = tmp.join("export");
+        ensure_private_dir(&dest).unwrap();
+        let paths =
+            mnemosyne_platform::resolve_and_prepare_paths(Some(&tmp.join("data")), None).unwrap();
+        let key = managed_key(&dest, true).unwrap();
+        let t = Target {
+            source: dest.clone(),
+            source_key: key.clone(),
+            root: dest.clone(),
+            key: key.clone(),
+            export: true,
+            paths,
+            runtime: tmp.clone(),
+        };
+        let names = ["mcp_config.json", "plugin.json"];
+        let staged = [tmp.join("stage1"), tmp.join("stage2")];
+        for name in &staged {
+            write_private_file_atomic(name, b"synthetic").unwrap();
+        }
+        let r = Receipt {
+            client: Client::Antigravity,
+            role: Role::Read,
+            project: Uuid::new_v4(),
+            workspace: Uuid::new_v4(),
+            root_key: key.clone(),
+            source_key: key.clone(),
+            parent_key: key,
+            principal_hash: "synthetic".into(),
+            files: staged.iter().map(|p| identity(p).unwrap()).collect(),
+        };
+        write_private_file_atomic(
+            &t.paths.data_dir.join(RECORD),
+            &serde_json::to_vec(&r).unwrap(),
+        )
+        .unwrap();
+        fs::write(dest.join("plugin.json"), "competing").unwrap();
+        assert_eq!(publish(&t, &dest, &staged, &names, &r), Err(CONFLICT));
+        assert!(absent(&dest.join("mcp_config.json")));
+        assert_eq!(
+            fs::read_to_string(dest.join("plugin.json")).unwrap(),
+            "competing"
+        );
+        assert!(record(&t).unwrap().is_none());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+}

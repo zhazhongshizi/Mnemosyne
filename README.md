@@ -4,7 +4,7 @@ Mnemosyne 让不同厂商的 Agent 在用户授权下共享本地项目记忆。
 
 Phase 1E 已合并限定合成安全加固、普通 Agent 凭据签发对账及依赖维护。Windows 已分别完成[无模型 MCP 受控试用](docs/phase-1e-controlled-real-trial.md)、[Antigravity App 原生真实试用](docs/phase-1e-native-real-trial.md)、[Codex App 合成预检](docs/phase-1e-codex-native-precheck.md)、`1f023c1` 上首次 **Codex 写入 → Antigravity 只读恢复**的单向原生真实交接（反方向未执行，[脱敏报告](docs/phase-1e-cross-vendor-handoff.md)）、同一私有 NTFS 持久化库的[跨启动与 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)（合成数据、正常停机）、`91acc0d` 上[首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（写入阶段保留 `PASS WITH PROCEDURAL DEVIATION`，记录 Turbo 审批偏离），以及 `d9c92b5` 上对同一保留真实库的[跨停机只读恢复](docs/phase-1e-real-db-readonly-recovery.md)（全程 `Request Review` 逐次审批、业务记录零变更，限定范围 PASS，不覆盖首次写入偏离）。
 
-[PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。历史 Windows 失败及后续 CI 见[阶段记录](docs/phase-1e.md#写入许可证与测试就绪判定)。本分支的 [ADR-010](docs/adr/010-project-discovery.md) 定义只读 MCP 工具 `project_list`，官方客户端接入尚未验收。
+[PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。历史 Windows 失败及后续 CI 见[阶段记录](docs/phase-1e.md#写入许可证与测试就绪判定)。[ADR-010](docs/adr/010-project-discovery.md) 的 `project_list` 已合入（PR #13）。B 批限定合成验收通过。Windows Codex CLI／Desktop 加载生成配置通过，桌面逐次审批及拒绝通过；Antigravity 仅通过仓外导出、校验、直连和独立无秘密探针，生成插件 App 全链路仍未验证。Antigravity 自动安装关闭；Linux/macOS 官方客户端 NOT RUN。 [脱敏验收记录](docs/phase-1de-b-windows-local-acceptance.md)。
 
 整体 Phase 1D/1E 仍为 **PARTIAL**。异常断电恢复、Linux/macOS 真实试用、开放真实写入、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。实际受管恢复按决策 A 保持关闭。[Phase 1E 阶段记录](docs/phase-1e.md)
 

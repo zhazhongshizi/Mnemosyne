@@ -62,7 +62,7 @@ pub fn canonical_workspace(
     let canonical = fs::canonicalize(&path).map_err(|_| invalid())?;
     validate_local_path(&canonical)?;
     validate_ancestors(&canonical)?;
-    let object_key = directory_key(&canonical)?;
+    let object_key = object_key(&canonical, true)?;
     let path = canonical
         .to_str()
         .filter(|path| path.len() <= 4096)
@@ -88,18 +88,34 @@ fn validate_local_path(path: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 
+/// Identity for a managed local file or directory. A snapshot, not a handle lease.
+pub fn managed_key(path: &Path, directory: bool) -> Result<String, PlatformError> {
+    for part in path.ancestors() {
+        let m = fs::symlink_metadata(part).map_err(|_| invalid())?;
+        if m.is_symlink() || is_reparse_point(&m) {
+            return Err(invalid());
+        }
+    }
+    validate_ancestors(path)?;
+    object_key(path, directory)
+}
+
 #[cfg(unix)]
-fn directory_key(path: &Path) -> Result<String, PlatformError> {
+fn object_key(path: &Path, directory: bool) -> Result<String, PlatformError> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(path).map_err(|_| invalid())?;
-    if !meta.is_dir() {
+    if !(if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    }) {
         return Err(invalid());
     }
     Ok(format!("{:x}:{:x}", meta.dev(), meta.ino()))
 }
 
 #[cfg(windows)]
-fn directory_key(path: &Path) -> Result<String, PlatformError> {
+fn object_key(path: &Path, directory: bool) -> Result<String, PlatformError> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo,
@@ -111,7 +127,12 @@ fn directory_key(path: &Path) -> Result<String, PlatformError> {
         .open(path)
         .map_err(|_| invalid())?;
     let meta = dir.metadata().map_err(|_| invalid())?;
-    if !meta.is_dir() || is_reparse_point(&meta) {
+    if !(if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    }) || is_reparse_point(&meta)
+    {
         return Err(invalid());
     }
     let mut info = FILE_ID_INFO::default();
