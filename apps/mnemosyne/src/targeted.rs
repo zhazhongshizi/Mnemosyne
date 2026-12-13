@@ -1,5 +1,6 @@
 //! Opt-in lifecycle commands. Keep legacy discovery and output unchanged.
 use super::*;
+pub(super) mod checked;
 use mnemosyne_bridge::control::TargetedControl;
 use mnemosyne_platform::{
     ENV_AUTH_TOKEN_VAR, endpoint::publication_is_live, lock::LockObservation,
@@ -24,6 +25,8 @@ struct Report {
     control: Option<&'static str>,
     persistence: &'static str,
     admin_secret_cleanup: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<&'static str>,
 }
 
 impl Report {
@@ -39,6 +42,7 @@ impl Report {
             control: None,
             persistence: "unknown",
             admin_secret_cleanup: "not_requested",
+            next: None,
         }
     }
     fn unknown(reason: &'static str) -> Self {
@@ -47,7 +51,7 @@ impl Report {
 
     fn exit(&self) -> ExitCode {
         ExitCode::from(match self.state {
-            "running" | "stopped" => 0,
+            "running" | "stopped" | "ready" | "already_running" => 0,
             "invalid_arguments" => 2,
             "not_running_observed" if self.failures.is_empty() => 6,
             _ => 1,
@@ -62,6 +66,9 @@ impl Report {
         );
         if let Some(id) = self.instance_id {
             line.push_str(&format!("  instance={id}"));
+        }
+        if let Some(next) = self.next {
+            line.push_str(&format!("  next={next}"));
         }
         if let Some(schema) = self.schema_version {
             line.push_str(&format!(
@@ -102,7 +109,17 @@ impl Report {
 pub(super) fn requested() -> bool {
     env::args_os().skip(1).any(|arg| {
         let name = arg.as_encoded_bytes().split(|b| *b == b'=').next();
-        matches!(name, Some(b"--summary" | b"--expect-instance"))
+        matches!(
+            name,
+            Some(
+                b"--summary"
+                    | b"--expect-instance"
+                    | b"--checked"
+                    | b"--init-empty"
+                    | b"--restart-after"
+                    | b"--checked-child"
+            )
+        )
     })
 }
 

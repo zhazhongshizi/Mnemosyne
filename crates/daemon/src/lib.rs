@@ -568,6 +568,23 @@ impl RunningDaemon {
     /// 5. Generates/stores the 256-bit Bearer credential via `CredentialManager`.
     /// 6. Binds `127.0.0.1:<port>`, publishes `endpoint.json` atomically (without secrets), and spawns the HTTP loop.
     pub async fn start(config: DaemonConfig) -> Result<Self, DaemonError> {
+        Self::start_inner(config, None).await
+    }
+
+    /// Explicit file-backed launch. Recheck the caller's layout before any
+    /// SQLite access and never run stale endpoint recovery for this mode.
+    pub async fn start_checked(
+        config: DaemonConfig,
+        previous: Option<Uuid>,
+        fingerprint: &str,
+    ) -> Result<Self, DaemonError> {
+        Self::start_inner(config, Some((previous, fingerprint))).await
+    }
+
+    async fn start_inner(
+        config: DaemonConfig,
+        checked: Option<(Option<Uuid>, &str)>,
+    ) -> Result<Self, DaemonError> {
         if config.max_connections == 0
             || config.max_in_flight_requests == 0
             || config.max_request_body_bytes < 1024
@@ -586,13 +603,29 @@ impl RunningDaemon {
             ));
         }
 
-        let paths =
-            resolve_and_prepare_paths(config.data_dir.as_deref(), config.runtime_dir.as_deref())?;
-
         let instance_id = Uuid::new_v4();
         // Step 1: Acquire OS exclusive lock FIRST! Losers in a concurrent startup race exit here
         // without touching SQLite, credentials, or endpoint.json.
-        let lock = Arc::new(DataDirLock::try_acquire(&paths.lock_file, instance_id)?);
+        let (paths, lock) = if let Some((previous, key)) = checked {
+            let (Some(data), Some(base), CredentialPolicy::ProtectedFileOnly) = (
+                config.data_dir.as_deref(),
+                config.runtime_dir.as_deref(),
+                config.credential_policy,
+            ) else {
+                return Err(DaemonError::InvalidConfig(
+                    "explicit file layout required".into(),
+                ));
+            };
+            mnemosyne_platform::paths::checked::acquire(data, base, previous, key, instance_id)?
+        } else {
+            let paths = resolve_and_prepare_paths(
+                config.data_dir.as_deref(),
+                config.runtime_dir.as_deref(),
+            )?;
+            let lock = DataDirLock::try_acquire(&paths.lock_file, instance_id)?;
+            (paths, lock)
+        };
+        let lock = Arc::new(lock);
 
         // A managed image or witness cannot fall back to legacy startup, even
         // after relocation or if only one form of its identity survives.
@@ -610,7 +643,11 @@ impl RunningDaemon {
         }
 
         // Step 2: Detect stale endpoint discovery metadata left behind by a SIGKILL/crash.
-        let recovered_stale_instance = recover_endpoint_after_lock(&paths, &lock)?;
+        let recovered_stale_instance = if checked.is_some() {
+            None
+        } else {
+            recover_endpoint_after_lock(&paths, &lock)?
+        };
 
         // Step 3: Initialize sole-owner SQLite StorageWorker and record lifecycle boot entry.
         let mut storage_cfg = StorageConfig::new(&paths.db_file);
