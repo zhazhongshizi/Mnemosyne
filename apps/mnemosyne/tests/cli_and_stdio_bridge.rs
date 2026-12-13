@@ -37,6 +37,9 @@ use readiness::await_ready;
 #[path = "support/targeted_control.rs"]
 mod targeted_control;
 
+#[path = "support/checked_start.rs"]
+mod checked_start;
+
 fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mnemosyne"))
 }

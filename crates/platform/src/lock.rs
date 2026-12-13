@@ -39,7 +39,32 @@ impl DataDirLock {
     /// Attempts a non-blocking exclusive OS lock on `lock_path`.
     /// Returns `Err(PlatformError::AlreadyLocked)` immediately if another live process holds it.
     pub fn try_acquire(lock_path: &Path, instance_id: Uuid) -> Result<Self, PlatformError> {
-        let mut file = open_private_lock(lock_path, true)?;
+        let mut lock = Self::lock_exclusive(lock_path, true)?;
+        // Legacy startup treats the owner record as best-effort diagnostics.
+        let _ = lock.persist_identity(instance_id);
+        Ok(lock)
+    }
+
+    pub(crate) fn acquire_checked(
+        lock_path: &Path,
+        instance_id: Uuid,
+        create: bool,
+        check: impl FnOnce(&File) -> Result<(), PlatformError>,
+    ) -> Result<Self, PlatformError> {
+        let mut lock = Self::lock_exclusive(lock_path, create)?;
+        // Check the previous receipt before overwriting its matching identity.
+        // A later restart must never mistake that receipt for this launch.
+        check(&lock.file)?;
+        lock.persist_identity(instance_id)
+            .map_err(|e| PlatformError::Io {
+                context: "persist checked daemon identity".into(),
+                detail: e.to_string(),
+            })?;
+        Ok(lock)
+    }
+
+    fn lock_exclusive(lock_path: &Path, create: bool) -> Result<Self, PlatformError> {
+        let file = open_private_lock(lock_path, create)?;
 
         match file.try_lock() {
             Ok(()) => {}
@@ -54,6 +79,13 @@ impl DataDirLock {
             }
         }
 
+        Ok(Self {
+            file,
+            path: lock_path.to_path_buf(),
+        })
+    }
+
+    fn persist_identity(&mut self, instance_id: Uuid) -> std::io::Result<()> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -65,17 +97,15 @@ impl DataDirLock {
             instance_id,
             locked_at_unix_ms: now_ms,
         };
-        if let Ok(bytes) = serde_json::to_vec(&diag) {
-            let _ = file.set_len(0);
-            let _ = file.seek(SeekFrom::Start(0));
-            let _ = file.write_all(&bytes);
-            let _ = file.sync_data();
-        }
-
-        Ok(Self {
-            file,
-            path: lock_path.to_path_buf(),
-        })
+        let bytes = serde_json::to_vec(&diag).map_err(std::io::Error::other)?;
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        #[cfg(test)]
+        tests::fail_at(tests::Step::Write)?;
+        self.file.write_all(&bytes)?;
+        #[cfg(test)]
+        tests::fail_at(tests::Step::Sync)?;
+        self.file.sync_data()
     }
 
     pub fn path(&self) -> &Path {
@@ -118,5 +148,98 @@ impl DataDirLock {
 impl Drop for DataDirLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ensure_private_dir, paths::checked, resolve_and_prepare_paths, write_private_file_atomic,
+        write_shutdown_outcome,
+    };
+    use mnemosyne_protocol::ShutdownOutcome;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(super) enum Step {
+        Write,
+        Sync,
+    }
+    thread_local! {
+        static FAILURE: Cell<Option<Step>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn fail_at(step: Step) -> std::io::Result<()> {
+        if FAILURE.get() == Some(step) {
+            FAILURE.set(None);
+            return Err(std::io::Error::other("synthetic identity I/O failure"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checked_identity_failure_stops_before_startup_and_invalidates_old_receipt() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("mnem-checked-lock-{}", Uuid::new_v4()));
+        ensure_private_dir(&root).unwrap();
+        let _fixture = Fixture(root.clone());
+        let root = fs::canonicalize(root).unwrap();
+        let d = root.join("data");
+        let r = root.join("runtime");
+        ensure_private_dir(&d).unwrap();
+        ensure_private_dir(&r).unwrap();
+        let key = checked::preflight(&d, &r, None).unwrap();
+        FAILURE.set(Some(Step::Sync));
+        let first = checked::acquire(&d, &r, None, &key, Uuid::new_v4());
+        assert!(matches!(first, Err(PlatformError::Io { .. })));
+        assert!(FAILURE.get().is_none());
+        assert_eq!(fs::read_dir(&r).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        assert_eq!(
+            DataDirLock::observe(&d.join("daemon.lock")).unwrap(),
+            LockObservation::Free
+        );
+
+        let p = resolve_and_prepare_paths(Some(&d), Some(&r)).unwrap();
+        let old = Uuid::new_v4();
+        write_private_file_atomic(&p.db_file, &[42; 100]).unwrap();
+        write_private_file_atomic(&p.secret_file, b"synthetic").unwrap();
+        write_shutdown_outcome(
+            &p,
+            &ShutdownOutcome {
+                data_dir_id: p.data_dir_id.clone(),
+                instance_id: old,
+                failures: vec![],
+            },
+        )
+        .unwrap();
+        let receipt = p.runtime_dir.join("shutdown.json");
+        let original = fs::read(&receipt).unwrap();
+        for step in [Step::Write, Step::Sync] {
+            drop(DataDirLock::try_acquire(&p.lock_file, old).unwrap());
+            let key = checked::preflight(&d, &r, Some(old)).unwrap();
+            FAILURE.set(Some(step));
+            let result = checked::acquire(&d, &r, Some(old), &key, Uuid::new_v4());
+            assert!(FAILURE.get().is_none());
+            assert!(matches!(result, Err(PlatformError::Io { .. })));
+            assert_eq!(
+                DataDirLock::observe(&p.lock_file).unwrap(),
+                LockObservation::Free
+            );
+            assert_eq!(fs::read(&receipt).unwrap(), original);
+            assert!(checked::preflight(&d, &r, Some(old)).is_err());
+            assert_eq!(fs::read(&p.db_file).unwrap(), [42; 100]);
+            assert_eq!(fs::read(&p.secret_file).unwrap(), b"synthetic");
+            assert!(!p.endpoint_file.exists());
+        }
+        FAILURE.set(Some(Step::Sync));
+        drop(DataDirLock::try_acquire(&p.lock_file, Uuid::new_v4()).unwrap());
+        assert!(FAILURE.get().is_none());
     }
 }

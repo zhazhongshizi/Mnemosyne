@@ -106,3 +106,35 @@ fn windows_spawn(cmd: &mut Command) -> Result<(), PlatformError> {
         detail: err.to_string(),
     })
 }
+
+#[cfg(windows)]
+mod windows_checked;
+#[cfg(windows)]
+pub use windows_checked::BackgroundChild;
+#[cfg(unix)]
+pub type BackgroundChild = std::process::Child;
+
+pub struct Launch {
+    pub child: BackgroundChild,
+    pub reader: std::io::PipeReader,
+}
+
+/// The launcher receives exactly one independent pipe, never a copy of its own
+/// output stream. All fallible setup precedes process creation.
+pub fn spawn_announcing(exe: &Path, args: &[OsString]) -> std::io::Result<Launch> {
+    let (reader, writer) = std::io::pipe()?;
+    #[cfg(windows)]
+    let child = windows_checked::launch(exe, args, writer)?;
+    #[cfg(unix)]
+    let child = {
+        use std::os::unix::process::CommandExt;
+        Command::new(exe)
+            .args(args)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(Stdio::null())
+            .spawn()?
+    };
+    Ok(Launch { child, reader })
+}

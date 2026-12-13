@@ -93,6 +93,10 @@ enum Commands {
     WorkspaceConfig(workspace_config::Options),
     /// Run the single-instance Mnemosyne daemon in the foreground.
     Daemon {
+        #[arg(long, hide = true)]
+        checked_child: Option<String>,
+        #[arg(long, hide = true, requires = "checked_child")]
+        previous: Option<Uuid>,
         #[arg(long, default_value_t = 0)]
         port: u16,
         #[arg(long, default_value_t = 2000)]
@@ -106,6 +110,18 @@ enum Commands {
     },
     /// Ensure the background daemon is running for this data directory and wait until healthy.
     Start {
+        /// Verify an explicit synthetic file-backed layout before launching.
+        #[arg(long)]
+        checked: bool,
+        /// Initialize only an existing empty private pair of directories.
+        #[arg(long, requires = "checked", group = "intent")]
+        init_empty: bool,
+        /// Restart only after the trusted instance's clean shutdown.
+        #[arg(long, requires = "checked", group = "intent")]
+        restart_after: Option<Uuid>,
+        /// Verify this running instance only. Never spawn a replacement.
+        #[arg(long, requires = "checked", group = "intent")]
+        expect_instance: Option<Uuid>,
         #[arg(long, default_value_t = 5000)]
         wait_ms: u64,
     },
@@ -268,6 +284,7 @@ fn main() -> ExitCode {
             if matches!(
                 cli.command,
                 Commands::Status { summary: true, .. }
+                    | Commands::Start { checked: true, .. }
                     | Commands::Stop {
                         expect_instance: Some(_),
                         ..
@@ -380,6 +397,8 @@ async fn run(cli: Cli) -> ExitCode {
         }
 
         Commands::Daemon {
+            checked_child,
+            previous,
             port,
             header_timeout_ms,
             request_timeout_ms,
@@ -397,7 +416,11 @@ async fn run(cli: Cli) -> ExitCode {
                 request_timeout: Duration::from_millis(request_timeout_ms.max(100)),
                 ..DaemonConfig::default()
             };
-            let daemon = match RunningDaemon::start(cfg).await {
+            let startup = match checked_child.as_deref() {
+                Some(key) => RunningDaemon::start_checked(cfg, previous, key).await,
+                None => RunningDaemon::start(cfg).await,
+            };
+            let daemon = match startup {
                 Ok(d) => d,
                 Err(err) => {
                     eprintln!("mnemosyne daemon: startup failed: {err}");
@@ -405,14 +428,20 @@ async fn run(cli: Cli) -> ExitCode {
                 }
             };
             let ep = daemon.endpoint().clone();
-            print_output(
-                cli.json,
-                &ep,
-                &format!(
-                    "daemon started: instance={} http://{}{}",
-                    ep.instance_id, ep.http_addr, ep.mcp_path
-                ),
-            );
+            if checked_child.is_some() {
+                // Never panic on a late announcement to an exited parent.
+                use std::io::Write;
+                let _ = writeln!(std::io::stdout().lock(), "{}", ep.instance_id);
+            } else {
+                print_output(
+                    cli.json,
+                    &ep,
+                    &format!(
+                        "daemon started: instance={} http://{}{}",
+                        ep.instance_id, ep.http_addr, ep.mcp_path
+                    ),
+                );
+            }
             match daemon.run_until_shutdown().await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -422,7 +451,16 @@ async fn run(cli: Cli) -> ExitCode {
             }
         }
 
-        Commands::Start { wait_ms } => {
+        Commands::Start {
+            checked: true,
+            wait_ms,
+            init_empty,
+            restart_after,
+            expect_instance,
+        } => {
+            targeted::checked::run(&cli, wait_ms, init_empty, restart_after, expect_instance).await
+        }
+        Commands::Start { wait_ms, .. } => {
             let paths = match resolve_and_prepare_paths(
                 cli.data_dir.as_deref(),
                 cli.runtime_dir.as_deref(),

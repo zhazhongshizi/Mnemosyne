@@ -68,6 +68,10 @@ mnemosyne --data-dir D --runtime-dir R --credential-backend file stop --expect-i
 - [发布锁](../crates/platform/src/endpoint/publication.rs)只提供附加本地证据。使用文件凭据的 Daemon 在首次发布和轮换时，先在受保护的临时端点对象上取得排他锁，持有同一句柄跨过原子替换，替换成功后再释放旧对象。若文件系统不能提供发布锁，原发现机制仍可用，定向命令按未知处理。Unix 使用文件锁，Windows 使用 [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex) 锁定读取上限之外的一个字节，依赖现有 windows-sys 的 Win32_System_IO 功能。观察者只尝试共享锁，不能互相冒充发布者。数据目录单例仍由 `daemon.lock` 决定。端点 v2、控制 1.4、SQLite v13 和原命令保持兼容。
 - 旧版 Daemon、换过运行基址的旧端点、发布锁不可核实等情况按未知处理，不凭锁忙取密或试连。不要改用旧命令试探不明端口。文件锁不能验证本机恶意进程、证明历史基址唯一或消除最后一次检查后端口被复用的竞态。使用前须确认本轮的独占条件。
 
+### E.1b 便捷后台启动（仅隔离合成）
+
+沿用上面的 D、R 和 file 限制。已有空目录首次使用 `start --checked --init-empty`，保存 `ready` 返回的 UUID A。用 `start --checked --expect-instance A` 只确认已有实例。定向停机后，已获准复用的合成库可用 `start --checked --restart-after A`，保存新的 UUID。详见[启动条件、对账与宿主限制](phase-1de-e1b-checked-start.md)。
+
 ## Phase 0 探针单独启动和停止
 
 用密码学随机数生成器创建 32 字节并编码为 64 个十六进制字符，将其作为进程环境变量 `MNEMOSYNE_PROBE_TOKEN`。PowerShell 7 示例：

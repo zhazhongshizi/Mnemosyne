@@ -5,6 +5,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+pub mod checked;
+
 use crate::{
     error::PlatformError,
     fs_sec::{ensure_private_dir, verify_private_dir},
@@ -25,8 +27,6 @@ pub struct ResolvedPaths {
 }
 
 pub(crate) fn compute_data_dir_id(canonical_data_dir: &Path) -> String {
-    use std::fmt::Write;
-
     let mut hasher = Sha256::new();
     #[cfg(unix)]
     {
@@ -40,7 +40,11 @@ pub(crate) fn compute_data_dir_id(canonical_data_dir: &Path) -> String {
             hasher.update(unit.to_le_bytes());
         }
     }
-    let digest = hasher.finalize();
+    digest_hex(&hasher.finalize())
+}
+
+fn digest_hex(digest: &[u8]) -> String {
+    use std::fmt::Write;
     let mut hex = String::with_capacity(64);
     for byte in digest {
         let _ = write!(&mut hex, "{byte:02x}");
