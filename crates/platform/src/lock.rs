@@ -28,6 +28,13 @@ pub struct DataDirLock {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockObservation {
+    Missing,
+    Busy,
+    Free,
+}
+
 impl DataDirLock {
     /// Attempts a non-blocking exclusive OS lock on `lock_path`.
     /// Returns `Err(PlatformError::AlreadyLocked)` immediately if another live process holds it.
@@ -79,20 +86,31 @@ impl DataDirLock {
     /// without mutating diagnostic contents. Used by `mnemosyne stop` to wait until WAL checkpoint
     /// and process exit have fully released the lock.
     pub fn is_unlocked(lock_path: &Path) -> bool {
+        matches!(
+            Self::observe(lock_path),
+            Ok(LockObservation::Missing | LockObservation::Free)
+        )
+    }
+
+    /// Never create the lock file or overwrite owner diagnostics.
+    pub fn observe(lock_path: &Path) -> Result<LockObservation, PlatformError> {
         if fs::symlink_metadata(lock_path)
             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
         {
-            return true;
+            return Ok(LockObservation::Missing);
         }
-        let Ok(file) = open_private_lock(lock_path, false) else {
-            return false;
+        let file = open_private_lock(lock_path, false)?;
+        let error = |e: std::io::Error| PlatformError::Io {
+            context: "probe data lock".into(),
+            detail: e.to_string(),
         };
         match file.try_lock() {
             Ok(()) => {
-                let _ = file.unlock();
-                true
+                file.unlock().map_err(error)?;
+                Ok(LockObservation::Free)
             }
-            Err(_) => false,
+            Err(TryLockError::WouldBlock) => Ok(LockObservation::Busy),
+            Err(TryLockError::Error(e)) => Err(error(e)),
         }
     }
 }

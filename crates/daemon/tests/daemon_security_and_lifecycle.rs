@@ -862,6 +862,29 @@ async fn http_guards_token_rotation_and_revocation_enforced() {
     .unwrap();
     assert!(wrong_response.starts_with("HTTP/1.1 409"));
 
+    // Even a valid administrator must not stop a replacement instance.
+    let mut wrong_stop = TcpStream::connect(addr).await.unwrap();
+    wrong_stop.write_all(format!(
+        "POST /control/v1/shutdown HTTP/1.1\r\nHost: {addr}\r\n{}: {}\r\nAuthorization: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        mnemosyne_protocol::DAEMON_INSTANCE_HEADER, Uuid::new_v4(), tok_v1.to_bearer_header_value()
+    ).as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        wrong_stop.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 409"));
+    assert!(!daemon.cancellation_token().is_cancelled());
+    assert!(!daemon.paths().runtime_dir.join("shutdown.json").exists());
+    let control = ControlClient::new(daemon.paths().clone(), CredentialPolicy::ProtectedFileOnly);
+    assert_eq!(
+        control.status().await.unwrap().1.instance_id,
+        daemon.endpoint().instance_id
+    );
+
     // Verify endpoint.json does not contain the secret token
     let raw_ep = fs::read_to_string(&daemon.paths().endpoint_file).expect("read endpoint");
     assert!(!raw_ep.contains(tok_v1.as_hex_str()));

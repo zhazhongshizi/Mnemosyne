@@ -16,6 +16,9 @@ use crate::{
 
 const MAX_ENDPOINT_FILE_BYTES: usize = 8 * 1024;
 
+mod publication;
+pub use publication::{hold_publication, publication_is_live};
+
 /// Atomically writes validated `EndpointMetadata` into `<runtime_dir>/endpoint.json`.
 ///
 /// Enforces ADR-002 §3:
@@ -26,6 +29,32 @@ pub fn write_endpoint_atomic(
     paths: &ResolvedPaths,
     metadata: &EndpointMetadata,
 ) -> Result<(), PlatformError> {
+    let json = encode_endpoint(paths, metadata)?;
+    write_private_file_atomic(&paths.endpoint_file, &json)
+}
+
+/// Daemon publication. Keep the new object's guard across rename; callers
+/// retain the previous one until this replacement succeeds.
+pub fn publish_endpoint_atomic(
+    paths: &ResolvedPaths,
+    metadata: &EndpointMetadata,
+) -> Result<Option<fs::File>, PlatformError> {
+    if metadata.credential_backend != mnemosyne_protocol::CredentialBackendKind::ProtectedSecretFile
+        || metadata.credential_revoked
+    {
+        write_endpoint_atomic(paths, metadata)?;
+        return Ok(None);
+    }
+    let json = encode_endpoint(paths, metadata)?;
+    crate::fs_sec::write_private_file_atomic_with(&paths.endpoint_file, &json, |file| {
+        publication::prepare(file, metadata)
+    })
+}
+
+fn encode_endpoint(
+    paths: &ResolvedPaths,
+    metadata: &EndpointMetadata,
+) -> Result<Vec<u8>, PlatformError> {
     metadata.validate()?;
     if metadata.data_dir_id != paths.data_dir_id {
         return Err(ownership_error());
@@ -37,11 +66,10 @@ pub fn write_endpoint_atomic(
         Ok(_) | Err(PlatformError::EndpointNotFound(_)) => {}
         Err(err) => return Err(err),
     }
-    let json = serde_json::to_vec_pretty(metadata).map_err(|e| PlatformError::Io {
+    serde_json::to_vec_pretty(metadata).map_err(|e| PlatformError::Io {
         context: "serialize endpoint metadata".to_owned(),
         detail: e.to_string(),
-    })?;
-    write_private_file_atomic(&paths.endpoint_file, &json)
+    })
 }
 
 /// Verifies directory + file permissions/ACLs, reads `endpoint.json`, and validates protocol compatibility.
@@ -180,7 +208,8 @@ fn remove_endpoint_file(paths: &ResolvedPaths) -> Result<(), PlatformError> {
     })
 }
 
-fn ownership_error() -> PlatformError {
+/// Identifies the same foreign-owner error returned by discovery validation.
+pub fn ownership_error() -> PlatformError {
     PlatformError::Protocol(ProtocolError::InvalidMetadata(
         "endpoint belongs to a different data directory or daemon instance".to_owned(),
     ))

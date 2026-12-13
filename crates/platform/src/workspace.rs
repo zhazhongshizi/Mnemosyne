@@ -75,7 +75,7 @@ pub fn canonical_workspace(
     })
 }
 
-fn validate_local_path(path: &Path) -> Result<(), PlatformError> {
+pub fn validate_local_path(path: &Path) -> Result<(), PlatformError> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(invalid());
     }

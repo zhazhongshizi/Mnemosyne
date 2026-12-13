@@ -53,6 +53,21 @@ Phase 1C.1 起，可信本机管理员使用 `mnemosyne --data-dir <数据目录
 
 Phase 1B.1 起，`--runtime-dir` 指定基址，CLI、Daemon 和薄桥根据相同数据目录在基址下选择同一子目录。升级前用旧版停止旧实例，随后使用新版启动。如果 `stop` 超时或没有匹配的停机回执，CLI 报告结果未知。检查点失败时保留 WAL 文件。用 `cargo test --locked -p mnemosyne-storage --test hardening` 复测关闭、异常和恢复预检边界。
 
+### E.1a 运行摘要与指定实例停机（仅隔离合成）
+
+仅在可信本机、操作者独占且确认本轮只使用一对固定目录时使用。下例中 `D`、`R` 分别代表已有私有数据目录和运行基址的绝对路径，`A` 来自本轮可信启动回执或前台公告。不可从待核验端点复制 UUID 充当独立证据。必须显式选择 `file`，不接受管理令牌环境覆盖。以下命令不会创建目录、启动服务或处理授权。
+
+```text
+mnemosyne --data-dir D --runtime-dir R --credential-backend file status --summary
+mnemosyne --data-dir D --runtime-dir R --credential-backend file --json status --summary --expect-instance A
+mnemosyne --data-dir D --runtime-dir R --credential-backend file stop --expect-instance A
+```
+
+- 第一条只做本地观察。第二条验证同一目标的认证响应与存储健康。摘要退出 0 仅表示当次已确认运行，不保证跨宿主存活。未观察到运行者返回 6，未确认、冲突或失败返回 1，参数错误返回 2。JSON v1 分开报告当前状态和指定实例的 `expected_shutdown`。新模式参数错误和运行时初始化失败均使用固定原因，不回显错误入参或系统报错；JSON 模式只输出单个对象。
+- 第三条仅向 A 发送停机请求。只有同一实例明确标记的分派前 401 才允许复核后重读一次凭据。丢回包或中断后只用第二条对账，禁止重发停机。退出 0 要求 ACK、锁释放和同目录同实例无失败回执。普通停机不会删除管理秘密或撤销普通授权。
+- [发布锁](../crates/platform/src/endpoint/publication.rs)只提供附加本地证据。使用文件凭据的 Daemon 在首次发布和轮换时，先在受保护的临时端点对象上取得排他锁，持有同一句柄跨过原子替换，替换成功后再释放旧对象。若文件系统不能提供发布锁，原发现机制仍可用，定向命令按未知处理。Unix 使用文件锁，Windows 使用 [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex) 锁定读取上限之外的一个字节，依赖现有 windows-sys 的 Win32_System_IO 功能。观察者只尝试共享锁，不能互相冒充发布者。数据目录单例仍由 `daemon.lock` 决定。端点 v2、控制 1.4、SQLite v13 和原命令保持兼容。
+- 旧版 Daemon、换过运行基址的旧端点、发布锁不可核实等情况按未知处理，不凭锁忙取密或试连。不要改用旧命令试探不明端口。文件锁不能验证本机恶意进程、证明历史基址唯一或消除最后一次检查后端口被复用的竞态。使用前须确认本轮的独占条件。
+
 ## Phase 0 探针单独启动和停止
 
 用密码学随机数生成器创建 32 字节并编码为 64 个十六进制字符，将其作为进程环境变量 `MNEMOSYNE_PROBE_TOKEN`。PowerShell 7 示例：
