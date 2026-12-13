@@ -70,6 +70,52 @@ async fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     .map_err(|_| GIT)?
 }
 
+fn only_entries(dir: &Path, allowed: &[&str]) -> Result<()> {
+    // A directory cannot contain duplicate names, so we visit at most N + 1 entries.
+    for entry in fs::read_dir(dir).map_err(|_| PATH)? {
+        let name = entry.map_err(|_| PATH)?.file_name();
+        if !allowed.iter().any(|s| name == *s) {
+            return Err(CONFLICT);
+        }
+    }
+    Ok(())
+}
+
+fn plugin_dir(t: &Target, files: &[&str]) -> Result<PathBuf> {
+    Ok(t.root.join(files[0].rsplit_once('/').ok_or(PATH)?.0))
+}
+
+fn verify_plugin_slot(t: &Target, files: &[&str]) -> Result<()> {
+    let plugin = plugin_dir(t, files)?;
+    let slots = plugin.parent().ok_or(PATH)?;
+    // check-ignore uses our literal spelling. A case-insensitive filesystem
+    // might still enumerate a different spelling to an ordinary git add.
+    let agents = t.root.join(".agents");
+    for (parent, child) in [(&t.root, ".agents"), (&agents, "plugins")] {
+        if !absent(&parent.join(child))
+            && !fs::read_dir(parent)
+                .map_err(|_| PATH)?
+                .take(4096)
+                .any(|e| e.is_ok_and(|e| e.file_name() == child))
+        {
+            return Err(CONFLICT);
+        }
+    }
+    if !absent(&agents.join("mcp_config.json")) {
+        return Err(CONFLICT);
+    }
+    if !absent(slots) {
+        only_entries(
+            slots,
+            &[plugin.file_name().and_then(|v| v.to_str()).ok_or(PATH)?],
+        )?;
+    }
+    if !absent(&plugin) {
+        only_entries(&plugin, &["mcp_config.json", "plugin.json"])?;
+    }
+    Ok(())
+}
+
 fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
     if managed_key(&t.root, true).map_err(|_| PATH)? != t.key {
         return Err(PATH);
@@ -77,26 +123,26 @@ fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
     if managed_key(&t.source, true).map_err(|_| PATH)? != t.source_key {
         return Err(PATH);
     }
-    if t.export {
+    if t.delivery == Delivery::Export {
         private_root(&t.root)?;
-        for entry in fs::read_dir(&t.root).map_err(|_| PATH)?.take(3) {
-            if !files
-                .iter()
-                .any(|n| entry.as_ref().is_ok_and(|e| e.file_name() == *n))
-            {
-                return Err(CONFLICT);
-            }
-        }
-        return Ok(());
+        return only_entries(&t.root, files);
     }
     for ancestor in t.root.ancestors().skip(1) {
         if !absent(&ancestor.join(".git")) {
             return Err(GIT);
         }
     }
-    // Never turn a project operation into an edit of Codex's global config.
-    let home = env::home_dir().ok_or(PATH)?;
-    if home.canonicalize().map_err(|_| PATH)? == t.root {
+    // Keep project delivery away from known global configuration locations.
+    let home = env::home_dir()
+        .ok_or(PATH)?
+        .canonicalize()
+        .map_err(|_| PATH)?;
+    if home == t.root
+        || (t.delivery == Delivery::Plugin
+            && [".gemini", ".agents"]
+                .iter()
+                .any(|dir| t.root.starts_with(home.join(dir))))
+    {
         return Err(PATH);
     }
     if let Some(config) = env::var_os("CODEX_HOME") {
@@ -135,12 +181,15 @@ fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
             }
         }
     }
+    if t.delivery == Delivery::Plugin {
+        verify_plugin_slot(t, files)?;
+    }
     Ok(())
 }
 
 pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
     verify_dirs(t, files)?;
-    if t.export {
+    if t.delivery == Delivery::Export {
         return Ok(());
     }
     if git(
@@ -157,21 +206,47 @@ pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
     {
         return Err(GIT);
     }
-    for name in files {
-        let spec = format!(":(icase,literal){name}");
-        if !git(&t.root, &["ls-files", "--cached", "-z", "--", &spec])
+    if t.delivery == Delivery::Plugin {
+        // Check the whole exclusive namespace, not just two files. A tracked
+        // file or gitlink at an ancestor may be absent in the working tree.
+        for specs in [
+            [":(icase,literal).agents", ":(icase,exclude,glob).agents/**"],
+            [
+                ":(icase,literal).agents/plugins",
+                ":(icase,literal).agents/mcp_config.json",
+            ],
+        ] {
+            if !git(
+                &t.root,
+                &["ls-files", "--cached", "-z", "--", specs[0], specs[1]],
+            )
             .await?
             .is_empty()
-        {
-            return Err(GIT);
+            {
+                return Err(GIT);
+            }
         }
+    }
+    for name in files {
+        let pattern = if t.delivery == Delivery::Plugin {
+            format!("/{}/", name.rsplit_once('/').ok_or(PATH)?.0)
+        } else {
+            let spec = format!(":(icase,literal){name}");
+            if !git(&t.root, &["ls-files", "--cached", "-z", "--", &spec])
+                .await?
+                .is_empty()
+            {
+                return Err(GIT);
+            }
+            format!("/{name}")
+        };
         // All managed relative paths are fixed ASCII literals. -z would
         // require --stdin, so insist on the exact single verbose result.
         let out = git(&t.root, &["check-ignore", "-v", "--", name]).await?;
         let line = std::str::from_utf8(&out)
             .map_err(|_| GIT)?
             .strip_prefix(".git/info/exclude:")
-            .and_then(|s| s.strip_suffix(&format!(":/{name}\t{name}\n")))
+            .and_then(|s| s.strip_suffix(&format!(":{pattern}\t{name}\n")))
             .ok_or(GIT)?;
         if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
             return Err(GIT);
@@ -251,7 +326,9 @@ pub(super) async fn remove(o: &Options, t: &Target, files: &[&str]) -> Result<Va
     let _guard = lock(t)?;
     preflight(t, files).await?;
     let Some(r) = record(t)? else {
-        if files.iter().all(|p| absent(&t.root.join(p))) {
+        if files.iter().all(|p| absent(&t.root.join(p)))
+            && (t.delivery != Delivery::Plugin || absent(&plugin_dir(t, files)?))
+        {
             return Ok(json!({"action":"absent"}));
         }
         return Err(CONFLICT);
@@ -272,6 +349,15 @@ fn rollback(t: &Target, files: &[&str], r: &Receipt, count: usize) -> Result<()>
             return Err(BLOCK);
         }
         fs::remove_file(target).map_err(|_| BLOCK)?;
+    }
+    if t.delivery == Delivery::Plugin {
+        // Never delete an existing or competing directory entry. Only our own
+        // newly created, still-identical and now-empty leaf may be removed.
+        let plugin = plugin_dir(t, files)?;
+        if managed_key(&plugin, true).map_err(|_| BLOCK)? != r.parent_key {
+            return Err(BLOCK);
+        }
+        fs::remove_dir(&plugin).map_err(|_| BLOCK)?;
     }
     if record(t)?.as_ref() != Some(r) {
         return Err(BLOCK);
@@ -299,7 +385,9 @@ pub(super) fn destination(
         }
         return Ok(None);
     }
-    if files.iter().any(|p| !absent(&t.root.join(p))) {
+    if (t.delivery == Delivery::Plugin && !absent(&plugin_dir(t, files)?))
+        || files.iter().any(|p| !absent(&t.root.join(p)))
+    {
         return Err(CONFLICT);
     }
     let binding = t
@@ -339,13 +427,15 @@ pub(super) fn apply(
         .into_iter()
         .rev()
     {
-        if absent(dir) {
+        // Require exclusive creation of a new plugin, even if a competing
+        // process supplied an empty directory after the initial check.
+        if (t.delivery == Delivery::Plugin && dir == parent) || absent(dir) {
             fs::create_dir(dir).map_err(|_| CONFLICT)?;
         }
         managed_key(dir, true).map_err(|_| PATH)?;
     }
     let parent_key = managed_key(&parent, true).map_err(|_| PATH)?;
-    let staging = if t.export {
+    let staging = if t.delivery == Delivery::Export {
         t.root.clone()
     } else {
         t.root.join(".git")
@@ -379,12 +469,14 @@ pub(super) fn apply(
         let bytes = serde_json::to_vec(&r).map_err(|_| BLOCK)?;
         write_private_file_atomic(&t.paths.data_dir.join(RECORD), &bytes).map_err(|_| BLOCK)?;
         publish(t, &parent, &staged, files, &r)?;
-        if match_owner(o, t, files, &r).is_err() {
+        if (t.delivery == Delivery::Plugin && verify_dirs(t, files).is_err())
+            || match_owner(o, t, files, &r).is_err()
+        {
             rollback(t, files, &r, files.len())?;
             return Err(BLOCK);
         }
         Ok(
-            json!({"action":if t.export{"exported"}else{"installed"},"client":o.client,"role":o.role}),
+            json!({"action":if t.delivery == Delivery::Export{"exported"}else{"installed"},"client":o.client,"role":o.role}),
         )
     })();
     for path in staged {
@@ -421,6 +513,15 @@ mod tests {
     use super::*;
     #[test]
     fn second_file_race_rolls_back_first_and_preserves_competing_file() {
+        second_file_race(Delivery::Export);
+    }
+
+    #[test]
+    fn installed_plugin_conflict_preserves_competing_manifest_and_receipt() {
+        second_file_race(Delivery::Plugin);
+    }
+
+    fn second_file_race(delivery: Delivery) {
         let tmp = env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -436,11 +537,13 @@ mod tests {
             source_key: key.clone(),
             root: dest.clone(),
             key: key.clone(),
-            export: true,
+            delivery,
             paths,
             runtime: tmp.clone(),
         };
-        let names = ["mcp_config.json", "plugin.json"];
+        let names = adapters::layout(delivery, Role::Read);
+        let parent = dest.join(names[0]).parent().unwrap().to_owned();
+        fs::create_dir_all(&parent).unwrap();
         let staged = [tmp.join("stage1"), tmp.join("stage2")];
         for name in &staged {
             write_private_file_atomic(name, b"synthetic").unwrap();
@@ -451,8 +554,8 @@ mod tests {
             project: Uuid::new_v4(),
             workspace: Uuid::new_v4(),
             root_key: key.clone(),
-            source_key: key.clone(),
-            parent_key: key,
+            source_key: key,
+            parent_key: managed_key(&parent, true).unwrap(),
             principal_hash: "synthetic".into(),
             files: staged.iter().map(|p| identity(p).unwrap()).collect(),
         };
@@ -461,14 +564,19 @@ mod tests {
             &serde_json::to_vec(&r).unwrap(),
         )
         .unwrap();
-        fs::write(dest.join("plugin.json"), "competing").unwrap();
-        assert_eq!(publish(&t, &dest, &staged, &names, &r), Err(CONFLICT));
-        assert!(absent(&dest.join("mcp_config.json")));
+        fs::write(parent.join("plugin.json"), "competing").unwrap();
+        let blocked = delivery == Delivery::Plugin;
         assert_eq!(
-            fs::read_to_string(dest.join("plugin.json")).unwrap(),
+            publish(&t, &parent, &staged, names, &r),
+            Err(if blocked { BLOCK } else { CONFLICT })
+        );
+        assert!(absent(&staged[0]) && staged[1].exists());
+        assert!(absent(&parent.join("mcp_config.json")));
+        assert_eq!(
+            fs::read_to_string(parent.join("plugin.json")).unwrap(),
             "competing"
         );
-        assert!(record(&t).unwrap().is_none());
+        assert!(record(&t).unwrap().as_ref() == blocked.then_some(&r));
         fs::remove_dir_all(tmp).unwrap();
     }
 }

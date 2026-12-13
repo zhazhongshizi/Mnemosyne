@@ -236,6 +236,15 @@ fn workspace_config_safe_delivery_conflicts_and_scope() {
 
 #[test]
 fn workspace_config_writer_requires_exact_active_permit() {
+    check_writer("codex", "/.codex/config.toml");
+}
+
+#[test]
+fn workspace_config_antigravity_writer_requires_exact_active_permit() {
+    check_writer("antigravity", "/.agents/plugins/mnem-w/");
+}
+
+fn check_writer(client: &str, rule: &str) {
     let tmp = TempDirGuard::new("writer");
     let base = tmp.0.canonicalize().unwrap();
     let data = base.join("data");
@@ -249,7 +258,7 @@ fn workspace_config_writer_requires_exact_active_permit() {
             .unwrap()
             .success()
     );
-    fs::write(root.join(".git/info/exclude"), "/.codex/config.toml\n").unwrap();
+    fs::write(root.join(".git/info/exclude"), format!("{rule}\n")).unwrap();
     let mut daemon = foreground_daemon(&data, None);
     await_ready(&mut daemon, &data, None);
     let id = |args: &[&str]| identity(&data, args, None);
@@ -287,7 +296,7 @@ fn workspace_config_writer_requires_exact_active_permit() {
                 "--root",
                 root.to_str().unwrap(),
                 "--client",
-                "codex",
+                client,
                 "--role",
                 role,
                 "--workspace-id",
@@ -317,8 +326,221 @@ fn workspace_config_writer_requires_exact_active_permit() {
     assert_ne!(apply(&other, "write", ws), 0);
     assert_ne!(apply(&c, "write", &Uuid::new_v4().to_string()), 0);
     assert_eq!(apply(&c, "write", ws), 0);
+    if client == "antigravity" {
+        let path = root.join(".agents/plugins/mnem-w/mcp_config.json");
+        let cfg: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(cfg["mcpServers"]["mem-w"]["args"][8], c);
+    }
     assert_eq!(status()["permit"]["used_writes"], 0);
     id(&["remove-grant", principal, project]);
     assert_ne!(apply(&c, "write", ws), 0);
     assert_eq!(run_cli_json(&data, &["stop"]).0, 0);
+}
+
+#[test]
+fn workspace_config_antigravity_installs_only_in_an_exclusive_excluded_slot() {
+    let tmp = TempDirGuard::new("ag-install");
+    let base = tmp.0.canonicalize().unwrap();
+    let root = base.join("工作区 local");
+    let dir = base.join("数据 local");
+    let slots = root.join(".agents/plugins");
+    let plugin = slots.join("mnem-r");
+    let config = plugin.join("mcp_config.json");
+    let manifest = plugin.join("plugin.json");
+    fs::create_dir(&root).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        out.stdout
+    };
+    git(&["init", "-q"]);
+    let exclude = root.join(".git/info/exclude");
+    let exact = "/.agents/plugins/mnem-r/\n";
+    let mut daemon = foreground_daemon(&dir, None);
+    await_ready(&mut daemon, &dir, None);
+    let id = |args: &[&str]| identity(&dir, args, None);
+    let p = id(&["create-project", "one"]);
+    let project = p["project_id"].as_str().unwrap();
+    let w = id(&["register-workspace", project, root.to_str().unwrap()]);
+    let a = id(&["create-agent"]);
+    let principal = a["principal_id"].as_str().unwrap();
+    id(&["grant", principal, project, "read"]);
+    let issued = id(&["issue-credential", principal, "--ttl-seconds", "600"]);
+    let cred = issued["credential_id"].as_str().unwrap();
+    let run = |act: &str, extra: &[&str], ok: bool| {
+        let mut args = vec![
+            "workspace-config",
+            act,
+            "--root",
+            root.to_str().unwrap(),
+            "--workspace-id",
+            w["workspace_id"].as_str().unwrap(),
+            "--project-id",
+            project,
+            "--client",
+            "antigravity",
+        ];
+        if act != "remove" {
+            args.extend(["--agent-credential", cred]);
+        }
+        args.extend(extra);
+        let r = cli_command(&dir, None, None, &args).output().unwrap();
+        let out = String::from_utf8(r.stdout).unwrap();
+        let err = String::from_utf8(r.stderr).unwrap();
+        assert_eq!(r.status.success(), ok, "{act} {out} {err}");
+        for sensitive in [cred, "工作区 local", "数据 local"] {
+            assert!(!out.contains(sensitive) && !err.contains(sensitive));
+        }
+        serde_json::from_str::<Value>(&out).unwrap_or(Value::Null)
+    };
+    let apply = |ok| run("apply", &["--confirm"], ok);
+    let remove = |ok| run("remove", &["--confirm"], ok);
+    for rule in [
+        "",
+        "/.agents/\n",
+        "/.agents/plugins/mnem-r/*\n",
+        "/.agents/plugins/mnem-r/mcp_config.json\n/.agents/plugins/mnem-r/plugin.json\n",
+        "/.agents/plugins/mnem-r/\n!/.agents/plugins/mnem-r/\n",
+    ] {
+        fs::write(&exclude, rule).unwrap();
+        assert_eq!(run("preview", &[], true)["destination_preflight"], false);
+        apply(false);
+    }
+    fs::write(&exclude, exact).unwrap();
+    fs::write(root.join(".gitignore"), exact).unwrap();
+    apply(false);
+    fs::remove_file(root.join(".gitignore")).unwrap();
+    let preview = run("preview", &[], true);
+    assert_eq!(preview["destination_preflight"], true);
+    assert_eq!(preview["workspace_install_supported"], true);
+    assert_eq!(
+        preview["relative_files"],
+        json!([
+            ".agents/plugins/mnem-r/mcp_config.json",
+            ".agents/plugins/mnem-r/plugin.json"
+        ])
+    );
+    run("apply", &[], false);
+    assert!(!root.join(".agents").exists());
+    // Tracked ancestor or descendant, even when absent in the working tree.
+    for name in [".agents", ".agents/plugins", ".agents/plugins/MNEM-R/extra"] {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "user").unwrap();
+        git(&["add", "-f", "--", name]);
+        fs::remove_file(&path).unwrap();
+        if name.ends_with("/extra") {
+            fs::remove_dir(path.parent().unwrap()).unwrap();
+        }
+        apply(false);
+        git(&["rm", "--cached", "-f", "--", name]);
+    }
+    assert!(!plugin.exists());
+    fs::create_dir_all(&plugin).unwrap();
+    apply(false);
+    remove(false);
+    assert!(plugin.is_dir() && !config.exists());
+    fs::remove_dir(&plugin).unwrap();
+    for clash in [
+        slots.join("other"),
+        slots.join(".git"),
+        root.join(".agents/mcp_config.json"),
+    ] {
+        fs::write(&clash, "user").unwrap();
+        apply(false);
+        assert_eq!(fs::read_to_string(&clash).unwrap(), "user");
+        fs::remove_file(clash).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let other = base.join("unrelated");
+        fs::create_dir(&other).unwrap();
+        fs::remove_dir(&slots).unwrap();
+        std::os::unix::fs::symlink(&other, &slots).unwrap();
+        apply(false);
+        assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+        fs::remove_file(&slots).unwrap();
+    }
+    let other = id(&["create-project", "other"]);
+    let second = other["project_id"].as_str().unwrap();
+    id(&["grant", principal, second, "read"]);
+    apply(false);
+    id(&["remove-grant", principal, second]);
+    assert_eq!(apply(true)["action"], "installed");
+    assert_eq!(apply(true)["action"], "unchanged");
+    assert_eq!(fs::read_to_string(&exclude).unwrap(), exact);
+    git(&["add", "-A"]);
+    assert!(git(&["ls-files"]).is_empty());
+    let content = fs::read(&config).unwrap();
+    let mcp: Value = serde_json::from_slice(&content).unwrap();
+    let args = mcp["mcpServers"]["mem-r"]["args"].as_array().unwrap();
+    assert_eq!(args.len(), 9);
+    assert_eq!(args[8], cred);
+    assert!(!mcp.to_string().contains("Bearer"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&manifest).unwrap()).unwrap()["name"],
+        "mnem-r"
+    );
+    let limits = [
+        "--confirm",
+        "--idle-timeout-secs",
+        "60",
+        "--max-runtime-secs",
+        "600",
+        "--exit-on-auth-failure",
+    ];
+    run("apply", &limits, false);
+    let extra = plugin.join("user");
+    fs::write(&extra, "keep").unwrap();
+    apply(false);
+    remove(false);
+    assert_eq!(fs::read_to_string(&extra).unwrap(), "keep");
+    fs::remove_file(extra).unwrap();
+    fs::write(&config, "edit").unwrap();
+    remove(false);
+    assert!(manifest.exists());
+    fs::write(&config, content).unwrap();
+    assert_eq!(remove(true)["action"], "removed");
+    assert!(!plugin.exists());
+    fs::write(&exclude, format!("{exact}/.codex/config.toml\n")).unwrap();
+    // The same principal is still bound to Antigravity after removal.
+    let cross = cli_command(
+        &dir,
+        None,
+        None,
+        &[
+            "workspace-config",
+            "apply",
+            "--client",
+            "codex",
+            "--root",
+            root.to_str().unwrap(),
+            "--agent-credential",
+            cred,
+            "--workspace-id",
+            w["workspace_id"].as_str().unwrap(),
+            "--project-id",
+            project,
+            "--confirm",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(!cross.status.success() && !root.join(".codex").exists());
+    assert_eq!(run("apply", &limits, true)["action"], "installed");
+    let cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(
+        json!(&cfg["mcpServers"]["mem-r"]["args"].as_array().unwrap()[9..]),
+        json!(limits[1..])
+    );
+    id(&["revoke-credential", cred]);
+    run("apply", &limits, false);
+    assert_eq!(run_cli_json(&dir, &["stop"]).0, 0);
+    assert_eq!(remove(true)["action"], "removed");
+    assert_eq!(remove(true)["action"], "absent");
+    assert!(!plugin.exists() && slots.is_dir());
 }

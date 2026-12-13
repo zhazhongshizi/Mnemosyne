@@ -148,3 +148,7 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 ## Phase 1D/1E C 批 · stdio 桥主动退出
 
 [生命周期合同](phase-1de-bridge-lifecycle.md) · [Windows 官方客户端验收](phase-1de-c-windows-local-acceptance.md)。C 批在 Windows 三款官方客户端的限定合成验收通过：Codex CLI 需手动重载 MCP，Codex Desktop 需同工作区新开会话；Antigravity App 在硬截止后可由原会话下一次调用按需拉桥，空闲组的新桥触发动作未确认。三个参数仍默认关闭。 合成鉴权四类定向检查通过；App 鉴权端到端、真实休眠、OS 钥匙串异常与 Linux/macOS 官方客户端均 NOT RUN。Antigravity 自动安装仍关闭。
+
+## Phase 1D/1E B.1 · Antigravity 工作区显式安装
+
+[安装合同](phase-1de-b1-antigravity-install.md) · [Windows 脱敏验收](phase-1de-b1-windows-local-acceptance.md)。B.1 在 Windows Antigravity App 2.40.0.0 的限定合成验收通过：App 直接发现显式安装的完整插件（零手工复制），逐次批准、拒绝、合成记忆回读和服务端权限隔离通过。工作区插件槽仍须独占，启动时自动安装仍关闭；Linux/macOS 官方客户端、agy CLI/ACP 会话及显式写方插件 App 端到端均 NOT RUN。 仓外导出保留，C 批三个选项默认关闭。

@@ -106,10 +106,17 @@ fn private_root(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Codex,
+    Plugin,
+    Export,
+}
+
 struct Target {
     source: PathBuf,
     source_key: String,
-    export: bool,
+    delivery: Delivery,
     root: PathBuf,
     key: String,
     paths: ResolvedPaths,
@@ -137,7 +144,7 @@ impl Target {
         Ok(Self {
             source: root.clone(),
             source_key: workspace.object_key.clone(),
-            export: false,
+            delivery: Delivery::Codex,
             root,
             key: workspace.object_key,
             paths,
@@ -159,7 +166,9 @@ impl Options {
         let mut t = Target::open(&self.root, data, runtime)?;
         match (self.client, self.action, &self.export_dir) {
             (Client::Codex, Action::Preview | Action::Apply | Action::Remove, None) => {}
-            (Client::Antigravity, Action::Preview, None) => {}
+            (Client::Antigravity, Action::Preview | Action::Apply | Action::Remove, None) => {
+                t.delivery = Delivery::Plugin;
+            }
             (Client::Antigravity, Action::Export | Action::Remove | Action::Preview, Some(dir)) => {
                 let dir = private_root(dir)?;
                 let base = private_root(&t.paths.data_dir.join("workspace-config-exports"))?;
@@ -176,17 +185,17 @@ impl Options {
                 }
                 t.key = managed_key(&dir, true).map_err(|_| PATH)?;
                 t.root = dir;
-                t.export = true;
+                t.delivery = Delivery::Export;
             }
             _ => {
                 return Err(
-                    "Codex: preview/apply/remove; Antigravity: preview/export/remove with --export-dir, no automatic installation",
+                    "use preview/apply/remove for workspaces; --export-dir only with Antigravity preview/export/remove",
                 );
             }
         }
-        let layout = adapters::layout(self.client, self.role);
+        let layout = adapters::layout(t.delivery, self.role);
         if self.action == Action::Remove {
-            return install::remove(&self, &t, &layout).await;
+            return install::remove(&self, &t, layout).await;
         }
         let cred = CredentialId(
             self.agent_credential
@@ -240,11 +249,7 @@ impl Options {
         let _guard = (self.action != Action::Preview)
             .then(|| install::lock(&t))
             .transpose()?;
-        let git = if self.client == Client::Antigravity && !t.export {
-            Err(PATH)
-        } else {
-            install::preflight(&t, &layout).await
-        };
+        let git = install::preflight(&t, layout).await;
         if self.action != Action::Preview {
             git?;
         }
@@ -257,11 +262,11 @@ impl Options {
         if self.action == Action::Preview {
             return Ok(
                 json!({"action":"preview","client":self.client,"role":self.role,
-                "relative_files":layout,"destination_preflight":git.is_ok() && install::destination(&self,&t,&layout,&packet,principal).is_ok(),"workspace_install_supported":self.client==Client::Codex,
+                "relative_files":layout,"destination_preflight":git.is_ok() && install::destination(&self,&t,layout,&packet,principal).is_ok(),"workspace_install_supported":t.delivery!=Delivery::Export,
                 "redacted_files":packet_for("<executable>", "<data>", "<runtime>", "<selector>")?}),
             );
         }
-        install::apply(&self, &t, &layout, &packet, principal)
+        install::apply(&self, &t, layout, &packet, principal)
     }
 
     async fn authorize(
