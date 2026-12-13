@@ -2,6 +2,8 @@
 
 本阶段只使用独立临时 Git 仓库、受保护的合成数据目录、同一环回 Daemon 和独立普通 Agent。两家 Runtime 各自使用其原生登录和审批。项目授权来自 Daemon 的凭据主体和 grant。MCP 进程的 cwd、厂商会话、项目名或模型输出均不授予访问权。
 
+> 后续证据见 [D 批 Windows 双 App 合成交接](phase-1de-d-windows-local-acceptance.md)。在 `926ab4a` 上，两个全新接收会话均通过 MCP 自行发现项目，D1–D4 限定 PASS。本文保留原 1D 基线和延期项，整体仍为 PARTIAL。
+
 ## 基线
 
 - 私有远端为 `zhazhongshizi/Mnemosyne`。原工作区停在 Phase 1C.3 分支的 `5e2d825`，原有未跟踪审查报告和计划压缩包。远端主线已跟踪同名审查报告，因此在独立 worktree 检出本地 `main`，执行 `git pull --ff-only origin main`，保留原工作区原位。

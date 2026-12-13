@@ -139,4 +139,10 @@ C 批在 Windows 三款官方客户端的限定合成验收通过：Codex CLI �
 
 ## B.1 Antigravity 工作区显式安装验收
 
-B.1 在 Windows Antigravity App 2.40.0.0 的限定合成验收通过：App 直接发现显式安装的完整插件（零手工复制），逐次批准、拒绝、合成记忆回读和服务端权限隔离通过。工作区插件槽仍须独占，启动时自动安装仍关闭；Linux/macOS 官方客户端、agy CLI/ACP 会话及显式写方插件 App 端到端均 NOT RUN。 [Windows 脱敏记录](phase-1de-b1-windows-local-acceptance.md)。本次只增加显式安装的限定合成证据，不改变真实写入、正式恢复决策 A、D 批或 Phase 2 门禁。
+[B.1 Windows 脱敏记录](phase-1de-b1-windows-local-acceptance.md)覆盖 Antigravity App 2.40.0.0 的完整插件显式安装、读方恢复、逐次审批、拒绝和权限隔离。写方 App 路径在 [D3](phase-1de-d-windows-local-acceptance.md) 补验。工作区插件槽仍须独占，启动时自动安装保持关闭。
+
+## D 批双官方 App 合成交接
+
+2026-12-13，负责人接受 [D1–D4 全部 PASS，限定 GO](phase-1de-d-windows-local-acceptance.md)。基线为 PR #16 合并提交 `926ab4a`（[主线 CI 49063681991](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/49063681991) 4/4）。Windows 人工监督下，Codex 写入规则和检查点，Antigravity 新会话盲读、换独立写方完成样例并写回，Codex 新会话盲读四段正文，SHA-256 4/4 匹配。两次交接均未人工提供 UUID、标记、正文、检查点或预期答案。
+
+两个受保护写方各提交一次记忆和一次检查点，分别消费 462 B、387 B。两证均核销，四个主体均撤权撤凭。对照项目零业务写入，停机后逐笔核账通过。[风险登记](phase-1e-risk-register.md#d-批交接与管理成本)记录身份切换、额外问答和残留桥成本。整体 Phase 1D/1E **PARTIAL**，真实反向交接未验收，正式恢复按决策 A 关闭，未进入 E 批或 Phase 2。

@@ -16,7 +16,7 @@
 | `HOST-WIN-JOB-OBJECT-01` · [无模型受控真实试用](phase-1e-controlled-real-trial.md#4-已发现的宿主环境约束host-win-job-object-01) | Windows 上 Antigravity `run_command` 绑定的 Windows Job Object 在命令退出时终止派生子进程树（含分离启动的 Daemon 与 Watchdog），导致 2026-12-09 Attempt 1 中断（0 业务写入，残留凭据已核销）。多次外部独立 PowerShell 实测证实可稳定托管 Daemon，但 2026-12-11 [首次有限真实自举](phase-1e-limited-bootstrap.md)实测反映每次手动启停外部终端的日常操作摩擦高。 | 不绕过宿主 Job Object 隔离；短时代理流程须单会话完成，当前受控运行继续由外部独立终端托管；安全的服务按需启动与托管机制已登记为后续需求候选（尚待审定架构决策，未批准实施）。 | 宿主环境约束（Windows / Antigravity `run_command`）：已登记，外部终端受控路径已多次实测；受审按需/托管方案待设计 |
 | `HOST-AGY-APP-239-MCP-01` · [原生真实试用](phase-1e-native-real-trial.md#5-antigravity-app-23900-实测客户端行为记录host-agy-app-239-mcp-01) | Windows Antigravity App `2.39.0.0` 中：`.gitignore` 忽略 `.agents/` 会阻碍插件发现；新工作区插件异步初始化（2026-12-11 真实库只读恢复首次会话再次遇到冷启动竞态）；同窗口同名插件/服务键会复用 `language_server.exe` 旧 stdio 桥进程（导致 Round 1 Reader 失败）；移除工作区后不会自动终止已拉起的空闲 stdio 桥子进程（2026-12-11 Stage 3 隔夜补验、首次有限真实自举及真实库跨停机只读恢复均再次观察到并精确释放）。 | 工作区不忽略 `.agents/`，打开后等待约 3–5 秒初始化；多身份使用不同严格 kebab-case 插件名与 MCP server 键；受控清场核验并释放空闲桥进程。正式项目工作区低摩擦接入及 stdio 桥生命周期已登记为后续需求候选（未批准实施）。 | 客户端行为边界（Windows / Antigravity App `2.39.0.0`）：受控规避路径多次实测 PASS；正式用户打包、低摩擦接入与桥生命周期治理待审定 |
 | 客户端审批模式漂移（Turbo vs `Request Review`） · [首次有限真实自举](phase-1e-limited-bootstrap.md) | 2026-12-11 首次有限真实自举中，操作者因多窗口切窗与配置繁琐忘记关闭 Turbo，写入会话在 Turbo 自动放行下完成（结论 `PASS WITH PROCEDURAL DEVIATION`）。单点依赖操作者每次手工切换客户端 UI 审批模式在实际使用中易发生漂移。后续[真实库跨停机只读恢复](phase-1e-real-db-readonly-recovery.md)已全程按 `Request Review` 逐次审批执行，但不覆盖首次写入偏离。 | 如实记账流程偏离，不将 Turbo 运行视为满足逐次人工审批；首次自举时将“服务端写入授权与硬性预算护栏”（如按凭据/会话绑定写次数与载荷上限）登记为后续需求候选。现按显式启用、审批与服务端准入分别核验。 | 运维与人因风险（已实证观察）：当前受控运行须加强写前核对与服务端回读对账；[PR #11 已合入写入许可证](phase-1e.md#写入许可证与测试就绪判定)，合成范围，未启用项目不会自动获得保护，不能代替客户端审批 |
-| 纯 MCP 协议面缺少 `project_id` 发现机制（`REQ-CAND-04`） · [真实库跨停机只读恢复](phase-1e-real-db-readonly-recovery.md#33-第四项实际使用痛点登记req-cand-04--phase-1d1e-后续集成设计候选) | 2026-12-11 真实库跨停机只读恢复中，零上下文新会话在连通独立只读 stdio 桥后，`daemon_health` 仅返回 `instance_id` 与协议版本且 MCP Resources 为空；所有业务只读工具均强制要求显式 `project_id` UUID（未授权 UUID 被正确返回 `HTTP 403`），导致新会话无法仅凭纯 MCP 自行发现已授权项目，必须由操作者额外手动提供 UUID。 | 已登记为继 `REQ-CAND-01..03` 之后的第四项实际使用痛点，作为 **Phase 1D/1E 后续集成设计候选**，待后续评估在零信任与最小暴露原则下（ADR-004/006）的可选设计边界；原登记时未确定方案。 | 客户端集成与易用性痛点（已实证观察）：原试用由操作者提供 UUID。[A 批](adr/010-project-discovery.md)允许枚举本主体可读项目，项目名可能敏感，不能据此推定当前工作区。Codex Windows 限定合成新流程 PASS，其余见 B 批归档 |
+| 纯 MCP 协议面缺少 `project_id` 发现机制（`REQ-CAND-04`） · [真实库跨停机只读恢复](phase-1e-real-db-readonly-recovery.md#33-第四项实际使用痛点登记req-cand-04--phase-1d1e-后续集成设计候选) | 2026-12-11 真实库跨停机只读恢复中，零上下文新会话在连通独立只读 stdio 桥后，`daemon_health` 仅返回 `instance_id` 与协议版本且 MCP Resources 为空；所有业务只读工具均强制要求显式 `project_id` UUID（未授权 UUID 被正确返回 `HTTP 403`），导致新会话无法仅凭纯 MCP 自行发现已授权项目，必须由操作者额外手动提供 UUID。 | 已登记为继 `REQ-CAND-01..03` 之后的第四项实际使用痛点，作为 **Phase 1D/1E 后续集成设计候选**，待后续评估在零信任与最小暴露原则下（ADR-004/006）的可选设计边界；原登记时未确定方案。 | 客户端集成与易用性痛点（已实证观察）：原试用由操作者提供 UUID。[A 批](adr/010-project-discovery.md)允许枚举本主体可读项目，项目名可能敏感，不能据此推定当前工作区。[D 批](phase-1de-d-windows-local-acceptance.md)两家 Windows App 在单授权合成项目上完成发现与盲读，未外推到真实项目或多项目选择 |
 
 早期批次云端证据（不同于最终固定 CI）：Linux x86_64 / Rust 1.96.0，`cargo test --offline --locked -p mnemosyne-storage` 共 **45 PASS**，含 x2 daemon 快照拒绝、迁移后重启检查及合成验证库正向恢复。此处没有三平台结果、旧快照实际恢复或真实数据结果。
 
@@ -71,4 +71,16 @@ Linux x86_64 / Rust 1.96.0，`cargo test --offline --locked -p mnemosyne-daemon 
 
 ### B.1 验收补记
 
-[Windows 限定合成证据](phase-1de-b1-windows-local-acceptance.md)补齐显式安装到 Antigravity App 发现、回读、逐次审批及权限隔离。冷启动窗口和带命名空间调用方式为客户端观察，非已证实生产缺陷。保留独占槽、非整体原子发布、App 可能留旧桥及必须先撤权撤凭的限制。非 Windows 官方客户端、agy CLI/ACP 会话及显式写方插件官方 App 端到端仍 NOT RUN。
+[Windows 限定合成证据](phase-1de-b1-windows-local-acceptance.md)补齐显式安装到 Antigravity App 发现、回读、逐次审批及权限隔离。冷启动窗口和带命名空间调用方式为客户端观察，非已证实生产缺陷。保留独占槽、非整体原子发布、App 可能留旧桥及必须先撤权撤凭的限制。非 Windows 官方客户端、agy CLI/ACP 会话仍未验收。B.1 当时缺少的 Windows 写方插件证据已由 D3 补齐。
+
+### D 批交接与管理成本
+
+[Windows 双 App 合成交接](phase-1de-d-windows-local-acceptance.md)限定 GO，整体 PARTIAL。四次落盘各用约 1.2–1.3 秒（含主体准备），D1 准备至 D4 配置移除共 19 分 30.593 秒，包含人工等待、核账和清理。以下仅供后续 Daemon 便捷管理设计评估。
+
+| 观察 | 后续设计输入 |
+|---|---|
+| D1 操作卡漏列获取写入代次，写前安全停下，核对零消费后补充 `project_context`。D4 在原生工具审批之外另问 4 次。 | 写前明确发现、读取代次和提交顺序。区分模型问答、原生工具审批和服务端许可，保留人工信任及逐次审批。本轮 20 次批准、1 次拒绝据负责人确认，服务端无此证明。 |
+| 4 次配置交付与移除、3 次身份切换。两轮 Codex 各余 1 条旧桥，Antigravity 两轮自行退出。 | 分别呈现实例、工作区、角色、许可时限和余额。撤权、注销凭据、核实旧桥、按清单移除配置及正常停机分别核对。普通停机可能保留管理令牌文件。 |
+| 四个普通 Git 主工作区隔离，临时信任项与侧栏历史清除未核验。 | 同一目录热切换仍未验收。未复现生产代码缺陷，不改变 C 批默认值，不引入自动托管。 |
+
+其他平台官方客户端、真实库迁移、开放真实写入、异常断电、实际受管恢复仍未验收。决策 A 保持关闭，不进入 E 批或 Phase 2。
