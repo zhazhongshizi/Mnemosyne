@@ -31,3 +31,28 @@
 | Windows Neon | 仅临时合成实例，验证显式安装与冲突、普通 Git 暂存、App 直接加载整份已安装插件、新桥、project_list / project_context / memory_get、逐次审批和拒绝、未授权项目及只读写拒绝、C 参数、精确清场和 Codex 回归；分开记录静态、直连及 App 证据 |
 
 真实自举库、真实写入、恢复决策 A、托管、Hooks、D 批及 Phase 2 均不在本轮。
+
+## 实现入口与 Neon High Windows 交接（未实测）
+
+[CLI](../apps/mnemosyne/src/workspace_config/mod.rs)选择交付目标并沿用 B 的授权路径；[适配器](../plugins/workspace_config.rs)固定文件顺序；[安装器](../apps/mnemosyne/src/workspace_config/install.rs)校验 Git、插件槽、归属及回滚。为防大小写别名与普通 Git 实际枚举路径不一致，已有的 `.agents` 和 `plugins` 各须能在父目录前 4096 项内精确确认拼写，否则拒绝。[CLI 回归](../apps/mnemosyne/tests/support/workspace_config.rs)配合安装器的第二文件冲突单测。发布冲突时若竞争者占据目标，目录不能删除，保留清单并报告未完成，先人工对账。
+
+1. 使用协调者给出的**完整被审 SHA**，在隔离 checkout 比对 `git rev-parse HEAD` 和 `git status --short`；记录系统、Git、Rust、App 与 CLI 版本及构建摘要。执行 `cargo test --locked -p mnemosyne-cli workspace_config` 和 `cargo build --locked -p mnemosyne-cli`。这也验证 Codex 原有配置与仓外导出。以下每步检查返回码和预期，不连续盲跑。
+2. 独立 PowerShell 托管临时私有合成实例；另建一次性普通本地 Git 根，登记 A，另建不可见 B。用独立临时种子身份预置一条有随机标记的合成记忆及其 checkpoint，独立核对后撤权撤凭。创建单项目 A 的短期只读普通主体。沿用 [B 清单](phase-1de-workspace-config.md) 的变量，`$agyReader` 仅是其 selector；账户、信任和临时插件范围需获准。不得借用真实库、项目或全局配置。
+3. 客户端关闭、旧桥已清。只在上述临时 Git 根的 `.git/info/exclude` 单列 `/.agents/plugins/mnem-r/`。冲突负例可先预建空目标目录，确认预检为 false、apply 非零且无接管；只移除本次空夹具，再预览。预期相对两文件、预检为 true、无落盘。确认后首次 installed，重复 unchanged；`git add -A` 后索引不得含目标。**不手工复制**。
+
+```powershell
+$cmd = @('--data-dir',$data,'--credential-backend','file','workspace-config')
+$bound = @('--root',$root,'--workspace-id',$ws,'--project-id',$project,'--client','antigravity','--role','read')
+$read = $bound + @('--agent-credential',$agyReader)
+& $bin @cmd preview @read
+# 由操作者确认上述预检后逐条执行
+& $bin @cmd apply @read --confirm
+& $bin @cmd apply @read --confirm
+git -C $root add -A
+git -C $root ls-files -- .agents/plugins
+agy plugin validate (Join-Path $root '.agents/plugins/mnem-r') --strict
+```
+
+4. 新开 Antigravity App 测试工作区，开启 Request Review、关闭 Turbo。记录真实插件发现、新桥及逐次批准。用 project_list 只见 A、project_context 找到 checkpoint、memory_get 盲读随机标记；独立核对正文。人工拒绝一次只读查询，确认未执行或重试。另测 B 被拒、只读主体对 A 的合成写被服务端拒绝且零新增，缺少 UI 工具时用相同只读配置直接 stdio 对照，**分开记账**。不能用静态校验或 CLI 列表替代 App 证据。
+5. 收回授权、撤普通凭据、关闭测试会话、核对并只清理本组旧桥，执行 `& $bin @cmd remove @bound --confirm`；应仅移除两文件和空插件目录，重复 absent，排除仍在。变参另用新临时主体并重新生成 `$read`，在 preview/apply 中同传 `--idle-timeout-secs 120 --max-runtime-secs 180 --exit-on-auth-failure`，核对 argv、App 加载及受批读取；计时行为沿用 [C 批验收](phase-1de-c-windows-local-acceptance.md)，不用重跑全部长测。按同样顺序清场，停止合成 Daemon，复核残留、Git 状态及操作者待清信任项。不要杀同名邻居进程。
+6. 按环境/授权、插件冲突、Git 保护、格式、App 未发现、桥连接、身份、审批、清场分类记录 PASS / PARTIAL / FAIL / NOT RUN。异常立即停用，未知写入不重发；保留异常文件和排除，先收权、核对实例和清单。脱敏后只回传结果和版本，不传原路径、凭据、selector、配置、原始日志。

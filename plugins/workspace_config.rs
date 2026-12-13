@@ -1,5 +1,5 @@
 //! Vendor formats live at the CLI adapter boundary, not in the protocol or daemon.
-use super::{Client, PATH, Result, Role};
+use super::{Client, Delivery, PATH, Result, Role};
 use serde_json::json;
 use std::path::Path;
 
@@ -15,10 +15,19 @@ pub fn literal(path: &Path) -> Result<&str> {
     Ok(s)
 }
 
-pub fn layout(client: Client, role: Role) -> Vec<&'static str> {
-    match (client, role) {
-        (Client::Codex, _) => vec![".codex/config.toml"],
-        (Client::Antigravity, _) => vec!["mcp_config.json", "plugin.json"],
+// The manifest is the last file published and the first removed.
+pub fn layout(delivery: Delivery, role: Role) -> &'static [&'static str] {
+    match (delivery, role) {
+        (Delivery::Codex, _) => &[".codex/config.toml"],
+        (Delivery::Export, _) => &["mcp_config.json", "plugin.json"],
+        (Delivery::Plugin, Role::Read) => &[
+            ".agents/plugins/mnem-r/mcp_config.json",
+            ".agents/plugins/mnem-r/plugin.json",
+        ],
+        (Delivery::Plugin, Role::Write) => &[
+            ".agents/plugins/mnem-w/mcp_config.json",
+            ".agents/plugins/mnem-w/plugin.json",
+        ],
     }
 }
 
