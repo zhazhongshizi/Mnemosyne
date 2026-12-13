@@ -34,6 +34,9 @@ mod write_guard;
 mod readiness;
 use readiness::await_ready;
 
+#[path = "support/targeted_control.rs"]
+mod targeted_control;
+
 fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mnemosyne"))
 }

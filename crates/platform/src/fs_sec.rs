@@ -212,6 +212,17 @@ pub(crate) fn validate_ancestors(path: &Path) -> Result<(), PlatformError> {
 /// Writes `contents` atomically into `path` inside an already-private directory, applying `0600`
 /// (Unix) or a current-user-only Protected DACL (Windows) BEFORE renaming into place.
 pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<(), PlatformError> {
+    write_private_file_atomic_with(path, contents, |_| Ok(()))
+}
+
+/// Prepare a guard on the verified staging object *before* exposing its name.
+/// The original Windows writer denies deletion, so close it after syncing and
+/// retain a checked reader (which permits renaming) across the atomic replace.
+pub(crate) fn write_private_file_atomic_with<T>(
+    path: &Path,
+    contents: &[u8],
+    prepare: impl FnOnce(fs::File) -> Result<T, PlatformError>,
+) -> Result<T, PlatformError> {
     let parent = path.parent().ok_or_else(|| {
         PlatformError::InvalidArgument(format!(
             "file path has no parent directory: {}",
@@ -233,7 +244,7 @@ pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Pla
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
 
     let mut created_temp = false;
-    let write_res: Result<(), PlatformError> = (|| {
+    let write_res: Result<T, PlatformError> = (|| {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
 
@@ -270,13 +281,13 @@ pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Pla
         })?;
         drop(file);
 
-        verify_private_file(&temp_path)?;
+        let guard = prepare(private_reader(&temp_path)?)?;
 
         fs::rename(&temp_path, path).map_err(|e| PlatformError::Io {
             context: format!("atomic rename into {}", path.display()),
             detail: e.to_string(),
         })?;
-        Ok(())
+        Ok(guard)
     })();
 
     // A failed create_new gives us no authority to remove that name.
@@ -303,13 +314,7 @@ pub(crate) fn read_private_file_prefix(
     path: &Path,
     limit: usize,
 ) -> Result<Vec<u8>, PlatformError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        verify_private_dir(parent)?;
-    }
-    let file = open_no_follow(path, false, false, false)?;
-    verify_open_object(path, &file, false, true)?;
+    let file = private_reader(path)?;
     let limit = u64::try_from(limit).unwrap_or(u64::MAX);
     let mut buf = Vec::new();
     file.take(limit)
@@ -319,6 +324,17 @@ pub(crate) fn read_private_file_prefix(
             detail: e.to_string(),
         })?;
     Ok(buf)
+}
+
+pub(crate) fn private_reader(path: &Path) -> Result<fs::File, PlatformError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        verify_private_dir(parent)?;
+    }
+    let file = open_no_follow(path, false, false, false)?;
+    verify_open_object(path, &file, false, true)?;
+    Ok(file)
 }
 
 #[cfg(windows)]

@@ -12,9 +12,14 @@ use mnemosyne_protocol::{
 
 use crate::http_client::{LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once};
 
+mod targeted;
+pub use targeted::TargetedControl;
+
 /// Client errors returned by `ControlClient` and `StdioMcpBridge`.
 #[derive(Debug)]
 pub enum BridgeError {
+    UnverifiedTarget,
+    InstanceChanged,
     Platform(PlatformError),
     HttpStatus {
         status: u16,
@@ -30,6 +35,8 @@ pub enum BridgeError {
 impl BridgeError {
     pub fn code(&self) -> ErrorCode {
         match self {
+            Self::UnverifiedTarget => ErrorCode::Unavailable,
+            Self::InstanceChanged => ErrorCode::Conflict,
             Self::Platform(p) => p.code(),
             Self::HttpStatus { code, .. } => *code,
             Self::Unreachable(_) | Self::PostSendFailure(_) | Self::OutcomeUnknown(_) => {
@@ -43,6 +50,8 @@ impl BridgeError {
 impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnverifiedTarget => f.write_str("cannot verify daemon target"),
+            Self::InstanceChanged => f.write_str("daemon instance changed"),
             Self::Platform(p) => fmt::Display::fmt(p, f),
             Self::HttpStatus {
                 status,
@@ -99,7 +108,7 @@ impl ControlClient {
         suffix: &str,
         body: Option<Bytes>,
     ) -> Result<(EndpointMetadata, T), BridgeError> {
-        self.call_control_for_instance(method, suffix, body, None)
+        self.call_control_for_instance(method, suffix, body, None, None)
             .await
     }
 
@@ -109,11 +118,15 @@ impl ControlClient {
         suffix: &str,
         body: Option<Bytes>,
         required_instance: Option<uuid::Uuid>,
+        target: Option<&TargetedControl>,
     ) -> Result<(EndpointMetadata, T), BridgeError> {
         let mut reloaded_once = false;
         loop {
             let endpoint = self.discover_endpoint()?;
             if required_instance.is_some_and(|id| id != endpoint.instance_id) {
+                if target.is_some() {
+                    return Err(BridgeError::InstanceChanged);
+                }
                 return Err(BridgeError::HttpStatus {
                     status: 409,
                     code: ErrorCode::Conflict,
@@ -126,7 +139,21 @@ impl ControlClient {
                 )
                 .into());
             }
+            if let Some(target) = target {
+                target.verify(&endpoint)?;
+                #[cfg(test)]
+                target
+                    .loads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let (token, _) = self.credentials.load(Some(endpoint.credential_backend))?;
+            if let Some(target) = target {
+                target.verify(&endpoint)?;
+                #[cfg(test)]
+                target
+                    .connects
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let uri_path = format!("{}{}", endpoint.control_path, suffix);
 
             let resp = send_bound_loopback_http_once(
@@ -323,6 +350,7 @@ impl ControlClient {
                 "/identity",
                 Some(Bytes::from(body)),
                 required_instance,
+                None,
             )
             .await
         {

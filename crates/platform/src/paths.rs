@@ -104,13 +104,19 @@ pub fn existing_explicit_paths(
     data: &Path,
     runtime_base: &Path,
 ) -> Result<ResolvedPaths, PlatformError> {
-    verify_private_dir(data)?;
+    let paths = observation_paths(data, runtime_base)?;
     verify_private_dir(runtime_base)?;
+    verify_private_dir(&paths.runtime_dir)?;
+    Ok(paths)
+}
+
+/// Compute discovery locations without creating a missing runtime tree.
+pub fn observation_paths(data: &Path, runtime_base: &Path) -> Result<ResolvedPaths, PlatformError> {
+    verify_private_dir(data)?;
     let canonical = fs::canonicalize(data)
         .map_err(|_| PlatformError::InvalidArgument("invalid private data root".into()))?;
     let id = compute_data_dir_id(&canonical);
     let runtime = runtime_base.join(&id);
-    verify_private_dir(&runtime)?;
     Ok(layout(canonical, id, runtime))
 }
 

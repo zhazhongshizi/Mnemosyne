@@ -38,7 +38,7 @@ use mnemosyne_platform::credentials::agent_credential_id;
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, DataDirLock, ResolvedPaths, SecretToken,
     recover_endpoint_after_lock, remove_endpoint_if_exists, resolve_and_prepare_paths,
-    write_endpoint_atomic, write_shutdown_outcome,
+    write_shutdown_outcome,
 };
 use mnemosyne_protocol::{
     CONTROL_PROTOCOL_VERSION, ControlAckResponse, CredentialBackendKind, DAEMON_INSTANCE_HEADER,
@@ -112,6 +112,7 @@ struct ActiveCredential {
 }
 
 pub(crate) struct SharedDaemonState {
+    publication: std::sync::Mutex<Option<std::fs::File>>,
     _data_dir_lock: Arc<DataDirLock>,
     instance_id: Uuid,
     bound_addr: SocketAddr,
@@ -136,6 +137,16 @@ pub(crate) struct SharedDaemonState {
 }
 
 impl SharedDaemonState {
+    fn publish(
+        &self,
+        endpoint: &EndpointMetadata,
+    ) -> Result<(), mnemosyne_platform::PlatformError> {
+        let publication =
+            mnemosyne_platform::endpoint::publish_endpoint_atomic(&self.paths, endpoint)?;
+        *self.publication.lock().unwrap_or_else(|e| e.into_inner()) = publication;
+        Ok(())
+    }
+
     pub(crate) async fn collect_status(&self) -> Result<DaemonStatusPayload, DaemonError> {
         let health = self.storage_handle.health_check().await?;
         let (backend, generation) = {
@@ -474,7 +485,7 @@ async fn change_credential(
         }
         let deletion_failed = revoke && state.credentials.revoke(backend).is_err();
         let metadata = state.build_endpoint_metadata(backend, next_generation, revoke);
-        let publication_failed = write_endpoint_atomic(&state.paths, &metadata).is_err();
+        let publication_failed = state.publish(&metadata).is_err();
         let partial_failure = match (deletion_failed, publication_failed, revoke) {
             (true, true, _) => Some("credential revoked in memory; backend deletion and endpoint publication failed"),
             (true, false, _) => Some("credential revoked in memory; backend deletion failed"),
@@ -641,6 +652,7 @@ impl RunningDaemon {
 
         let shutdown_token = CancellationToken::new();
         let state = Arc::new(SharedDaemonState {
+            publication: std::sync::Mutex::new(None),
             _data_dir_lock: lock,
             instance_id,
             bound_addr,
@@ -719,7 +731,7 @@ impl RunningDaemon {
 
         // Step 6: Atomically publish endpoint discovery file (never containing secrets).
         let endpoint = state.build_endpoint_metadata(credential_backend, 1, false);
-        write_endpoint_atomic(&paths, &endpoint)?;
+        state.publish(&endpoint)?;
 
         let header_timeout = config.header_read_timeout;
         let drain_timeout = config.drain_timeout;
@@ -859,6 +871,11 @@ impl RunningDaemon {
         } else {
             ShutdownFailure::StorageShutdown
         };
+        self.state
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let endpoint_result = remove_endpoint_if_exists(&self.paths, self.endpoint.instance_id)
             .map_err(DaemonError::from);
         let mut failures = Vec::new();

@@ -24,6 +24,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 mod identity_cli;
+mod targeted;
 
 #[derive(Debug, clap::Args)]
 struct BridgeLimits {
@@ -112,9 +113,19 @@ enum Commands {
     Stop {
         #[arg(long, default_value_t = DEFAULT_STOP_WAIT_MS)]
         wait_ms: u64,
+        /// Stop only this trusted instance (explicit private directories and file backend).
+        #[arg(long)]
+        expect_instance: Option<Uuid>,
     },
     /// Query running daemon status and detect stale endpoints.
-    Status,
+    Status {
+        /// Redacted observation. No network or secret reads without --expect-instance.
+        #[arg(long)]
+        summary: bool,
+        /// UUID from the trusted startup announcement, never inferred from discovery.
+        #[arg(long, requires = "summary")]
+        expect_instance: Option<Uuid>,
+    },
     /// Inspect local directories, permissions/ACLs, credential backend, daemon, and WSL2 interop.
     Doctor,
     /// Rotate or revoke the active authentication token.
@@ -240,13 +251,31 @@ async fn wait_for_shutdown(
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) if err.use_stderr() && targeted::requested() => {
+            return targeted::invalid_input(env::args_os().skip(1).any(|s| s == "--json"));
+        }
+        Err(err) => err.exit(),
+    };
     let is_stdio = matches!(cli.command, Commands::Mcp { .. });
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
+        Err(_)
+            if matches!(
+                cli.command,
+                Commands::Status { summary: true, .. }
+                    | Commands::Stop {
+                        expect_instance: Some(_),
+                        ..
+                    }
+            ) =>
+        {
+            return targeted::runtime_failed(cli.json);
+        }
         Err(err) => {
             eprintln!("mnemosyne: failed to start runtime: {err}");
             return ExitCode::FAILURE;
@@ -471,7 +500,14 @@ async fn run(cli: Cli) -> ExitCode {
             ExitCode::from(1)
         }
 
-        Commands::Stop { wait_ms } => {
+        Commands::Stop {
+            wait_ms,
+            expect_instance: Some(id),
+        } => targeted::run(&cli, Some(id), Some(wait_ms)).await,
+        Commands::Stop {
+            wait_ms,
+            expect_instance: None,
+        } => {
             let paths = match resolve_and_prepare_paths(
                 cli.data_dir.as_deref(),
                 cli.runtime_dir.as_deref(),
@@ -514,7 +550,11 @@ async fn run(cli: Cli) -> ExitCode {
             }
         }
 
-        Commands::Status => {
+        Commands::Status {
+            summary: true,
+            expect_instance,
+        } => targeted::run(&cli, expect_instance, None).await,
+        Commands::Status { summary: false, .. } => {
             let paths = match resolve_and_prepare_paths(
                 cli.data_dir.as_deref(),
                 cli.runtime_dir.as_deref(),
