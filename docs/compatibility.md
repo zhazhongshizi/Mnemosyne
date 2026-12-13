@@ -151,4 +151,4 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 
 ## Phase 1D/1E B.1 · Antigravity 工作区显式安装
 
-[安装合同及 Windows 定向清单](phase-1de-b1-antigravity-install.md)。在合格、插件槽独占且目录精确本地排除的合成工作区，操作者可显式执行 preview、apply --confirm 及 remove --confirm。仓外导出保留，启动时自动安装关闭。B 的独立探针与 C 的手工副本不替代实际安装验证：本批 Antigravity App、agy CLI/ACP 及 Linux/macOS 官方客户端均为 unknown（NOT RUN）。
+[安装合同](phase-1de-b1-antigravity-install.md) · [Windows 脱敏验收](phase-1de-b1-windows-local-acceptance.md)。B.1 在 Windows Antigravity App 2.40.0.0 的限定合成验收通过：App 直接发现显式安装的完整插件（零手工复制），逐次批准、拒绝、合成记忆回读和服务端权限隔离通过。工作区插件槽仍须独占，启动时自动安装仍关闭；Linux/macOS 官方客户端、agy CLI/ACP 会话及显式写方插件 App 端到端均 NOT RUN。 仓外导出保留，C 批三个选项默认关闭。

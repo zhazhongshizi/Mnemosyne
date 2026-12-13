@@ -56,3 +56,7 @@ agy plugin validate (Join-Path $root '.agents/plugins/mnem-r') --strict
 4. 新开 Antigravity App 测试工作区，开启 Request Review、关闭 Turbo。记录真实插件发现、新桥及逐次批准。用 project_list 只见 A、project_context 找到 checkpoint、memory_get 盲读随机标记；独立核对正文。人工拒绝一次只读查询，确认未执行或重试。另测 B 被拒、只读主体对 A 的合成写被服务端拒绝且零新增，缺少 UI 工具时用相同只读配置直接 stdio 对照，**分开记账**。不能用静态校验或 CLI 列表替代 App 证据。
 5. 收回授权、撤普通凭据、关闭测试会话、核对并只清理本组旧桥，执行 `& $bin @cmd remove @bound --confirm`；应仅移除两文件和空插件目录，重复 absent，排除仍在。变参另用新临时主体并重新生成 `$read`，在 preview/apply 中同传 `--idle-timeout-secs 120 --max-runtime-secs 180 --exit-on-auth-failure`，核对 argv、App 加载及受批读取；计时行为沿用 [C 批验收](phase-1de-c-windows-local-acceptance.md)，不用重跑全部长测。按同样顺序清场，停止合成 Daemon，复核残留、Git 状态及操作者待清信任项。不要杀同名邻居进程。
 6. 按环境/授权、插件冲突、Git 保护、格式、App 未发现、桥连接、身份、审批、清场分类记录 PASS / PARTIAL / FAIL / NOT RUN。异常立即停用，未知写入不重发；保留异常文件和排除，先收权、核对实例和清单。脱敏后只回传结果和版本，不传原路径、凭据、selector、配置、原始日志。
+
+## 验收结果
+
+[Windows 实测归档](phase-1de-b1-windows-local-acceptance.md)。上方交接步骤保留为当时的测试计划；实际结果以归档为准。启动时自动安装仍关闭，仓外导出与 C 批默认行为不变。

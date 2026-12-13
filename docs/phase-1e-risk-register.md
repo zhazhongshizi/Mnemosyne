@@ -68,3 +68,7 @@ Linux x86_64 / Rust 1.96.0，`cargo test --offline --locked -p mnemosyne-daemon 
 ### C 批验收补记
 
 [Windows 定向档案](phase-1de-c-windows-local-acceptance.md)：桥退出不等于撤权，也不保证同会话恢复。Codex CLI 手动重载，Desktop 同工作区新开会话；Antigravity 硬截止后原会话按需启动，空闲组启动触发未确认。三个开关仍默认关闭。真实休眠、OS 钥匙串异常及 Linux/macOS 官方客户端 NOT RUN。临时 Codex 项目信任及对应侧栏工作区待操作者清理。
+
+### B.1 验收补记
+
+[Windows 限定合成证据](phase-1de-b1-windows-local-acceptance.md)补齐显式安装到 Antigravity App 发现、回读、逐次审批及权限隔离。冷启动窗口和带命名空间调用方式为客户端观察，非已证实生产缺陷。保留独占槽、非整体原子发布、App 可能留旧桥及必须先撤权撤凭的限制。非 Windows 官方客户端、agy CLI/ACP 会话及显式写方插件官方 App 端到端仍 NOT RUN。

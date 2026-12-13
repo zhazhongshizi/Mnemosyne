@@ -136,3 +136,7 @@ B 批限定合成验收通过。Windows Codex CLI／Desktop 加载生成配置�
 ## C 批 stdio 桥生命周期验收
 
 C 批在 Windows 三款官方客户端的限定合成验收通过：Codex CLI 需手动重载 MCP，Codex Desktop 需同工作区新开会话；Antigravity App 在硬截止后可由原会话下一次调用按需拉桥，空闲组的新桥触发动作未确认。三个参数仍默认关闭。 [Windows 脱敏归档](phase-1de-c-windows-local-acceptance.md)。阶段整体仍为 PARTIAL，不开放真实数据、正式恢复或后续批次。
+
+## B.1 Antigravity 工作区显式安装验收
+
+B.1 在 Windows Antigravity App 2.40.0.0 的限定合成验收通过：App 直接发现显式安装的完整插件（零手工复制），逐次批准、拒绝、合成记忆回读和服务端权限隔离通过。工作区插件槽仍须独占，启动时自动安装仍关闭；Linux/macOS 官方客户端、agy CLI/ACP 会话及显式写方插件 App 端到端均 NOT RUN。 [Windows 脱敏记录](phase-1de-b1-windows-local-acceptance.md)。本次只增加显式安装的限定合成证据，不改变真实写入、正式恢复决策 A、D 批或 Phase 2 门禁。
