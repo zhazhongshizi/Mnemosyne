@@ -139,7 +139,7 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 
 ## Phase 1E 合并基线与项目发现
 
-[PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。[合并记录](phase-1e.md#写入许可证与测试就绪判定)保留失败与修复边界。三平台 CI 使用真实 v12 程序和合成 v13 数据验证旧程序拒绝启动。实际保留库迁移未执行。[项目发现](adr/010-project-discovery.md)通过 `tools/list` 判断支持情况，不根据控制版本推断。Codex / Antigravity App 和 CLI 使用新工具均为 NOT RUN。
+[PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。[合并记录](phase-1e.md#写入许可证与测试就绪判定)保留失败与修复边界。三平台 CI 使用真实 v12 程序和合成 v13 数据验证旧程序拒绝启动。实际保留库迁移未执行。[项目发现](adr/010-project-discovery.md)通过 `tools/list` 判断支持情况，不根据控制版本推断。A 批当时未测官方客户端。Windows 后续实测见下列各批。
 
 ## Phase 1D/1E B · 工作区配置（合成验证）
 
@@ -151,4 +151,15 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 
 ## Phase 1D/1E B.1 · Antigravity 工作区显式安装
 
-[安装合同](phase-1de-b1-antigravity-install.md) · [Windows 脱敏验收](phase-1de-b1-windows-local-acceptance.md)。B.1 在 Windows Antigravity App 2.40.0.0 的限定合成验收通过：App 直接发现显式安装的完整插件（零手工复制），逐次批准、拒绝、合成记忆回读和服务端权限隔离通过。工作区插件槽仍须独占，启动时自动安装仍关闭；Linux/macOS 官方客户端、agy CLI/ACP 会话及显式写方插件 App 端到端均 NOT RUN。 仓外导出保留，C 批三个选项默认关闭。
+[安装合同](phase-1de-b1-antigravity-install.md) · [Windows 读方验收](phase-1de-b1-windows-local-acceptance.md)。B.1 验证完整插件显式安装、逐次批准、拒绝、回读和权限隔离。工作区插件槽独占，仓外导出保留，启动时自动安装关闭。写方由 D3 补验。
+
+## Phase 1D/1E D 批 · Windows 双官方 App 合成交接
+
+[Windows 11 x64 26200.9974，固定 `926ab4a`，D1–D4 限定 PASS](phase-1de-d-windows-local-acceptance.md)。单实例回环 Daemon、受保护文件凭据、stdio 薄桥。四次显式安装，三个生命周期选项均默认关闭。
+
+| 客户端 | 写入 | 新会话盲读 | 审批与退出 |
+|---|---|---|---|
+| Codex Desktop 26.1209.5187.0 | D1 `mnemosyne_w` 提交记忆与检查点 | D4 `mnemosyne_r` 恢复四段正文，摘要 4/4 一致 | 逐次批准，D4 另有 4 次模型问答。两轮离开后各余一个桥，均定点回收 |
+| Antigravity App 2.40.0.0 | D3 `mnem-w` 恢复样例、计算并提交两笔 | D2 `mnem-r` 恢复规则、阻塞及下一步 | Request Review、Turbo 关闭，人工拒绝一次搜索。两轮桥自行退出，插件均零手工复制 |
+
+两端均以 `project_list` 发现唯一授权项目。同身份独立 stdio 验证对照访问和写权限检查返回 403。此轮未覆盖同目录热切换、其他平台官方客户端、agy CLI/ACP、真实库迁移、开放真实写入、异常断电或实际受管恢复。
