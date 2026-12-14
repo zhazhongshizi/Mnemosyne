@@ -129,6 +129,26 @@ pub(crate) fn observe_local(
     workspace_id: Uuid,
     principal_id: Uuid,
 ) -> OverviewLocalSection {
+    observe_with_check(
+        data_dir,
+        workspace_root,
+        workspace_object_key,
+        project_id,
+        workspace_id,
+        principal_id,
+        || {},
+    )
+}
+
+fn observe_with_check(
+    data_dir: &Path,
+    workspace_root: &Path,
+    workspace_object_key: &str,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    principal_id: Uuid,
+    before_recheck: impl FnOnce(),
+) -> OverviewLocalSection {
     let lock_path = data_dir.join(LOCK_NAME);
     let record_path = data_dir.join(RECORD);
 
@@ -238,6 +258,7 @@ pub(crate) fn observe_local(
         inspect_workspace_files(workspace_root, workspace_object_key, &receipt)
     };
 
+    before_recheck();
     if !lock_still_matches(&lock_file, &lock_path, &lock_key_before)
         || !private_data_file_still_matches(
             &record_path,
@@ -499,6 +520,69 @@ mod tests {
                 files: OverviewFilesState::Matched,
             }
         );
+
+        // Pause after the file sample, before the final receipt check. Both real
+        // writer entry points must fail at the exclusive lock, before authorization.
+        let runtime = tmp.0.join("runtime");
+        mnemosyne_platform::resolve_and_prepare_paths(Some(&data), Some(&runtime)).unwrap();
+        let observed = observe_with_check(
+            &data,
+            &root,
+            &root_key,
+            project,
+            workspace,
+            principal,
+            || {
+                use crate::workspace_config::{Action, Options};
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                for action in [Action::Apply, Action::Remove] {
+                    let options = Options {
+                        action,
+                        root: root.clone(),
+                        project_id: project,
+                        workspace_id: workspace,
+                        client: Client::Codex,
+                        role: Role::Write,
+                        confirm: true,
+                        export_dir: None,
+                        agent_credential: Some(Uuid::new_v4().to_string()),
+                        limits: crate::BridgeLimits {
+                            idle_timeout_secs: None,
+                            max_runtime_secs: None,
+                            exit_on_auth_failure: false,
+                        },
+                    };
+                    assert_eq!(
+                        rt.block_on(options.run(
+                            Some(&data),
+                            Some(&runtime),
+                            mnemosyne_platform::CredentialPolicy::ProtectedFileOnly
+                        )),
+                        Err("local configuration lock busy")
+                    );
+                }
+            },
+        );
+        assert_eq!(observed.files, OverviewFilesState::Matched);
+        // A non-cooperating writer replacing the receipt cannot leave a stale match.
+        let record = data.join(RECORD);
+        let original = fs::read(&record).unwrap();
+        let changed = observe_with_check(
+            &data,
+            &root,
+            &root_key,
+            project,
+            workspace,
+            principal,
+            || {
+                write_private_file_atomic(&record, b"{}").unwrap();
+            },
+        );
+        assert_eq!(changed, OverviewLocalSection::unknown());
+        write_private_file_atomic(&record, &original).unwrap();
 
         // Different principal or project -> other!
         assert_eq!(

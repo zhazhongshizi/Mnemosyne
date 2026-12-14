@@ -3,7 +3,10 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-use crate::{CredentialBackendKind, write_guard::WriteOperation};
+use crate::{
+    CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DaemonStatusPayload, EndpointMetadata,
+    write_guard::WriteOperation,
+};
 
 pub const OVERVIEW_VERSION: u64 = 1;
 pub const OVERVIEW_SCHEMA_VERSION: u32 = 13;
@@ -38,6 +41,15 @@ fn deserialize_nonzero_canonical_uuid<'de, D: Deserializer<'de>>(d: D) -> Result
     let text = String::deserialize(d)?;
     parse_nonzero_canonical_uuid(&text)
         .ok_or_else(|| serde::de::Error::custom("expected non-zero lowercase hyphenated UUID"))
+}
+
+/// Requires an explicit JSON key (whose value may be `null` or `T`), rejecting omitted fields.
+fn deserialize_explicit_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d)
 }
 
 fn deserialize_hex_64<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -135,6 +147,10 @@ impl OverviewStdinInput {
             return Err("stdin exceeds 32768 bytes");
         }
         let text = std::str::from_utf8(raw).map_err(|_| "stdin is not valid UTF-8")?;
+        // Serde's derived struct decoder also accepts positional arrays.
+        if !text.trim_start().starts_with('{') {
+            return Err("invalid overview stdin JSON object");
+        }
         let parsed: Self =
             serde_json::from_str(text).map_err(|_| "invalid overview stdin JSON object")?;
         parsed.validate_static()?;
@@ -203,6 +219,11 @@ impl OverviewResponse {
         let text = std::str::from_utf8(raw).map_err(|_| "overview response is not valid UTF-8")?;
         let resp: Self =
             serde_json::from_str(text).map_err(|_| "invalid overview response JSON")?;
+        // Derived struct decoders also accept positional arrays. Require objects throughout.
+        let wire: serde_json::Value = serde_json::from_str(text).map_err(|_| "invalid response")?;
+        if serde_json::to_value(&resp).map_err(|_| "invalid response")? != wire {
+            return Err("noncanonical overview response shape");
+        }
         resp.validate(expected_request_id, expected_instance, expected_generation)?;
         Ok(resp)
     }
@@ -276,10 +297,15 @@ pub enum OverviewCountState {
 #[serde(deny_unknown_fields)]
 pub struct OverviewCredentials {
     pub state: OverviewCountState,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub active: Option<u32>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub expired: Option<u32>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub revoked: Option<u32>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub undetermined: Option<u32>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub pending: Option<u32>,
 }
 
@@ -374,11 +400,62 @@ pub struct OverviewPermitOperation {
 #[serde(deny_unknown_fields)]
 pub struct OverviewPermit {
     pub state: OverviewPermitState,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub writes_left: Option<u32>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub logical_bytes_left: Option<u32>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub per_write_limit: Option<u32>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub remaining_ms_at_sample: Option<u64>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub operations: Option<Vec<OverviewPermitOperation>>,
+}
+
+fn is_feasible_v13_active_permit_budget(
+    writes_left: u32,
+    logical_bytes_left: u32,
+    per_write_limit: u32,
+    operations: &[OverviewPermitOperation],
+    sum_left: u32,
+) -> bool {
+    let Ok(op_count) = u32::try_from(operations.len()) else {
+        return false;
+    };
+    let Ok(zero_ops) = u32::try_from(operations.iter().filter(|item| item.left == 0).count())
+    else {
+        return false;
+    };
+
+    for max_writes in 1_u32.max(writes_left)..=32 {
+        if operations.iter().any(|item| item.left > max_writes) {
+            continue;
+        }
+        let used_writes = max_writes - writes_left;
+        let Some(total_capacity) = op_count.checked_mul(max_writes) else {
+            continue;
+        };
+        let Some(max_possible_used) = total_capacity.checked_sub(sum_left) else {
+            continue;
+        };
+        if used_writes < zero_ops || used_writes > max_possible_used {
+            continue;
+        }
+        let Some(raw_byte_cap) = max_writes.checked_mul(per_write_limit) else {
+            continue;
+        };
+        let max_total_cap = 262_144_u32.min(raw_byte_cap);
+        if used_writes == 0 {
+            if (per_write_limit..=max_total_cap).contains(&logical_bytes_left) {
+                return true;
+            }
+        } else if let Some(max_remaining_bytes) = max_total_cap.checked_sub(used_writes)
+            && logical_bytes_left <= max_remaining_bytes
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl OverviewPermit {
@@ -398,6 +475,7 @@ impl OverviewPermit {
         grant: OverviewGrantState,
         protection: OverviewProtectionState,
         clock: OverviewClockState,
+        credentials: &OverviewCredentials,
     ) -> Result<(), &'static str> {
         match protection {
             OverviewProtectionState::Disabled => {
@@ -429,6 +507,28 @@ impl OverviewPermit {
             {
                 return Err("non-active permit must have null budget fields");
             }
+            let open_disclosable_row = matches!(
+                self.state,
+                OverviewPermitState::Inactive | OverviewPermitState::Expired
+            ) || (self.state == OverviewPermitState::Unknown
+                && clock == OverviewClockState::Available);
+            if open_disclosable_row {
+                if clock != OverviewClockState::Available || grant != OverviewGrantState::Write {
+                    return Err("disclosable open permit requires available clock and write grant");
+                }
+                if credentials.state == OverviewCountState::Known {
+                    let non_revoked = credentials
+                        .active
+                        .unwrap_or(0)
+                        .saturating_add(credentials.expired.unwrap_or(0))
+                        .saturating_add(credentials.undetermined.unwrap_or(0));
+                    if non_revoked == 0 {
+                        return Err(
+                            "disclosable open permit contradicts zero non-revoked credentials",
+                        );
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -439,6 +539,10 @@ impl OverviewPermit {
             return Err(
                 "active permit requires enabled protection, available clock, and write grant",
             );
+        }
+
+        if credentials.state == OverviewCountState::Known && credentials.active.unwrap_or(0) == 0 {
+            return Err("active permit contradicts zero active credentials");
         }
 
         let (
@@ -483,8 +587,16 @@ impl OverviewPermit {
                 .checked_add(item.left)
                 .ok_or("operation left sum overflow")?;
         }
-        if sum_left < writes_left {
-            return Err("active permit operation remaining sum contradicts writes_left");
+        if sum_left < writes_left
+            || !is_feasible_v13_active_permit_budget(
+                writes_left,
+                logical_bytes_left,
+                per_write_limit,
+                operations,
+                sum_left,
+            )
+        {
+            return Err("active permit budget arithmetic contradicts v13 constraints");
         }
 
         Ok(())
@@ -500,9 +612,11 @@ pub struct ServerFacts {
     pub subject: OverviewSubjectState,
     pub grant: OverviewGrantState,
     pub other_grants: OverviewOtherGrants,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub credentials: Option<OverviewCredentials>,
     pub protection: OverviewProtectionState,
     pub clock: OverviewClockState,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub permit: Option<OverviewPermit>,
 }
 
@@ -562,7 +676,7 @@ impl ServerFacts {
         let Some(permit) = &self.permit else {
             return Err("present project and subject require permit summary");
         };
-        permit.validate(self.grant, self.protection, self.clock)?;
+        permit.validate(self.grant, self.protection, self.clock, credentials)?;
         Ok(())
     }
 }
@@ -631,6 +745,103 @@ impl OverviewFatalReason {
             Self::InvalidResponse => "invalid_response",
         }
     }
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "runtime_unavailable" => Some(Self::RuntimeUnavailable),
+            "timeout" => Some(Self::Timeout),
+            "interrupted" => Some(Self::Interrupted),
+            "unsafe_target" => Some(Self::UnsafeTarget),
+            "environment_override" => Some(Self::EnvironmentOverride),
+            "publication_unverified" => Some(Self::PublicationUnverified),
+            "target_changed" => Some(Self::TargetChanged),
+            "credential_unavailable" => Some(Self::CredentialUnavailable),
+            "authentication_failed" => Some(Self::AuthenticationFailed),
+            "forbidden" => Some(Self::Forbidden),
+            "conflict" => Some(Self::Conflict),
+            "busy" => Some(Self::Busy),
+            "unsupported" => Some(Self::Unsupported),
+            "unhealthy" => Some(Self::Unhealthy),
+            "unreachable" => Some(Self::Unreachable),
+            "storage_unavailable" => Some(Self::StorageUnavailable),
+            "invalid_response" => Some(Self::InvalidResponse),
+            _ => None,
+        }
+    }
+}
+
+/// Validate the pinned status without tightening the shared status DTO for older clients.
+pub fn validate_overview_status(
+    raw: &[u8],
+    expected_endpoint: &EndpointMetadata,
+) -> Result<(), OverviewFatalReason> {
+    if raw.len() > MAX_OVERVIEW_RESPONSE_BYTES {
+        return Err(OverviewFatalReason::InvalidResponse);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| OverviewFatalReason::InvalidResponse)?;
+    let status: DaemonStatusPayload =
+        serde_json::from_str(text).map_err(|_| OverviewFatalReason::InvalidResponse)?;
+
+    if status.credential_generation == 0
+        || status.instance_id != expected_endpoint.instance_id
+        || status.http_addr != expected_endpoint.http_addr
+        || status.credential_backend != expected_endpoint.credential_backend
+        || status.credential_generation != expected_endpoint.credential_generation
+        || status.control_protocol_version != expected_endpoint.control_protocol_version
+        || status
+            .recovered_stale_instance
+            .is_some_and(|id| id.is_nil() || id == status.instance_id)
+    {
+        return Err(OverviewFatalReason::InvalidResponse);
+    }
+
+    let sqlite_ver = status.storage.sqlite_version.trim();
+    let journal = status.storage.journal_mode.as_str();
+    if sqlite_ver.is_empty()
+        || status.storage.sqlite_version.len() > 64
+        || status.storage.sqlite_version.chars().any(char::is_control)
+        || journal.is_empty()
+        || journal.len() > 32
+        || journal.chars().any(char::is_control)
+    {
+        return Err(OverviewFatalReason::InvalidResponse);
+    }
+
+    if status.control_protocol_version != CONTROL_PROTOCOL_VERSION
+        || !status.capabilities.singleton_daemon
+        || !status.capabilities.project_write_permits_v1
+        || !status.capabilities.overview_v1
+    {
+        return Err(OverviewFatalReason::Unsupported);
+    }
+
+    // Typed parsing rejects duplicates. Round-tripping also catches ignored fields,
+    // missing nullable keys, noncanonical UUIDs and positional arrays.
+    let wire: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| OverviewFatalReason::InvalidResponse)?;
+    if serde_json::to_value(&status).map_err(|_| OverviewFatalReason::InvalidResponse)? != wire {
+        return Err(OverviewFatalReason::InvalidResponse);
+    }
+    let expects_rotation = status.credential_backend != CredentialBackendKind::EnvOverride;
+    if !status.capabilities.streamable_http_mcp
+        || !status.capabilities.stdio_bridge
+        || status.capabilities.credential_rotation != expects_rotation
+        || status.capabilities.project_memory_crud
+        || !status.capabilities.memory_transactions
+        || !status.capabilities.clock_recovery_write_generation
+    {
+        return Err(OverviewFatalReason::InvalidResponse);
+    }
+
+    if !status.storage.integrity_ok
+        || !status.storage.foreign_keys_enabled
+        || !journal.eq_ignore_ascii_case("wal")
+    {
+        return Err(OverviewFatalReason::Unhealthy);
+    }
+    if status.storage.schema_version != OVERVIEW_SCHEMA_VERSION {
+        return Err(OverviewFatalReason::Unsupported);
+    }
+    Ok(())
 }
 
 /// Partial observation reason codes (§5.1–5.2, 12 total).
@@ -691,6 +902,20 @@ pub struct OverviewStorageSection {
     pub wal: bool,
 }
 
+impl OverviewStorageSection {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.state != OverviewStorageState::Healthy
+            || self.schema != OVERVIEW_SCHEMA_VERSION
+            || !self.integrity
+            || !self.foreign_keys
+            || !self.wal
+        {
+            return Err("overview storage section must represent a healthy v13 WAL database");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverviewServerSection {
@@ -699,6 +924,18 @@ pub struct OverviewServerSection {
     pub backend: OverviewBackend,
     pub storage: OverviewStorageSection,
     pub facts: ServerFacts,
+}
+
+impl OverviewServerSection {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.instance != OverviewInstanceMatch::Matched
+            || self.control != CONTROL_PROTOCOL_VERSION
+        {
+            return Err("overview server section requires matched instance and control 1.4");
+        }
+        self.storage.validate()?;
+        self.facts.validate()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -829,9 +1066,82 @@ pub struct OverviewCliReport {
     pub version: u64,
     pub result: OverviewResultKind,
     pub reasons: Vec<String>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub server: Option<OverviewServerSection>,
+    #[serde(deserialize_with = "deserialize_explicit_option")]
     pub local: Option<OverviewLocalSection>,
     pub unobserved: OverviewUnobservedSection,
+}
+
+fn compute_partial_reasons(
+    server: &OverviewServerSection,
+    local: Option<&OverviewLocalSection>,
+) -> Vec<&'static str> {
+    let mut partial = Vec::new();
+    if server.facts.project == OverviewProjectState::Missing {
+        partial.push(OverviewPartialReason::ProjectMissing.as_str());
+    } else if server.facts.workspace != OverviewWorkspaceState::Matched {
+        partial.push(OverviewPartialReason::WorkspaceUnverified.as_str());
+    }
+    if server.facts.subject == OverviewSubjectState::Missing {
+        partial.push(OverviewPartialReason::SubjectMissing.as_str());
+    }
+    if server.facts.project == OverviewProjectState::Registered
+        && server.facts.subject == OverviewSubjectState::Agent
+    {
+        if server.facts.other_grants == OverviewOtherGrants::Yes {
+            partial.push(OverviewPartialReason::OtherGrants.as_str());
+        }
+        if server.facts.clock == OverviewClockState::Unknown {
+            partial.push(OverviewPartialReason::ClockUnknown.as_str());
+        }
+        if let Some(creds) = &server.facts.credentials {
+            match creds.state {
+                OverviewCountState::Unknown => {
+                    partial.push(OverviewPartialReason::CredentialLimit.as_str());
+                }
+                OverviewCountState::Known => {
+                    if creds.pending.unwrap_or(0) > 0 {
+                        partial.push(OverviewPartialReason::PendingIssuance.as_str());
+                    }
+                    if creds.undetermined.unwrap_or(0) > 0 {
+                        partial.push(OverviewPartialReason::CredentialTimeUnknown.as_str());
+                    }
+                }
+            }
+        }
+        if let Some(permit) = &server.facts.permit
+            && permit.state == OverviewPermitState::Unknown
+        {
+            partial.push(OverviewPartialReason::PermitUnknown.as_str());
+        }
+    }
+    if let Some(local_section) = local {
+        match local_section.receipt {
+            OverviewReceiptState::Other | OverviewReceiptState::Unknown => {
+                partial.push(OverviewPartialReason::ReceiptUnverified.as_str());
+            }
+            OverviewReceiptState::Matched => {
+                if local_section.files != OverviewFilesState::Matched {
+                    partial.push(OverviewPartialReason::FilesUnverified.as_str());
+                }
+                let role_matches = matches!(
+                    (local_section.role, server.facts.grant),
+                    (OverviewRoleKind::Read, OverviewGrantState::Read)
+                        | (OverviewRoleKind::Write, OverviewGrantState::Write)
+                );
+                if !role_matches {
+                    partial.push(OverviewPartialReason::RoleMismatch.as_str());
+                }
+            }
+            OverviewReceiptState::Absent => {}
+        }
+    }
+
+    partial.sort_unstable();
+    partial.dedup();
+    partial.truncate(MAX_PARTIAL_REASONS);
+    partial
 }
 
 impl OverviewCliReport {
@@ -857,11 +1167,71 @@ impl OverviewCliReport {
         }
     }
 
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.version != OVERVIEW_VERSION {
+            return Err("unsupported overview CLI report version");
+        }
+        match self.result {
+            OverviewResultKind::Invalid => {
+                if self.reasons.len() != 1
+                    || self.reasons[0] != "invalid_input"
+                    || self.server.is_some()
+                    || self.local.is_some()
+                {
+                    return Err("invalid report shape mismatch");
+                }
+                Ok(())
+            }
+            OverviewResultKind::Unavailable => {
+                if self.reasons.len() != 1
+                    || OverviewFatalReason::parse(&self.reasons[0]).is_none()
+                    || self.server.is_some()
+                    || self.local.is_some()
+                {
+                    return Err("unavailable report shape mismatch");
+                }
+                Ok(())
+            }
+            OverviewResultKind::Complete | OverviewResultKind::Partial => {
+                let Some(server) = &self.server else {
+                    return Err("complete/partial report requires server section");
+                };
+                server.validate()?;
+                let targets_matched = server.facts.project == OverviewProjectState::Registered
+                    && server.facts.subject == OverviewSubjectState::Agent
+                    && server.facts.workspace == OverviewWorkspaceState::Matched;
+                if targets_matched != self.local.is_some() {
+                    return Err("local section presence must match full server target match");
+                }
+                if let Some(local_section) = &self.local {
+                    local_section.validate()?;
+                }
+                let expected = compute_partial_reasons(server, self.local.as_ref());
+                let expected_result = if expected.is_empty() {
+                    OverviewResultKind::Complete
+                } else {
+                    OverviewResultKind::Partial
+                };
+                if self.result != expected_result
+                    || self.reasons.len() != expected.len()
+                    || self
+                        .reasons
+                        .iter()
+                        .zip(expected.iter())
+                        .any(|(actual, exp)| actual != exp)
+                {
+                    return Err("report result or reasons contradict observed facts");
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn from_observations(
         server: OverviewServerSection,
         local: Option<OverviewLocalSection>,
     ) -> Result<Self, &'static str> {
-        server.facts.validate()?;
+        server.validate()?;
         let targets_matched = server.facts.project == OverviewProjectState::Registered
             && server.facts.subject == OverviewSubjectState::Agent
             && server.facts.workspace == OverviewWorkspaceState::Matched;
@@ -872,85 +1242,23 @@ impl OverviewCliReport {
             local_section.validate()?;
         }
 
-        let mut partial = Vec::new();
-        if server.facts.project == OverviewProjectState::Missing {
-            partial.push(OverviewPartialReason::ProjectMissing.as_str());
-        } else if server.facts.workspace != OverviewWorkspaceState::Matched {
-            partial.push(OverviewPartialReason::WorkspaceUnverified.as_str());
-        }
-        if server.facts.subject == OverviewSubjectState::Missing {
-            partial.push(OverviewPartialReason::SubjectMissing.as_str());
-        }
-        if server.facts.project == OverviewProjectState::Registered
-            && server.facts.subject == OverviewSubjectState::Agent
-        {
-            if server.facts.other_grants == OverviewOtherGrants::Yes {
-                partial.push(OverviewPartialReason::OtherGrants.as_str());
-            }
-            if server.facts.clock == OverviewClockState::Unknown {
-                partial.push(OverviewPartialReason::ClockUnknown.as_str());
-            }
-            if let Some(creds) = &server.facts.credentials {
-                match creds.state {
-                    OverviewCountState::Unknown => {
-                        partial.push(OverviewPartialReason::CredentialLimit.as_str());
-                    }
-                    OverviewCountState::Known => {
-                        if creds.pending.unwrap_or(0) > 0 {
-                            partial.push(OverviewPartialReason::PendingIssuance.as_str());
-                        }
-                        if creds.undetermined.unwrap_or(0) > 0 {
-                            partial.push(OverviewPartialReason::CredentialTimeUnknown.as_str());
-                        }
-                    }
-                }
-            }
-            if let Some(permit) = &server.facts.permit
-                && permit.state == OverviewPermitState::Unknown
-            {
-                partial.push(OverviewPartialReason::PermitUnknown.as_str());
-            }
-        }
-        if let Some(local_section) = &local {
-            match local_section.receipt {
-                OverviewReceiptState::Other | OverviewReceiptState::Unknown => {
-                    partial.push(OverviewPartialReason::ReceiptUnverified.as_str());
-                }
-                OverviewReceiptState::Matched => {
-                    if local_section.files != OverviewFilesState::Matched {
-                        partial.push(OverviewPartialReason::FilesUnverified.as_str());
-                    }
-                    let role_matches = matches!(
-                        (local_section.role, server.facts.grant),
-                        (OverviewRoleKind::Read, OverviewGrantState::Read)
-                            | (OverviewRoleKind::Write, OverviewGrantState::Write)
-                    );
-                    if !role_matches {
-                        partial.push(OverviewPartialReason::RoleMismatch.as_str());
-                    }
-                }
-                OverviewReceiptState::Absent => {}
-            }
-        }
-
-        partial.sort_unstable();
-        partial.dedup();
-        partial.truncate(MAX_PARTIAL_REASONS);
-
+        let partial = compute_partial_reasons(&server, local.as_ref());
         let result = if partial.is_empty() {
             OverviewResultKind::Complete
         } else {
             OverviewResultKind::Partial
         };
 
-        Ok(Self {
+        let report = Self {
             version: OVERVIEW_VERSION,
             result,
             reasons: partial.into_iter().map(str::to_owned).collect(),
             server: Some(server),
             local,
             unobserved: OverviewUnobservedSection::unknown(),
-        })
+        };
+        report.validate()?;
+        Ok(report)
     }
 }
 
@@ -1137,6 +1445,25 @@ mod tests {
         let encoded = serde_json::to_vec(&valid).unwrap();
         assert!(OverviewResponse::decode_and_validate(&encoded, req_id, inst_id, 3).is_ok());
 
+        for (path, value) in [
+            ("/facts/credentials/active", json!(0)),
+            ("/facts/permit/logical_bytes_left", json!(262144)),
+            ("/facts/permit/operations/0", json!(["memory_write", 0])),
+            ("/facts/permit", json!({"state":"none_visible"})),
+        ] {
+            let mut wire = serde_json::to_value(&valid).unwrap();
+            *wire.pointer_mut(path).unwrap() = value;
+            assert!(
+                OverviewResponse::decode_and_validate(
+                    &serde_json::to_vec(&wire).unwrap(),
+                    req_id,
+                    inst_id,
+                    3
+                )
+                .is_err(),
+                "{path}"
+            );
+        }
         // Wrong correlation values
         assert!(
             OverviewResponse::decode_and_validate(&encoded, Uuid::new_v4(), inst_id, 3).is_err()
@@ -1222,6 +1549,13 @@ mod tests {
         )
         .unwrap();
 
+        assert!(report.validate().is_ok());
+        let mut malformed = report.clone();
+        malformed.reasons.clear();
+        assert!(malformed.validate().is_err());
+        malformed = report.clone();
+        malformed.server.as_mut().unwrap().storage.wal = false;
+        assert!(malformed.validate().is_err());
         assert_eq!(report.result, OverviewResultKind::Partial);
         assert_eq!(report.result.exit_code(), 3);
         assert_eq!(

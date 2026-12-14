@@ -127,7 +127,11 @@ pub(crate) async fn handle_overview(
             "invalid or oversized request body",
         );
     }
-    let Ok(text) = std::str::from_utf8(&body) else {
+    // Reject positional arrays before decoding fields or negotiating the version.
+    let Some(text) = std::str::from_utf8(&body)
+        .ok()
+        .filter(|text| text.trim_start().starts_with('{'))
+    else {
         return json_error_response(
             StatusCode::BAD_REQUEST,
             ErrorCode::InvalidArgument,
@@ -270,4 +274,86 @@ pub(crate) async fn handle_overview(
     }
 
     (StatusCode::OK, [(CONTENT_TYPE, "application/json")], bytes).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DaemonConfig, RunningDaemon, change_credential, handle_shutdown};
+    use mnemosyne_platform::{CredentialPolicy, ensure_private_dir};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn in_flight_overview_excludes_rotation_and_discards_snapshot_on_shutdown() {
+        let root = std::env::temp_dir().join(format!("overview-race-{}", Uuid::new_v4()));
+        ensure_private_dir(&root).unwrap();
+        let daemon = RunningDaemon::start(DaemonConfig {
+            data_dir: Some(root.join("data")),
+            runtime_dir: Some(root.join("runtime")),
+            credential_policy: CredentialPolicy::ProtectedFileOnly,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        {
+            let state = daemon.state.clone();
+            let generation = AuthenticatedGeneration(daemon.endpoint().credential_generation);
+            let request = OverviewRequest {
+                version: OVERVIEW_VERSION,
+                request_id: Uuid::new_v4(),
+                expected_instance: state.instance_id,
+                expected_generation: generation.0.try_into().unwrap(),
+                project_id: Uuid::new_v4(),
+                workspace_id: Uuid::new_v4(),
+                principal_id: Uuid::new_v4(),
+                workspace_proof: "a".repeat(64),
+            };
+            let body = Bytes::from(serde_json::to_vec(&request).unwrap());
+            let query =
+                || handle_overview(State(state.clone()), Extension(generation), body.clone());
+            assert_eq!(query().await.status(), StatusCode::OK);
+
+            // Park the real SQLite worker before polling the handler through admission.
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let storage = state.storage_handle.clone();
+            let blocker = tokio::spawn(async move {
+                storage
+                    .read(move |_| {
+                        entered.send(()).unwrap();
+                        wait.recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                        Ok(())
+                    })
+                    .await
+            });
+            ready.await.unwrap();
+            let mut pending = std::pin::pin!(query());
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("overview returned before storage was released"),
+                () = std::future::ready(()) => {}
+            }
+            assert_eq!(
+                change_credential(state.clone(), generation, false)
+                    .await
+                    .status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                handle_shutdown(State(state.clone()), Extension(generation))
+                    .await
+                    .status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(query().await.status(), StatusCode::CONFLICT);
+            // External shutdown can bypass the management lock. Post-read revalidation must fail.
+            daemon.cancellation_token().cancel();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            assert_eq!(pending.await.status(), StatusCode::FORBIDDEN);
+        }
+        daemon.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

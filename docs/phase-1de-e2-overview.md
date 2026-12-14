@@ -55,3 +55,10 @@
 
 - **本机隔离合成验证**：覆盖协议 DTO 负向矩阵、单 worker `EXPLAIN QUERY PLAN` 索引核验与并发屏障只读零持久变更证明、控制路由安全头/Agent 认证前 `403`/2048 B 请求体上限、`OverviewControl` 受控 provider 边界（含 `os_keyring` 发布锁元数据路径）、CLI 参数与 stdin 超限/停输超时、UTF-8 空格与中文路径、Codex/Antigravity 本地交付与全路径哨兵零回显。
 - **未执行项（`NOT RUN`）**：真实用户数据库、本机真实 OS 钥匙串（Windows Credential Manager / macOS Keychain / Linux Secret Service）实名槽位读写、官方 Codex / Antigravity 客户端加载与审批联动、Linux x86_64 与 macOS ARM64 托管原生 CI 及远端依赖审计（待独立代码审查通过并获负责人授权后按实际 SHA 记录）。
+
+### 2026-12-14 · bad6512 后的审查整改
+
+- 两跳均只接受 HTTP 200。第一跳按固定的 1.4 状态结构核对实例、代次、能力与健康字段，缺少 overview 能力的旧服务仍返回 unsupported。第二跳拒绝省略应显式为 null 的字段、位置数组、已知有效凭据为零却有活动许可、无法由 v13 限额产生的余额组合。CLI 校验结果类型、原因列表与观测是否一致。
+- Windows 隔离合成测试在 SQLite 读任务排队时验证轮换、管理停机和重复查询均返回 409，外部取消后拒绝返回旧快照。受控 HTTP 对端收到第二跳后轮换文件凭据并重新发布端点，客户端丢弃旧响应且不重发。配置观察读取文件后、复核回执前，实际 apply/remove 均被共享锁挡住，绕过锁替换回执时观察降为 unknown。采样结束后的变化仍需重新查询。
+- 本地 PASS。cargo fmt、workspace 与 storage 单包 check、全目标 Clippy 严格检查、workspace 测试 185 项通过。默认跳过的 v12 兼容用例另以 d9c92b5 离线构建的二进制通过 1 项。probe、工具轨迹 3 项、stdio smoke、phase1a_bench 均通过。独立增量复核和本次三平台 CI 尚未执行。
+- 增量复核后补齐两个请求入口的对象限制。按字段顺序构造的合法值数组在修复前触发 CLI 退出 1、HTTP 200，修复后分别返回退出 2（invalid_input）和 HTTP 400（INVALID_ARGUMENT）。两条入口回归均在 Windows 通过。

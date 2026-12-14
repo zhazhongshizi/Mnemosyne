@@ -218,6 +218,8 @@ fn overview_cli_enforces_strict_argv_stdin_bounds_timeouts_and_zero_sentinel_ech
     let bad_stdins: Vec<Vec<u8>> = vec![
         Vec::new(),
         vec![0xff, 0xfe, 0xfd],
+        // Valid field values in declaration order must still require named keys.
+        serde_json::to_vec(&json!([1,d,r,"file",valid_u,valid_u,valid_u,base,valid_u])).unwrap(),
         format!(r#"{{"broken":"{sentinel}""#).into_bytes(),
         format!(
             r#"{{"version":1,"version":1,"data_dir":{d_json},"runtime_dir":{r_json},"backend":"file","expected_instance":"{valid_u}","project_id":"{valid_u}","workspace_id":"{valid_u}","workspace_root":{d_json},"principal_id":"{valid_u}"}}"#

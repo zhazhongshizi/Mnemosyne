@@ -20,13 +20,13 @@ use mnemosyne_platform::{
 };
 use mnemosyne_protocol::{
     CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
-    DaemonStatusPayload, EndpointMetadata, ErrorCode, ErrorEnvelope, ProtocolError,
+    EndpointMetadata, ErrorCode, ErrorEnvelope, ProtocolError,
     identity::WorkspaceLocation,
     overview::{
-        MAX_OVERVIEW_PATH_BYTES, MAX_OVERVIEW_REQUEST_BYTES, MAX_OVERVIEW_RESPONSE_BYTES,
-        OVERVIEW_SCHEMA_VERSION, OVERVIEW_VERSION, OverviewBackend, OverviewFatalReason,
-        OverviewInstanceMatch, OverviewRequest, OverviewResponse, OverviewServerSection,
-        OverviewStorageSection, OverviewStorageState,
+        MAX_OVERVIEW_PATH_BYTES, MAX_OVERVIEW_REQUEST_BYTES, OVERVIEW_SCHEMA_VERSION,
+        OVERVIEW_VERSION, OverviewBackend, OverviewFatalReason, OverviewInstanceMatch,
+        OverviewRequest, OverviewResponse, OverviewServerSection, OverviewStorageSection,
+        OverviewStorageState,
     },
 };
 use tokio::time::Instant;
@@ -455,39 +455,10 @@ impl OverviewControl {
             Err(_) => return Err(OverviewFatalReason::Timeout),
         };
 
-        if !(200..300).contains(&hop1.status) {
+        if hop1.status != 200 {
             return Err(map_error_status(&hop1, false));
         }
-        if hop1.body.len() > MAX_OVERVIEW_RESPONSE_BYTES {
-            return Err(OverviewFatalReason::InvalidResponse);
-        }
-        let status: DaemonStatusPayload =
-            serde_json::from_slice(&hop1.body).map_err(|_| OverviewFatalReason::InvalidResponse)?;
-
-        if status.instance_id != self.inner.original.instance_id
-            || status.http_addr != self.inner.original.http_addr
-            || status.credential_backend != self.inner.original.credential_backend
-            || status.credential_generation != self.inner.original.credential_generation
-            || status.control_protocol_version != self.inner.original.control_protocol_version
-        {
-            return Err(OverviewFatalReason::InvalidResponse);
-        }
-        if status.control_protocol_version != CONTROL_PROTOCOL_VERSION
-            || !status.capabilities.singleton_daemon
-            || !status.capabilities.project_write_permits_v1
-            || !status.capabilities.overview_v1
-        {
-            return Err(OverviewFatalReason::Unsupported);
-        }
-        if !status.storage.integrity_ok
-            || !status.storage.foreign_keys_enabled
-            || !status.storage.journal_mode.eq_ignore_ascii_case("wal")
-        {
-            return Err(OverviewFatalReason::Unhealthy);
-        }
-        if status.storage.schema_version != OVERVIEW_SCHEMA_VERSION {
-            return Err(OverviewFatalReason::Unsupported);
-        }
+        mnemosyne_protocol::overview::validate_overview_status(&hop1.body, &self.inner.original)?;
 
         // Step 3: Re-verify target before dispatching Hop 2.
         self.verify_unchanged_before(deadline).await?;
@@ -538,7 +509,7 @@ impl OverviewControl {
             Err(_) => return Err(OverviewFatalReason::Timeout),
         };
 
-        if !(200..300).contains(&hop2.status) {
+        if hop2.status != 200 {
             return Err(map_error_status(&hop2, true));
         }
         let decoded = OverviewResponse::decode_and_validate(
@@ -732,6 +703,7 @@ mod tests {
         sock.write_all(body).await.unwrap();
     }
 
+    use mnemosyne_protocol::DaemonStatusPayload;
     fn status_payload(ep: &EndpointMetadata, overview_v1: bool) -> Vec<u8> {
         serde_json::to_vec(&DaemonStatusPayload {
             instance_id: ep.instance_id,
@@ -763,6 +735,41 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn strict_status_rejects_malformed_and_contradictory_fields() {
+        let f = TransportFixture::new(OverviewBackend::File).await;
+        let raw = status_payload(&f.endpoint, true);
+        for (path, key, value) in [
+            ("/storage", "extra", serde_json::json!(false)),
+            (
+                "/capabilities",
+                "credential_rotation",
+                serde_json::json!(false),
+            ),
+            ("/capabilities", "extra", serde_json::json!(true)),
+            (
+                "",
+                "instance_id",
+                serde_json::json!(f.instance.simple().to_string()),
+            ),
+            (
+                "",
+                "recovered_stale_instance",
+                serde_json::json!(f.instance),
+            ),
+        ] {
+            let mut wire: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            wire.pointer_mut(path).unwrap()[key] = value;
+            assert_eq!(
+                mnemosyne_protocol::overview::validate_overview_status(
+                    &serde_json::to_vec(&wire).unwrap(),
+                    &f.endpoint
+                ),
+                Err(OverviewFatalReason::InvalidResponse)
+            );
+        }
+    }
+
     fn minimal_facts() -> ServerFacts {
         ServerFacts {
             project: OverviewProjectState::Registered,
@@ -784,6 +791,59 @@ mod tests {
                 OverviewPermitState::NotApplicable,
             )),
         }
+    }
+
+    #[tokio::test]
+    async fn rotation_after_dispatch_discards_an_otherwise_valid_snapshot() {
+        let mut f = TransportFixture::new(OverviewBackend::File).await;
+        let ctrl = OverviewControl::open(
+            &f.data,
+            &f.runtime,
+            &f.workspace,
+            f.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        let request_id = Uuid::new_v4();
+        let server = async {
+            let (mut s1, _) = f.listener.accept().await.unwrap();
+            read_http_request(&mut s1).await;
+            write_http_reply(s1, 200, "", &status_payload(&f.endpoint, true)).await;
+            let (mut s2, _) = f.listener.accept().await.unwrap();
+            assert!(
+                read_http_request(&mut s2)
+                    .await
+                    .starts_with("POST /control/v1/overview ")
+            );
+            let old = OverviewResponse {
+                version: 1,
+                request_id,
+                instance_id: f.instance,
+                credential_generation: f.endpoint.credential_generation,
+                facts: minimal_facts(),
+            };
+            CredentialManager::new(&f.paths, CredentialPolicy::ProtectedFileOnly)
+                .rotate(CredentialBackendKind::ProtectedSecretFile)
+                .unwrap();
+            f.endpoint.credential_generation += 1;
+            f.publication = publish_endpoint_atomic(&f.paths, &f.endpoint).unwrap();
+            write_http_reply(s2, 200, "", &serde_json::to_vec(&old).unwrap()).await;
+        };
+        let client = ctrl.overview(
+            request_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "a".repeat(64),
+            Instant::now() + Duration::from_secs(3),
+        );
+        let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(OverviewFatalReason::TargetChanged));
+        assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

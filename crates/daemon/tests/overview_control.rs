@@ -502,6 +502,20 @@ async fn overview_route_enforces_headers_body_cap_agent_pre_auth_rejection_and_z
     // 6. Strict body validation, version negotiation, and zero sentinel echo.
     let sentinel = "SENTINEL_HTTP_BODY_SECRET_8842";
     for (bad_payload, expected_code) in [
+        (
+            serde_json::to_vec(&json!([
+                OVERVIEW_VERSION,
+                Uuid::new_v4(),
+                instance_id,
+                1,
+                project_id.0,
+                workspace_id.0,
+                principal_id.0,
+                "a".repeat(64)
+            ]))
+            .unwrap(),
+            ErrorCode::InvalidArgument,
+        ),
         (br#"{"version":2}"#.to_vec(), ErrorCode::Unsupported),
         (
             serde_json::to_vec(&json!({
