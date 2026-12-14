@@ -1,0 +1,1106 @@
+use std::{
+    fs,
+    io::ErrorKind,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use bytes::Bytes;
+use http::Method;
+use mnemosyne_platform::{
+    CredentialManager, CredentialPolicy, DataDirLock, ENV_AUTH_TOKEN_VAR, PlatformError,
+    ResolvedPaths, SecretToken,
+    endpoint::publication_is_live,
+    lock::LockObservation,
+    paths::{existing_explicit_paths, observation_paths},
+    read_endpoint_checked, verify_private_dir,
+    workspace::{CanonicalWorkspace, canonical_workspace, managed_key, validate_local_path},
+};
+use mnemosyne_protocol::{
+    CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
+    EndpointMetadata, ErrorCode, ErrorEnvelope, ProtocolError,
+    identity::WorkspaceLocation,
+    overview::{
+        MAX_OVERVIEW_PATH_BYTES, MAX_OVERVIEW_REQUEST_BYTES, OVERVIEW_SCHEMA_VERSION,
+        OVERVIEW_VERSION, OverviewBackend, OverviewFatalReason, OverviewInstanceMatch,
+        OverviewRequest, OverviewResponse, OverviewServerSection, OverviewStorageSection,
+        OverviewStorageState,
+    },
+};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use super::targeted::{target_keys, verify_live_publication};
+use crate::http_client::{
+    LoopbackHttpResponse, LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once,
+};
+
+const MAX_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct OverviewHopParams {
+    request_id: Uuid,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    principal_id: Uuid,
+    workspace_proof: String,
+}
+
+struct OverviewTarget {
+    raw_data_dir: PathBuf,
+    raw_runtime_base: PathBuf,
+    raw_workspace_root: PathBuf,
+    canonical_workspace_root: PathBuf,
+    paths: ResolvedPaths,
+    backend: OverviewBackend,
+    policy: CredentialPolicy,
+    original: EndpointMetadata,
+    keys: [String; 4],
+    workspace_canonical_path: String,
+    workspace_object_key: String,
+    #[cfg(test)]
+    loads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    connects: std::sync::atomic::AtomicUsize,
+}
+
+/// Dedicated read-only targeted transport for `mnemosyne [--json] overview --stdin`.
+/// Exposes only `overview`; provides no mutating control actions and no conversion to `TargetedControl`.
+pub struct OverviewControl {
+    inner: Arc<OverviewTarget>,
+}
+
+fn verify_local_workspace_dir(path: &Path) -> Result<CanonicalWorkspace, OverviewFatalReason> {
+    let text = path.to_str().ok_or(OverviewFatalReason::UnsafeTarget)?;
+    if text.is_empty()
+        || text.len() > MAX_OVERVIEW_PATH_BYTES
+        || text.chars().any(char::is_control)
+        || validate_local_path(path).is_err()
+    {
+        return Err(OverviewFatalReason::UnsafeTarget);
+    }
+    let info = canonical_workspace(&WorkspaceLocation {
+        path: text.to_owned(),
+        wsl: None,
+    })
+    .map_err(|_| OverviewFatalReason::UnsafeTarget)?;
+    let input_key = managed_key(path, true).map_err(|_| OverviewFatalReason::UnsafeTarget)?;
+    if input_key != info.object_key {
+        return Err(OverviewFatalReason::UnsafeTarget);
+    }
+    Ok(info)
+}
+
+fn verify_private_non_git_root(path: &Path) -> Result<(PathBuf, String), OverviewFatalReason> {
+    let info = verify_local_workspace_dir(path)?;
+    let canonical = PathBuf::from(&info.path);
+    verify_private_dir(&canonical).map_err(|_| OverviewFatalReason::UnsafeTarget)?;
+    for ancestor in canonical.ancestors() {
+        let git_entry = ancestor.join(".git");
+        let missing = matches!(
+            fs::symlink_metadata(&git_entry),
+            Err(err) if err.kind() == ErrorKind::NotFound
+        );
+        if !missing {
+            return Err(OverviewFatalReason::UnsafeTarget);
+        }
+    }
+    Ok((canonical, info.object_key))
+}
+
+fn remaining_budget(deadline: Instant) -> Result<Duration, OverviewFatalReason> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(OverviewFatalReason::Timeout)
+}
+
+fn map_upstream_error(err: UpstreamCallError, deadline: Instant) -> OverviewFatalReason {
+    if Instant::now() >= deadline {
+        return OverviewFatalReason::Timeout;
+    }
+    match err {
+        UpstreamCallError::PreConnect(msg) => {
+            if msg.contains("timed out") {
+                OverviewFatalReason::Timeout
+            } else {
+                OverviewFatalReason::Unreachable
+            }
+        }
+        UpstreamCallError::PostSend(msg) => {
+            if msg.contains("timed out") {
+                OverviewFatalReason::Timeout
+            } else {
+                OverviewFatalReason::InvalidResponse
+            }
+        }
+    }
+}
+
+fn map_error_status(
+    resp: &LoopbackHttpResponse,
+    allow_unsupported_400: bool,
+) -> OverviewFatalReason {
+    match resp.status {
+        401 => OverviewFatalReason::AuthenticationFailed,
+        403 => OverviewFatalReason::Forbidden,
+        408 => OverviewFatalReason::Timeout,
+        409 => OverviewFatalReason::Conflict,
+        429 => OverviewFatalReason::Busy,
+        500 => OverviewFatalReason::StorageUnavailable,
+        400 | 501 if allow_unsupported_400 => {
+            if serde_json::from_slice::<ErrorEnvelope>(&resp.body)
+                .is_ok_and(|env| env.code == ErrorCode::Unsupported)
+            {
+                OverviewFatalReason::Unsupported
+            } else {
+                OverviewFatalReason::InvalidResponse
+            }
+        }
+        _ => OverviewFatalReason::InvalidResponse,
+    }
+}
+
+impl OverviewControl {
+    /// Pins `[D, R_base, R_instance, daemon.lock]`, `Root`, and the exact live endpoint publication.
+    /// Fails closed before any credential load if any directory, lock, or publication check fails.
+    pub fn open(
+        data_dir: &Path,
+        runtime_base: &Path,
+        workspace_root: &Path,
+        expected_instance: Uuid,
+        backend: OverviewBackend,
+    ) -> Result<Self, OverviewFatalReason> {
+        if expected_instance.is_nil() {
+            return Err(OverviewFatalReason::UnsafeTarget);
+        }
+        if std::env::var_os(ENV_AUTH_TOKEN_VAR).is_some() {
+            return Err(OverviewFatalReason::EnvironmentOverride);
+        }
+
+        let ws = verify_local_workspace_dir(workspace_root)?;
+        let canonical_ws_root = PathBuf::from(&ws.path);
+        let (canonical_data, data_key) = verify_private_non_git_root(data_dir)?;
+        let (canonical_runtime_base, runtime_base_key) = verify_private_non_git_root(runtime_base)?;
+
+        if canonical_ws_root.starts_with(&canonical_data)
+            || canonical_ws_root.starts_with(&canonical_runtime_base)
+            || canonical_data.starts_with(&canonical_ws_root)
+            || canonical_runtime_base.starts_with(&canonical_ws_root)
+            || ws.object_key == data_key
+            || ws.object_key == runtime_base_key
+            || canonical_data == canonical_runtime_base
+            || canonical_data.starts_with(&canonical_runtime_base)
+            || data_key == runtime_base_key
+        {
+            return Err(OverviewFatalReason::UnsafeTarget);
+        }
+
+        let observed = observation_paths(&canonical_data, &canonical_runtime_base)
+            .map_err(|_| OverviewFatalReason::UnsafeTarget)?;
+        let lock_obs = DataDirLock::observe(&observed.lock_file)
+            .map_err(|_| OverviewFatalReason::UnsafeTarget)?;
+
+        if matches!(
+            fs::symlink_metadata(&observed.runtime_dir),
+            Err(err) if err.kind() == ErrorKind::NotFound
+        ) {
+            return Err(OverviewFatalReason::PublicationUnverified);
+        }
+        let paths = existing_explicit_paths(&canonical_data, &canonical_runtime_base)
+            .map_err(|_| OverviewFatalReason::UnsafeTarget)?;
+
+        let ep = match read_endpoint_checked(&paths) {
+            Ok(ep) => ep,
+            Err(PlatformError::EndpointNotFound(_)) => {
+                return Err(OverviewFatalReason::PublicationUnverified);
+            }
+            Err(PlatformError::Protocol(
+                ProtocolError::IncompatibleEndpointSchema { .. }
+                | ProtocolError::IncompatibleMajorVersion { .. },
+            )) => {
+                return Err(OverviewFatalReason::Unsupported);
+            }
+            Err(_) => return Err(OverviewFatalReason::UnsafeTarget),
+        };
+
+        if ep.control_path != DEFAULT_CONTROL_PATH
+            || ep.mcp_path != DEFAULT_MCP_PATH
+            || ep.credential_generation == 0
+        {
+            return Err(OverviewFatalReason::UnsafeTarget);
+        }
+        if ep.control_protocol_version != CONTROL_PROTOCOL_VERSION
+            || ep.credential_backend == CredentialBackendKind::EnvOverride
+        {
+            return Err(OverviewFatalReason::Unsupported);
+        }
+        if lock_obs != LockObservation::Busy {
+            return Err(OverviewFatalReason::PublicationUnverified);
+        }
+
+        let expected_backend_kind = backend.to_backend_kind();
+        if ep.credential_revoked {
+            if ep.instance_id == expected_instance && ep.credential_backend == expected_backend_kind
+            {
+                return Err(OverviewFatalReason::CredentialUnavailable);
+            }
+            return Err(OverviewFatalReason::PublicationUnverified);
+        }
+
+        if !publication_is_live(&paths, &ep) {
+            return Err(OverviewFatalReason::PublicationUnverified);
+        }
+        if ep.instance_id != expected_instance || ep.credential_backend != expected_backend_kind {
+            return Err(OverviewFatalReason::TargetChanged);
+        }
+
+        let keys = target_keys(&paths).map_err(|_| OverviewFatalReason::UnsafeTarget)?;
+        if keys[0] != data_key || keys[1] != runtime_base_key {
+            return Err(OverviewFatalReason::TargetChanged);
+        }
+        verify_live_publication(&paths, &keys, &ep)
+            .map_err(|_| OverviewFatalReason::PublicationUnverified)?;
+
+        let policy = match backend {
+            OverviewBackend::File => CredentialPolicy::ProtectedFileOnly,
+            OverviewBackend::OsKeyring => CredentialPolicy::OsKeyringOnly,
+        };
+
+        Ok(Self {
+            inner: Arc::new(OverviewTarget {
+                raw_data_dir: data_dir.to_path_buf(),
+                raw_runtime_base: runtime_base.to_path_buf(),
+                raw_workspace_root: workspace_root.to_path_buf(),
+                canonical_workspace_root: canonical_ws_root,
+                paths,
+                backend,
+                policy,
+                original: ep,
+                keys,
+                workspace_canonical_path: ws.path,
+                workspace_object_key: ws.object_key,
+                #[cfg(test)]
+                loads: Default::default(),
+                #[cfg(test)]
+                connects: Default::default(),
+            }),
+        })
+    }
+
+    /// Runs `OverviewControl::open` in an isolated blocking task bounded by `deadline`.
+    pub async fn open_before(
+        data_dir: PathBuf,
+        runtime_base: PathBuf,
+        workspace_root: PathBuf,
+        expected_instance: Uuid,
+        backend: OverviewBackend,
+        deadline: Instant,
+    ) -> Result<Self, OverviewFatalReason> {
+        let _ = remaining_budget(deadline)?;
+        let handle = tokio::task::spawn_blocking(move || {
+            Self::open(
+                &data_dir,
+                &runtime_base,
+                &workspace_root,
+                expected_instance,
+                backend,
+            )
+        });
+        match tokio::time::timeout_at(deadline, handle).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(OverviewFatalReason::RuntimeUnavailable),
+            Err(_) => Err(OverviewFatalReason::Timeout),
+        }
+    }
+
+    pub fn paths(&self) -> &ResolvedPaths {
+        &self.inner.paths
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.inner.canonical_workspace_root
+    }
+
+    pub fn workspace_canonical_path(&self) -> &str {
+        &self.inner.workspace_canonical_path
+    }
+
+    pub fn workspace_object_key(&self) -> &str {
+        &self.inner.workspace_object_key
+    }
+
+    /// Re-verifies all five pinned objects, environment absence, busy data lock, live publication
+    /// lock, and exact full `EndpointMetadata` equality (including `credential_generation`).
+    pub fn verify_unchanged(&self) -> Result<(), OverviewFatalReason> {
+        verify_target_unchanged(&self.inner)
+    }
+
+    pub async fn verify_unchanged_before(
+        &self,
+        deadline: Instant,
+    ) -> Result<(), OverviewFatalReason> {
+        let _ = remaining_budget(deadline)?;
+        let inner = Arc::clone(&self.inner);
+        let handle = tokio::task::spawn_blocking(move || verify_target_unchanged(&inner));
+        match tokio::time::timeout_at(deadline, handle).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(OverviewFatalReason::RuntimeUnavailable),
+            Err(_) => Err(OverviewFatalReason::Timeout),
+        }
+    }
+
+    /// Executes the two-hop read-only overview query against the verified target within `deadline`.
+    pub async fn overview(
+        &self,
+        request_id: Uuid,
+        project_id: Uuid,
+        workspace_id: Uuid,
+        principal_id: Uuid,
+        workspace_proof: String,
+        deadline: Instant,
+    ) -> Result<OverviewServerSection, OverviewFatalReason> {
+        self.overview_with_loader(
+            OverviewHopParams {
+                request_id,
+                project_id,
+                workspace_id,
+                principal_id,
+                workspace_proof,
+            },
+            deadline,
+            |paths, policy, expected_kind| {
+                CredentialManager::new(paths, policy).load(Some(expected_kind))
+            },
+        )
+        .await
+    }
+
+    async fn overview_with_loader<F>(
+        &self,
+        params: OverviewHopParams,
+        deadline: Instant,
+        loader: F,
+    ) -> Result<OverviewServerSection, OverviewFatalReason>
+    where
+        F: FnOnce(
+                &ResolvedPaths,
+                CredentialPolicy,
+                CredentialBackendKind,
+            ) -> Result<(SecretToken, CredentialBackendKind), PlatformError>
+            + Send
+            + 'static,
+    {
+        let OverviewHopParams {
+            request_id,
+            project_id,
+            workspace_id,
+            principal_id,
+            workspace_proof,
+        } = params;
+        let _ = remaining_budget(deadline)?;
+
+        // Step 1: Isolate blocking target re-check + single admin credential load + post-load re-check.
+        let load_target = Arc::clone(&self.inner);
+        let load_handle = tokio::task::spawn_blocking(move || {
+            verify_target_unchanged(&load_target)?;
+            #[cfg(test)]
+            load_target
+                .loads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let expected_kind = load_target.original.credential_backend;
+            let (token, actual_kind) =
+                loader(&load_target.paths, load_target.policy, expected_kind)
+                    .map_err(|_| OverviewFatalReason::CredentialUnavailable)?;
+            if actual_kind != expected_kind {
+                return Err(OverviewFatalReason::CredentialUnavailable);
+            }
+            verify_target_unchanged(&load_target)?;
+            Ok(token)
+        });
+
+        let token = match tokio::time::timeout_at(deadline, load_handle).await {
+            Ok(Ok(Ok(token))) => token,
+            Ok(Ok(Err(reason))) => return Err(reason),
+            Ok(Err(_)) => return Err(OverviewFatalReason::RuntimeUnavailable),
+            Err(_) => return Err(OverviewFatalReason::Timeout),
+        };
+
+        // Step 2: Hop 1 — `GET /control/v1/status` (bounded by remaining total deadline; 0 retries).
+        let rem1 = remaining_budget(deadline)?;
+        let status_path = format!("{}/status", self.inner.original.control_path);
+        #[cfg(test)]
+        self.inner
+            .connects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let hop1_call = send_bound_loopback_http_once(
+            LoopbackRequest {
+                addr: self.inner.original.http_addr,
+                method: Method::GET,
+                path: &status_path,
+                token: &token,
+                mcp_protocol_version: None,
+                body: None,
+                connect_timeout: rem1.min(MAX_CONNECT_TIMEOUT),
+                request_timeout: rem1,
+            },
+            Some(self.inner.original.instance_id),
+        );
+
+        let hop1 = match tokio::time::timeout_at(deadline, hop1_call).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return Err(map_upstream_error(err, deadline)),
+            Err(_) => return Err(OverviewFatalReason::Timeout),
+        };
+
+        if hop1.status != 200 {
+            return Err(map_error_status(&hop1, false));
+        }
+        mnemosyne_protocol::overview::validate_overview_status(&hop1.body, &self.inner.original)?;
+
+        // Step 3: Re-verify target before dispatching Hop 2.
+        self.verify_unchanged_before(deadline).await?;
+
+        // Step 4: Hop 2 — `POST /control/v1/overview` (<= 2048 B request, <= 8192 B response; 0 retries).
+        let expected_generation = NonZeroU64::new(self.inner.original.credential_generation)
+            .ok_or(OverviewFatalReason::UnsafeTarget)?;
+        let overview_req = OverviewRequest {
+            version: OVERVIEW_VERSION,
+            request_id,
+            expected_instance: self.inner.original.instance_id,
+            expected_generation,
+            project_id,
+            workspace_id,
+            principal_id,
+            workspace_proof,
+        };
+        let req_bytes =
+            serde_json::to_vec(&overview_req).map_err(|_| OverviewFatalReason::InvalidResponse)?;
+        if req_bytes.len() > MAX_OVERVIEW_REQUEST_BYTES {
+            return Err(OverviewFatalReason::InvalidResponse);
+        }
+
+        let rem2 = remaining_budget(deadline)?;
+        let overview_path = format!("{}/overview", self.inner.original.control_path);
+        #[cfg(test)]
+        self.inner
+            .connects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let hop2_call = send_bound_loopback_http_once(
+            LoopbackRequest {
+                addr: self.inner.original.http_addr,
+                method: Method::POST,
+                path: &overview_path,
+                token: &token,
+                mcp_protocol_version: None,
+                body: Some(Bytes::from(req_bytes)),
+                connect_timeout: rem2.min(MAX_CONNECT_TIMEOUT),
+                request_timeout: rem2,
+            },
+            Some(self.inner.original.instance_id),
+        );
+
+        let hop2 = match tokio::time::timeout_at(deadline, hop2_call).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return Err(map_upstream_error(err, deadline)),
+            Err(_) => return Err(OverviewFatalReason::Timeout),
+        };
+
+        if hop2.status != 200 {
+            return Err(map_error_status(&hop2, true));
+        }
+        let decoded = OverviewResponse::decode_and_validate(
+            &hop2.body,
+            request_id,
+            self.inner.original.instance_id,
+            self.inner.original.credential_generation,
+        )
+        .map_err(|_| OverviewFatalReason::InvalidResponse)?;
+
+        // Step 5: Re-verify target after receiving Hop 2 response.
+        self.verify_unchanged_before(deadline).await?;
+
+        Ok(OverviewServerSection {
+            instance: OverviewInstanceMatch::Matched,
+            control: CONTROL_PROTOCOL_VERSION.to_owned(),
+            backend: self.inner.backend,
+            storage: OverviewStorageSection {
+                state: OverviewStorageState::Healthy,
+                schema: OVERVIEW_SCHEMA_VERSION,
+                integrity: true,
+                foreign_keys: true,
+                wal: true,
+            },
+            facts: decoded.facts,
+        })
+    }
+}
+
+fn verify_target_unchanged(target: &OverviewTarget) -> Result<(), OverviewFatalReason> {
+    if std::env::var_os(ENV_AUTH_TOKEN_VAR).is_some() {
+        return Err(OverviewFatalReason::EnvironmentOverride);
+    }
+    if managed_key(&target.raw_data_dir, true).ok().as_deref() != Some(&target.keys[0])
+        || managed_key(&target.raw_runtime_base, true).ok().as_deref() != Some(&target.keys[1])
+        || managed_key(&target.raw_workspace_root, true)
+            .ok()
+            .as_deref()
+            != Some(&target.workspace_object_key)
+        || managed_key(&target.canonical_workspace_root, true)
+            .ok()
+            .as_deref()
+            != Some(&target.workspace_object_key)
+    {
+        return Err(OverviewFatalReason::TargetChanged);
+    }
+    let ws = verify_local_workspace_dir(&target.raw_workspace_root)
+        .map_err(|_| OverviewFatalReason::TargetChanged)?;
+    if ws.path != target.workspace_canonical_path || ws.object_key != target.workspace_object_key {
+        return Err(OverviewFatalReason::TargetChanged);
+    }
+    verify_live_publication(&target.paths, &target.keys, &target.original)
+        .map_err(|_| OverviewFatalReason::TargetChanged)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use mnemosyne_platform::{
+        endpoint::publish_endpoint_atomic, ensure_private_dir, resolve_and_prepare_paths,
+        write_endpoint_atomic,
+    };
+    use mnemosyne_protocol::{
+        ENDPOINT_SCHEMA_VERSION, PhaseCapabilities, StorageHealthSummary,
+        overview::{
+            OverviewClockState, OverviewCountState, OverviewCredentials, OverviewGrantState,
+            OverviewOtherGrants, OverviewPermit, OverviewPermitState, OverviewProjectState,
+            OverviewProtectionState, OverviewSubjectState, OverviewWorkspaceState, ServerFacts,
+        },
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct TransportFixture {
+        _scratch: Scratch,
+        data: PathBuf,
+        runtime: PathBuf,
+        workspace: PathBuf,
+        paths: ResolvedPaths,
+        instance: Uuid,
+        listener: TcpListener,
+        endpoint: EndpointMetadata,
+        publication: Option<fs::File>,
+        _lock: DataDirLock,
+        token: SecretToken,
+    }
+
+    impl TransportFixture {
+        async fn new(backend: OverviewBackend) -> Self {
+            let scratch =
+                Scratch(std::env::temp_dir().join(format!("mnem-ov-ctrl-{}", Uuid::new_v4())));
+            ensure_private_dir(&scratch.0).unwrap();
+            let root = fs::canonicalize(&scratch.0).unwrap();
+            let data = root.join("data");
+            let runtime = root.join("runtime");
+            let workspace = root.join("workspace");
+            ensure_private_dir(&data).unwrap();
+            ensure_private_dir(&runtime).unwrap();
+            fs::create_dir(&workspace).unwrap();
+
+            let paths = resolve_and_prepare_paths(Some(&data), Some(&runtime)).unwrap();
+            let instance = Uuid::new_v4();
+            let lock = DataDirLock::try_acquire(&paths.lock_file, instance).unwrap();
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+
+            let token = if backend == OverviewBackend::File {
+                CredentialManager::new(&paths, CredentialPolicy::ProtectedFileOnly)
+                    .initialize_or_rotate(true)
+                    .unwrap()
+                    .0
+            } else {
+                SecretToken::generate().unwrap()
+            };
+
+            let endpoint = EndpointMetadata {
+                schema_version: ENDPOINT_SCHEMA_VERSION,
+                control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
+                instance_id: instance,
+                data_dir_id: paths.data_dir_id.clone(),
+                pid: std::process::id(),
+                http_addr: listener.local_addr().unwrap(),
+                mcp_path: DEFAULT_MCP_PATH.to_owned(),
+                control_path: DEFAULT_CONTROL_PATH.to_owned(),
+                started_at_unix_ms: 100,
+                credential_backend: backend.to_backend_kind(),
+                credential_generation: 1,
+                credential_revoked: false,
+            };
+            let publication = publish_endpoint_atomic(&paths, &endpoint).unwrap();
+            assert!(publication.is_some());
+
+            Self {
+                _scratch: scratch,
+                data,
+                runtime,
+                workspace,
+                paths,
+                instance,
+                listener,
+                endpoint,
+                publication,
+                _lock: lock,
+                token,
+            }
+        }
+    }
+
+    async fn read_http_request(sock: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        loop {
+            buf.push(sock.read_u8().await.unwrap());
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_end = pos + 4;
+                let headers = std::str::from_utf8(&buf[..header_end]).unwrap().to_owned();
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    buf.push(sock.read_u8().await.unwrap());
+                }
+                return String::from_utf8(buf).unwrap();
+            }
+        }
+    }
+
+    async fn write_http_reply(mut sock: TcpStream, status: u16, headers: &str, body: &[u8]) {
+        let head = format!(
+            "HTTP/1.1 {status} Test\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.write_all(body).await.unwrap();
+    }
+
+    use mnemosyne_protocol::DaemonStatusPayload;
+    fn status_payload(ep: &EndpointMetadata, overview_v1: bool) -> Vec<u8> {
+        serde_json::to_vec(&DaemonStatusPayload {
+            instance_id: ep.instance_id,
+            control_protocol_version: ep.control_protocol_version.clone(),
+            http_addr: ep.http_addr,
+            credential_backend: ep.credential_backend,
+            credential_generation: ep.credential_generation,
+            recovered_stale_instance: None,
+            rejected_connections: 0,
+            storage: StorageHealthSummary {
+                sqlite_version: "3.54.1".into(),
+                journal_mode: "wal".into(),
+                foreign_keys_enabled: true,
+                integrity_ok: true,
+                schema_version: 13,
+            },
+            capabilities: PhaseCapabilities {
+                overview_v1,
+                project_write_permits_v1: true,
+                singleton_daemon: true,
+                streamable_http_mcp: true,
+                stdio_bridge: true,
+                credential_rotation: true,
+                project_memory_crud: false,
+                memory_transactions: true,
+                clock_recovery_write_generation: true,
+            },
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn strict_status_rejects_malformed_and_contradictory_fields() {
+        let f = TransportFixture::new(OverviewBackend::File).await;
+        let raw = status_payload(&f.endpoint, true);
+        for (path, key, value) in [
+            ("/storage", "extra", serde_json::json!(false)),
+            (
+                "/capabilities",
+                "credential_rotation",
+                serde_json::json!(false),
+            ),
+            ("/capabilities", "extra", serde_json::json!(true)),
+            (
+                "",
+                "instance_id",
+                serde_json::json!(f.instance.simple().to_string()),
+            ),
+            (
+                "",
+                "recovered_stale_instance",
+                serde_json::json!(f.instance),
+            ),
+        ] {
+            let mut wire: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            wire.pointer_mut(path).unwrap()[key] = value;
+            assert_eq!(
+                mnemosyne_protocol::overview::validate_overview_status(
+                    &serde_json::to_vec(&wire).unwrap(),
+                    &f.endpoint
+                ),
+                Err(OverviewFatalReason::InvalidResponse)
+            );
+        }
+    }
+
+    fn minimal_facts() -> ServerFacts {
+        ServerFacts {
+            project: OverviewProjectState::Registered,
+            workspace: OverviewWorkspaceState::Matched,
+            subject: OverviewSubjectState::Agent,
+            grant: OverviewGrantState::Read,
+            other_grants: OverviewOtherGrants::No,
+            credentials: Some(OverviewCredentials {
+                state: OverviewCountState::Known,
+                active: Some(1),
+                expired: Some(0),
+                revoked: Some(0),
+                undetermined: Some(0),
+                pending: Some(0),
+            }),
+            protection: OverviewProtectionState::Disabled,
+            clock: OverviewClockState::Available,
+            permit: Some(OverviewPermit::state_only(
+                OverviewPermitState::NotApplicable,
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_after_dispatch_discards_an_otherwise_valid_snapshot() {
+        let mut f = TransportFixture::new(OverviewBackend::File).await;
+        let ctrl = OverviewControl::open(
+            &f.data,
+            &f.runtime,
+            &f.workspace,
+            f.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        let request_id = Uuid::new_v4();
+        let server = async {
+            let (mut s1, _) = f.listener.accept().await.unwrap();
+            read_http_request(&mut s1).await;
+            write_http_reply(s1, 200, "", &status_payload(&f.endpoint, true)).await;
+            let (mut s2, _) = f.listener.accept().await.unwrap();
+            assert!(
+                read_http_request(&mut s2)
+                    .await
+                    .starts_with("POST /control/v1/overview ")
+            );
+            let old = OverviewResponse {
+                version: 1,
+                request_id,
+                instance_id: f.instance,
+                credential_generation: f.endpoint.credential_generation,
+                facts: minimal_facts(),
+            };
+            CredentialManager::new(&f.paths, CredentialPolicy::ProtectedFileOnly)
+                .rotate(CredentialBackendKind::ProtectedSecretFile)
+                .unwrap();
+            f.endpoint.credential_generation += 1;
+            f.publication = publish_endpoint_atomic(&f.paths, &f.endpoint).unwrap();
+            write_http_reply(s2, 200, "", &serde_json::to_vec(&old).unwrap()).await;
+        };
+        let client = ctrl.overview(
+            request_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "a".repeat(64),
+            Instant::now() + Duration::from_secs(3),
+        );
+        let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(OverviewFatalReason::TargetChanged));
+        assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn controlled_os_keyring_and_file_two_hop_succeed_while_targeted_control_rejects_keyring()
+    {
+        for backend in [OverviewBackend::File, OverviewBackend::OsKeyring] {
+            let f = TransportFixture::new(backend).await;
+            if backend == OverviewBackend::OsKeyring {
+                // E.1 TargetedControl must continue rejecting os-keyring endpoints before loading/connecting!
+                let legacy = super::super::TargetedControl::new(
+                    f.paths.clone(),
+                    f.instance,
+                    f.endpoint.clone(),
+                )
+                .unwrap();
+                assert!(legacy.status().await.is_err());
+            }
+
+            let ctrl =
+                OverviewControl::open(&f.data, &f.runtime, &f.workspace, f.instance, backend)
+                    .unwrap();
+
+            let req_id = Uuid::new_v4();
+            let proj = Uuid::new_v4();
+            let ws = Uuid::new_v4();
+            let subj = Uuid::new_v4();
+            let proof = "a".repeat(64);
+            let ep = f.endpoint.clone();
+            let tok = f.token.clone();
+
+            let server = async {
+                let (mut s1, _) = f.listener.accept().await.unwrap();
+                let raw1 = read_http_request(&mut s1).await;
+                assert!(raw1.starts_with("GET /control/v1/status HTTP/1.1\r\n"));
+                assert!(
+                    raw1.to_ascii_lowercase()
+                        .contains(&format!("x-mnemosyne-instance: {}", ep.instance_id))
+                );
+                write_http_reply(s1, 200, "", &status_payload(&ep, true)).await;
+
+                let (mut s2, _) = f.listener.accept().await.unwrap();
+                let raw2 = read_http_request(&mut s2).await;
+                assert!(raw2.starts_with("POST /control/v1/overview HTTP/1.1\r\n"));
+                let resp = OverviewResponse {
+                    version: 1,
+                    request_id: req_id,
+                    instance_id: ep.instance_id,
+                    credential_generation: ep.credential_generation,
+                    facts: minimal_facts(),
+                };
+                write_http_reply(s2, 200, "", &serde_json::to_vec(&resp).unwrap()).await;
+            };
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let client = ctrl.overview_with_loader(
+                OverviewHopParams {
+                    request_id: req_id,
+                    project_id: proj,
+                    workspace_id: ws,
+                    principal_id: subj,
+                    workspace_proof: proof,
+                },
+                deadline,
+                move |paths, policy, kind| {
+                    if backend == OverviewBackend::File {
+                        CredentialManager::new(paths, policy).load(Some(kind))
+                    } else {
+                        Ok((tok, CredentialBackendKind::OsKeyring))
+                    }
+                },
+            );
+            let ((), section) = tokio::join!(server, client);
+            let section = section.unwrap();
+            assert_eq!(section.backend, backend);
+            assert_eq!(ctrl.inner.loads.load(Ordering::Relaxed), 1);
+            assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn preload_failures_never_load_or_connect_and_marked_401_or_old_daemon_never_send_hop2() {
+        // 1. Missing publication lock -> PublicationUnverified, 0 loads, 0 connects
+        let mut f = TransportFixture::new(OverviewBackend::OsKeyring).await;
+        drop(f.publication.take());
+        write_endpoint_atomic(&f.paths, &f.endpoint).unwrap();
+        assert_eq!(
+            OverviewControl::open(
+                &f.data,
+                &f.runtime,
+                &f.workspace,
+                f.instance,
+                OverviewBackend::OsKeyring
+            )
+            .err(),
+            Some(OverviewFatalReason::PublicationUnverified)
+        );
+
+        // 2. Backend mismatch and wrong UUID -> TargetChanged before load
+        let f2 = TransportFixture::new(OverviewBackend::File).await;
+        assert_eq!(
+            OverviewControl::open(
+                &f2.data,
+                &f2.runtime,
+                &f2.workspace,
+                f2.instance,
+                OverviewBackend::OsKeyring
+            )
+            .err(),
+            Some(OverviewFatalReason::TargetChanged)
+        );
+        assert_eq!(
+            OverviewControl::open(
+                &f2.data,
+                &f2.runtime,
+                &f2.workspace,
+                Uuid::new_v4(),
+                OverviewBackend::File
+            )
+            .err(),
+            Some(OverviewFatalReason::TargetChanged)
+        );
+
+        // 3. Marked 401 on Hop 1 must NOT reload or retry (loads=1, connects=1)
+        let ctrl = OverviewControl::open(
+            &f2.data,
+            &f2.runtime,
+            &f2.workspace,
+            f2.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        let id = f2.instance;
+        let server_401 = async {
+            let (mut s1, _) = f2.listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            let marker = format!("x-mnemosyne-instance: {id}\r\n");
+            write_http_reply(s1, 401, &marker, b"{}").await;
+        };
+        let ((), res_401) = tokio::join!(
+            server_401,
+            ctrl.overview(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "b".repeat(64),
+                Instant::now() + Duration::from_secs(2),
+            )
+        );
+        assert_eq!(res_401, Err(OverviewFatalReason::AuthenticationFailed));
+        assert_eq!(ctrl.inner.loads.load(Ordering::Relaxed), 1);
+        assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 1);
+
+        // 4. Old daemon without `overview_v1` returns Unsupported and never sends Hop 2 (connects=1)
+        let f3 = TransportFixture::new(OverviewBackend::File).await;
+        let ctrl3 = OverviewControl::open(
+            &f3.data,
+            &f3.runtime,
+            &f3.workspace,
+            f3.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        let ep3 = f3.endpoint.clone();
+        let server_old = async {
+            let (mut s1, _) = f3.listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            write_http_reply(s1, 200, "", &status_payload(&ep3, false)).await;
+        };
+        let ((), res_old) = tokio::join!(
+            server_old,
+            ctrl3.overview(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "c".repeat(64),
+                Instant::now() + Duration::from_secs(2),
+            )
+        );
+        assert_eq!(res_old, Err(OverviewFatalReason::Unsupported));
+        assert_eq!(ctrl3.inner.connects.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn timed_out_blocking_loader_never_dispatches_network_and_midflight_rotation_aborts() {
+        // 1. Slow blocking loader exceeding deadline must never connect (connects == 0)!
+        let f = TransportFixture::new(OverviewBackend::OsKeyring).await;
+        let ctrl = OverviewControl::open(
+            &f.data,
+            &f.runtime,
+            &f.workspace,
+            f.instance,
+            OverviewBackend::OsKeyring,
+        )
+        .unwrap();
+        let tok = f.token.clone();
+        let res = ctrl
+            .overview_with_loader(
+                OverviewHopParams {
+                    request_id: Uuid::new_v4(),
+                    project_id: Uuid::new_v4(),
+                    workspace_id: Uuid::new_v4(),
+                    principal_id: Uuid::new_v4(),
+                    workspace_proof: "d".repeat(64),
+                },
+                Instant::now() + Duration::from_millis(40),
+                move |_, _, _| {
+                    std::thread::sleep(Duration::from_millis(150));
+                    Ok((tok, CredentialBackendKind::OsKeyring))
+                },
+            )
+            .await;
+        assert_eq!(res, Err(OverviewFatalReason::Timeout));
+        std::thread::sleep(Duration::from_millis(160));
+        assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), f.listener.accept())
+                .await
+                .is_err()
+        );
+
+        // 2. Credential generation advancing during loader aborts before connect (connects == 0)!
+        let mut f2 = TransportFixture::new(OverviewBackend::File).await;
+        let ctrl2 = OverviewControl::open(
+            &f2.data,
+            &f2.runtime,
+            &f2.workspace,
+            f2.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        let paths2 = f2.paths.clone();
+        let mut rotated_ep = f2.endpoint.clone();
+        rotated_ep.credential_generation = 2;
+        let holder = Arc::new(std::sync::Mutex::new(f2.publication.take()));
+        let holder_clone = Arc::clone(&holder);
+        let res2 = ctrl2
+            .overview_with_loader(
+                OverviewHopParams {
+                    request_id: Uuid::new_v4(),
+                    project_id: Uuid::new_v4(),
+                    workspace_id: Uuid::new_v4(),
+                    principal_id: Uuid::new_v4(),
+                    workspace_proof: "e".repeat(64),
+                },
+                Instant::now() + Duration::from_secs(2),
+                move |paths, policy, kind| {
+                    let loaded = CredentialManager::new(paths, policy).load(Some(kind))?;
+                    let next_guard = publish_endpoint_atomic(&paths2, &rotated_ep).unwrap();
+                    *holder_clone.lock().unwrap() = next_guard;
+                    Ok(loaded)
+                },
+            )
+            .await;
+        assert_eq!(res2, Err(OverviewFatalReason::TargetChanged));
+        assert_eq!(ctrl2.inner.loads.load(Ordering::Relaxed), 1);
+        assert_eq!(ctrl2.inner.connects.load(Ordering::Relaxed), 0);
+    }
+}

@@ -163,3 +163,13 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 | Antigravity App 2.40.0.0 | D3 `mnem-w` 恢复样例、计算并提交两笔 | D2 `mnem-r` 恢复规则、阻塞及下一步 | Request Review、Turbo 关闭，人工拒绝一次搜索。两轮桥自行退出，插件均零手工复制 |
 
 两端均以 `project_list` 发现唯一授权项目。同身份独立 stdio 验证对照访问和写权限检查返回 403。此轮未覆盖同目录热切换、其他平台官方客户端、agy CLI/ACP、真实库迁移、开放真实写入、异常断电或实际受管恢复。
+
+## Phase 1D/1E E.2 · 集中只读状态（合成验证）
+
+[集中只读状态合同记录](phase-1de-e2-overview.md)。基线 `6cd4cb88476602511fc20abf8ee1a597baed6296`，保持控制协议 `1.4`（新增可选能力位 `overview_v1` 与专用管理只读路由 `POST /control/v1/overview`）、端点 `v2`（非撤销 `os-keyring` 发布沿用排他发布锁）及 SQLite `v13`。
+
+| 环境 / 范围 | 验证状态与证据边界 |
+|---|---|
+| Windows x86_64 本机隔离合成（`file` 端到端 + `os_keyring` 受控 provider 边界） | `PASS`（仅合成数据与测试凭据）。验证 `mnemosyne [--json] overview --stdin` 参数与 32 KiB/1s stdin 约束、5s 总时限、普通 Agent bearer 认证前 `403`（持久时钟零推进）、`min(max_request_body_bytes, 2048)` 请求体限制、`LIMIT 33` 索引有界凭据统计、单 worker `DEFERRED` 只读事务零持久变更、Codex 单文件与 Antigravity 双文件/仓外导出只读观察及全路径哨兵零回显；E.1 `file`-only 命令限制保持不变 |
+| 本机真实 OS 钥匙串（Windows Credential Manager / macOS Keychain / Linux Secret Service）、真实数据库、官方 Codex / Antigravity 客户端加载与桥存活探测 | `NOT RUN` / 设计性 `unknown`（严禁将受控 provider 或配置布局匹配外推为真实钥匙串可用、客户端已加载、工具已启用或旧桥已退出） |
+| Linux x86_64、macOS ARM64 托管原生 CI 与远端依赖审计（针对 E.2 变更集） | `NOT RUN`（待独立代码审查与负责人授权后按实际运行 SHA 记录） |

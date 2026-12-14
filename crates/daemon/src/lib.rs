@@ -6,6 +6,7 @@
 pub mod error;
 mod identity;
 pub mod mcp_server;
+mod overview;
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -64,6 +65,8 @@ use uuid::Uuid;
 pub use error::DaemonError;
 use mcp_server::DaemonMcpHandler;
 use mnemosyne_protocol::identity::PrincipalId;
+
+const OVERVIEW_CONTROL_PATH: &str = "/control/v1/overview";
 
 /// Configuration for starting a Mnemosyne local Daemon instance.
 #[derive(Debug, Clone)]
@@ -173,6 +176,7 @@ impl SharedDaemonState {
                 schema_version: health.user_version,
             },
             capabilities: PhaseCapabilities {
+                overview_v1: true,
                 project_write_permits_v1: true,
                 singleton_daemon: true,
                 streamable_http_mcp: true,
@@ -268,8 +272,11 @@ async fn security_guard(
         );
     }
 
+    let is_overview = request.uri().path() == OVERVIEW_CONTROL_PATH;
+
     let mut instance_headers = request.headers().get_all(DAEMON_INSTANCE_HEADER).iter();
-    if let Some(target) = instance_headers.next()
+    let first_instance_header = instance_headers.next();
+    if let Some(target) = first_instance_header
         && (target != state.instance_header || instance_headers.next().is_some())
     {
         return json_error_response(
@@ -278,6 +285,7 @@ async fn security_guard(
             "daemon instance changed",
         );
     }
+    let has_instance_header = first_instance_header.is_some();
 
     let mut auth_headers = request.headers().get_all(AUTHORIZATION).iter();
     let Some(supplied) = auth_headers
@@ -291,6 +299,13 @@ async fn security_guard(
         let Some(verifier) = SecretToken::agent_verifier_from_header(supplied.as_bytes()) else {
             return authentication_rejected(&state);
         };
+        if is_overview {
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                ErrorCode::Forbidden,
+                "instance administration requires an administrator",
+            );
+        }
         Some(verifier)
     } else {
         None
@@ -304,6 +319,23 @@ async fn security_guard(
             "daemon in-flight request limit reached",
         );
     };
+
+    if is_overview {
+        if request.method() != Method::POST {
+            return json_error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                ErrorCode::InvalidArgument,
+                "only POST is permitted on /control/v1/overview",
+            );
+        }
+        if request.uri().query().is_some() || !has_instance_header {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidArgument,
+                "invalid overview request headers or URI",
+            );
+        }
+    }
 
     let agent = if let Some(verifier) = verifier {
         match state
@@ -343,8 +375,15 @@ async fn security_guard(
 
     // Consume every authenticated body before dispatch, including control
     // routes whose handlers do not deserialize one.
+    let body_limit = if is_overview {
+        state
+            .max_request_body_bytes
+            .min(mnemosyne_protocol::overview::MAX_OVERVIEW_REQUEST_BYTES)
+    } else {
+        state.max_request_body_bytes
+    };
     let mut read = Request::new(std::mem::replace(request.body_mut(), Body::empty()));
-    DefaultBodyLimit::max(state.max_request_body_bytes).apply(&mut read);
+    DefaultBodyLimit::max(body_limit).apply(&mut read);
     let body =
         match tokio::time::timeout(state.body_read_timeout, Bytes::from_request(read, &())).await {
             Ok(Ok(body)) => body,
@@ -744,6 +783,7 @@ impl RunningDaemon {
                 &format!("{DEFAULT_CONTROL_PATH}/identity"),
                 post(identity::admin_identity),
             )
+            .route(OVERVIEW_CONTROL_PATH, post(overview::handle_overview))
             .route(
                 &format!("{DEFAULT_CONTROL_PATH}/status"),
                 get(handle_status),

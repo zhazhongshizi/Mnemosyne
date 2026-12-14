@@ -25,30 +25,11 @@ fn only(dir: &Path, allowed: &[&str]) -> Result<(), PlatformError> {
     Ok(())
 }
 
-// Unix private opens already check the link count. On Windows check the
-// opened object, including links outside the enumerated directory.
-#[cfg(windows)]
-fn single_link(file: &fs::File) -> Result<(), PlatformError> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the file remains open and info is a writable output structure.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-        || info.nNumberOfLinks != 1
-    {
-        return Err(denied());
-    }
-    Ok(())
-}
-
 // Mirror workspace_config::install::destination's on-disk format. This is
 // structural validation only: a binding is never evidence of authorization.
 fn binding_digest(path: &Path) -> Result<String, PlatformError> {
     let file = crate::fs_sec::private_reader(path)?;
-    #[cfg(windows)]
-    single_link(&file)?;
+    crate::fs_sec::verify_single_link(&file, path).map_err(|_| denied())?;
     let mut bytes = Vec::new();
     file.take(257)
         .read_to_end(&mut bytes)
@@ -79,8 +60,7 @@ fn restart_metadata(dir: &Path, keys: &mut Vec<String>) -> Result<(), PlatformEr
             "workspace-config.lock" => {
                 let file = open_private_lock(&entry.path(), false)?;
                 file.try_lock().map_err(|_| denied())?;
-                #[cfg(windows)]
-                single_link(&file)?;
+                crate::fs_sec::verify_single_link(&file, &entry.path()).map_err(|_| denied())?;
                 if file.metadata().map_err(|_| denied())?.len() != 0 {
                     return Err(denied());
                 }
