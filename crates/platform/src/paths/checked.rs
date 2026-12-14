@@ -25,6 +25,96 @@ fn only(dir: &Path, allowed: &[&str]) -> Result<(), PlatformError> {
     Ok(())
 }
 
+// Unix private opens already check the link count. On Windows check the
+// opened object, including links outside the enumerated directory.
+#[cfg(windows)]
+fn single_link(file: &fs::File) -> Result<(), PlatformError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file remains open and info is a writable output structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+// Mirror workspace_config::install::destination's on-disk format. This is
+// structural validation only: a binding is never evidence of authorization.
+fn binding_digest(path: &Path) -> Result<String, PlatformError> {
+    let file = crate::fs_sec::private_reader(path)?;
+    #[cfg(windows)]
+    single_link(&file)?;
+    let mut bytes = Vec::new();
+    file.take(257)
+        .read_to_end(&mut bytes)
+        .map_err(|_| denied())?;
+    if bytes.len() > 256 {
+        return Err(denied());
+    }
+    let (project, client, role): (Uuid, &str, &str) =
+        serde_json::from_slice(&bytes).map_err(|_| denied())?;
+    if project.is_nil()
+        || !matches!(client, "codex" | "antigravity")
+        || !matches!(role, "read" | "write")
+        || serde_json::to_vec(&(project, client, role)).map_err(|_| denied())? != bytes
+    {
+        return Err(denied());
+    }
+    Ok(digest_hex(&Sha256::digest(&bytes)))
+}
+
+fn restart_metadata(dir: &Path, keys: &mut Vec<String>) -> Result<(), PlatformError> {
+    let mut lock = None;
+    let mut bindings = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|_| denied())? {
+        let entry = entry.map_err(|_| denied())?;
+        let name = entry.file_name().into_string().map_err(|_| denied())?;
+        match name.as_str() {
+            "daemon.lock" | "mnemosyne.db" | "agent-credentials" => continue,
+            "workspace-config.lock" => {
+                let file = open_private_lock(&entry.path(), false)?;
+                file.try_lock().map_err(|_| denied())?;
+                #[cfg(windows)]
+                single_link(&file)?;
+                if file.metadata().map_err(|_| denied())?.len() != 0 {
+                    return Err(denied());
+                }
+                keys.push(format!("config:{}", managed_key(&entry.path(), false)?));
+                lock = Some(file);
+            }
+            _ => {
+                let hash = name
+                    .strip_prefix("workspace-role-")
+                    .and_then(|s| s.strip_suffix(".json"))
+                    .ok_or_else(denied)?;
+                if hash.len() != 64 || !hash.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')) {
+                    return Err(denied());
+                }
+                bindings.push(name);
+            }
+        }
+    }
+    if !bindings.is_empty() && lock.is_none() {
+        return Err(denied());
+    }
+    bindings.sort_unstable();
+    for name in bindings {
+        let path = dir.join(&name);
+        let key = managed_key(&path, false)?;
+        let digest = binding_digest(&path)?;
+        if managed_key(&path, false)? != key {
+            return Err(denied());
+        }
+        keys.push(format!("{name}:{key}:{digest}"));
+    }
+    Ok(())
+}
+
 fn snapshot(
     data: &Path,
     base: &Path,
@@ -51,10 +141,7 @@ fn snapshot(
             return Err(denied());
         }
         verify_private_dir(&p.runtime_dir)?;
-        only(
-            &p.data_dir,
-            &["daemon.lock", "mnemosyne.db", "agent-credentials"],
-        )?;
+        restart_metadata(&p.data_dir, &mut keys)?;
         only(&p.runtime_dir, &["shutdown.json", "auth.token"])?;
         keys.extend([
             managed_key(&p.runtime_dir, true)?,

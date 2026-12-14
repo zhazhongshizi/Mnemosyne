@@ -327,3 +327,291 @@ fn checked_restart_rejects_stale_receipts_and_managed_images() {
     // Previous clean receipt alone cannot authorize another launch.
     assert!(checked::preflight(&d, &r, Some(a)).is_err());
 }
+
+#[tokio::test]
+async fn checked_restart_after_workspace_removal() {
+    for (client, rule) in [
+        ("codex", "/.codex/config.toml"),
+        ("antigravity", "/.agents/plugins/mnem-w/"),
+    ] {
+        let tmp = TempDirGuard::new("writer");
+        let base = tmp.0.canonicalize().unwrap();
+        let data = base.join("data");
+        let root = base.join("registered");
+        fs::create_dir(&root).unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(root.join(".git/info/exclude"), format!("{rule}\n")).unwrap();
+        let runtime = base.join("runtime");
+        ensure_private_dir(&data).unwrap();
+        ensure_private_dir(&runtime).unwrap();
+        let run = |args: &[&str]| run_cli_args(&data, Some(&runtime), None, args);
+        let start = run(&["start", "--checked", "--init-empty"]).1;
+        let a_id = start["instance_id"].as_str().unwrap();
+        assert_eq!(
+            run(&["status", "--summary", "--expect-instance", a_id]).0,
+            0
+        );
+        let admin = |args: &[&str], input: Option<&[u8]>| {
+            let mut cmd = vec!["--runtime-dir", runtime.to_str().unwrap()];
+            cmd.extend(args);
+            write_guard::identity(&data, &cmd, input)
+        };
+        let id = |args: &[&str]| admin(args, None);
+        let p = id(&["create-project", "protected"]);
+        let project = p["project_id"].as_str().unwrap();
+        let w = id(&["register-workspace", project, root.to_str().unwrap()]);
+        let ws = w["workspace_id"].as_str().unwrap();
+        let a = id(&["create-agent"]);
+        let principal = a["principal_id"].as_str().unwrap();
+        id(&["grant", principal, project, "write"]);
+        id(&["enable-project-write-protection", project, "--confirm"]);
+        let status = || {
+            id(&[
+                "project-write-protection-status",
+                project,
+                "--principal-id",
+                principal,
+            ])
+        };
+        let s = status();
+        let issue = || {
+            id(&["issue-credential", principal, "--ttl-seconds", "600"])["credential_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let c = issue();
+        let permit = json!({"project_id":project,"principal_id":principal,"credential_id":c,
+        "issue_request_id":Uuid::new_v4(),"expected_auth_version":s["grant"]["auth_version"],
+        "expected_write_generation":s["write_generation"],"ttl_ms":720000,
+        "run_deadline_ms":s["last_accepted_ms"].as_i64().unwrap()+720000,
+        "max_writes":2,"max_bytes_per_write":8192,"max_total_bytes":12288,
+        "operations":[{"operation":"memory_write","max_writes":1},{"operation":"session_checkpoint","max_writes":1}]});
+        let issued = admin(
+            &["issue-project-write-permit"],
+            Some(permit.to_string().as_bytes()),
+        );
+
+        let config = |action: &str| {
+            run(&[
+                "workspace-config",
+                action,
+                "--root",
+                root.to_str().unwrap(),
+                "--workspace-id",
+                ws,
+                "--project-id",
+                project,
+                "--client",
+                client,
+                "--role",
+                "write",
+                "--agent-credential",
+                &c,
+                "--confirm",
+            ])
+        };
+        assert_eq!(config("apply").0, 0);
+        let receipt = call_agent(
+            &data,
+            &runtime,
+            &c,
+            "memory_write",
+            json!({"project_id":project,"kind":"working","idempotency_key":"restart-test","write_generation":s["write_generation"],"content":{"title":"restart","body":"synthetic"}}),
+        ).await;
+        assert_eq!(receipt["revision"], 1);
+        id(&[
+            "revoke-project-write-permit",
+            project,
+            issued["permit_id"].as_str().unwrap(),
+        ]);
+        let close = |who: &str, cred: &str| {
+            id(&["remove-grant", who, project]);
+            id(&["revoke-credential", cred]);
+        };
+        close(principal, &c);
+        assert_eq!(config("remove").0, 0);
+        assert_eq!(run(&["stop", "--expect-instance", a_id]).0, 0);
+        let restart = run(&["start", "--checked", "--restart-after", a_id]).1;
+        assert_eq!(restart["state"], "ready", "{client} {restart}");
+        let b = restart["instance_id"].as_str().unwrap();
+        assert_ne!(b, a_id);
+        assert_eq!(run(&["status", "--summary", "--expect-instance", b]).0, 0);
+        let reader = id(&["create-agent"]);
+        let who = reader["principal_id"].as_str().unwrap();
+        assert_ne!(who, principal);
+        id(&["grant", who, project, "read"]);
+        let issued = id(&["issue-credential", who, "--ttl-seconds", "600"]);
+        let cred = issued["credential_id"].as_str().unwrap();
+        let read = |name, args| call_agent(&data, &runtime, cred, name, args);
+        assert_eq!(
+            read("project_context", json!({"project_id":project})).await["scope"],
+            "read"
+        );
+        let got = read(
+            "memory_get",
+            json!({"project_id":project,"memory_id":receipt["memory_id"],"revision":1}),
+        )
+        .await;
+        assert_eq!(got["content"]["body"], "synthetic");
+        assert_eq!(got["source"]["principal_id"], principal);
+        assert_eq!(got["current_revision"], 1);
+        close(who, cred);
+        assert_eq!(run(&["stop", "--expect-instance", b]).0, 0);
+        assert!(!data.join("workspace-config-v1.json").exists());
+        assert!(!data.join("mnemosyne.db-wal").exists());
+        assert!(!data.join("mnemosyne.db-shm").exists());
+        assert!(!root.join(".codex/config.toml").exists());
+        assert!(!root.join(".agents/plugins/mnem-w").exists());
+        let paths = mnemosyne_platform::paths::observation_paths(&data, &runtime).unwrap();
+        assert!(!paths.endpoint_file.exists());
+        assert!(mnemosyne_platform::DataDirLock::is_unlocked(
+            &paths.lock_file
+        ));
+        assert!(paths.secret_file.exists()); // Ordinary stop preserves the administrator file in the disposable fixture.
+    }
+}
+
+async fn call_agent(data: &Path, runtime: &Path, cred: &str, name: &str, args: Value) -> Value {
+    let mut bridge = TokioCommand::from(cli_command(
+        data,
+        Some(runtime),
+        None,
+        &["mcp", "--agent-credential", cred],
+    ))
+    .kill_on_drop(true)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut input = bridge.stdin.take().unwrap();
+    let mut output = BufReader::new(bridge.stdout.take().unwrap()).lines();
+    async fn rpc(
+        input: &mut tokio::process::ChildStdin,
+        output: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        id: u32,
+        method: &str,
+        payload: Value,
+    ) -> Value {
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":payload});
+        input
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(6), output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["id"], id);
+        parsed
+    }
+
+    let init=rpc(&mut input,&mut output,1,"initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"restart-test","version":"1"}})).await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    let out = rpc(
+        &mut input,
+        &mut output,
+        2,
+        "tools/call",
+        json!({"name":name,"arguments":args}),
+    )
+    .await;
+    drop(input);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), bridge.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    serde_json::from_str(
+        out["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool response"),
+    )
+    .unwrap()
+}
+
+#[test]
+fn checked_restart_metadata_is_fail_closed() {
+    use mnemosyne_platform::{fs_sec::open_configuration_lock, paths::checked};
+    let tmp = TempDirGuard::new("checked-metadata");
+    let root = tmp.0.canonicalize().unwrap();
+    let d = root.join("data");
+    let r = root.join("runtime");
+    let p = resolve_and_prepare_paths(Some(&d), Some(&r)).unwrap();
+    let mut child = foreground_daemon(&d, Some(&r));
+    let a = await_ready(&mut child, &d, Some(&r));
+    assert_eq!(
+        run_cli_args(
+            &d,
+            Some(&r),
+            None,
+            &["stop", "--expect-instance", &a.to_string()]
+        )
+        .0,
+        0
+    );
+    assert!(await_daemon_exit(&mut child).unwrap().success());
+    let check = || checked::preflight(&d, &r, Some(a));
+    let initial = check().unwrap();
+    let binding = d.join(format!("workspace-role-{}.json", "a".repeat(64)));
+    let bytes = json!([Uuid::new_v4(), "codex", "read"]).to_string();
+    write_private_file_atomic(&binding, bytes.as_bytes()).unwrap();
+    assert!(check().is_err());
+    fs::remove_file(&binding).unwrap();
+    let lock = open_configuration_lock(&d).unwrap();
+    lock.try_lock().unwrap();
+    assert!(check().is_err());
+    drop(lock);
+    let lock_only = check().unwrap();
+    assert_ne!(initial, lock_only);
+    write_private_file_atomic(&binding, bytes.as_bytes()).unwrap();
+    let key = check().unwrap();
+    assert_ne!(key, lock_only);
+    let changed = json!([Uuid::new_v4(), "antigravity", "write"]).to_string();
+    fs::write(&binding, changed).unwrap();
+    assert_ne!(check().unwrap(), key);
+    fs::write(&binding, &bytes).unwrap();
+    assert_eq!(check().unwrap(), key);
+    write_private_file_atomic(&binding, bytes.as_bytes()).unwrap();
+    assert!(checked::acquire(&d, &r, Some(a), &key, Uuid::new_v4()).is_err());
+    for name in [
+        "workspace-config-v1.json",
+        "workspace-role-invalid.json",
+        "unknown",
+    ] {
+        let path = d.join(name);
+        write_private_file_atomic(&path, bytes.as_bytes()).unwrap();
+        assert!(check().is_err());
+        fs::remove_file(path).unwrap();
+    }
+    for bad in [
+        b"[]".as_slice(),
+        &vec![0; 257],
+        json!([Uuid::new_v4(), "codex", "admin"])
+            .to_string()
+            .as_bytes(),
+    ] {
+        write_private_file_atomic(&binding, bad).unwrap();
+        assert!(check().is_err());
+    }
+    write_private_file_atomic(&binding, bytes.as_bytes()).unwrap();
+    let link = d.join(format!("workspace-role-{}.json", "b".repeat(64)));
+    fs::hard_link(&binding, &link).unwrap();
+    assert!(check().is_err());
+    fs::remove_file(link).unwrap();
+    assert!(check().is_ok());
+    fs::write(d.join("workspace-config.lock"), b"unexpected").unwrap();
+    assert!(check().is_err());
+    assert!(!p.endpoint_file.exists());
+}
