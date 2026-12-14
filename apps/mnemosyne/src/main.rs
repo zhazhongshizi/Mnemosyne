@@ -24,6 +24,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 mod identity_cli;
+mod overview;
 mod targeted;
 
 #[derive(Debug, clap::Args)]
@@ -91,6 +92,12 @@ struct Cli {
 enum Commands {
     /// Preview, install or remove one local project MCP adapter.
     WorkspaceConfig(workspace_config::Options),
+    /// Inspect one explicit target instance, project, registered workspace, and Agent subject via stdin JSON.
+    Overview {
+        /// Read the strict v1 target query object from non-terminal standard input.
+        #[arg(long, required = true)]
+        stdin: bool,
+    },
     /// Run the single-instance Mnemosyne daemon in the foreground.
     Daemon {
         #[arg(long, hide = true)]
@@ -269,17 +276,29 @@ async fn wait_for_shutdown(
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
+        Err(err) if err.use_stderr() && overview::requested() => {
+            return overview::invalid_input(overview::json_requested());
+        }
         Err(err) if err.use_stderr() && targeted::requested() => {
             return targeted::invalid_input(env::args_os().skip(1).any(|s| s == "--json"));
         }
         Err(err) => err.exit(),
     };
-    let is_stdio = matches!(cli.command, Commands::Mcp { .. });
+    if matches!(cli.command, Commands::Overview { .. }) && !overview::exact_argv_is_valid() {
+        return overview::invalid_input(cli.json);
+    }
+    let detach_runtime_on_exit = matches!(
+        cli.command,
+        Commands::Mcp { .. } | Commands::Overview { .. }
+    );
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
+        Err(_) if matches!(cli.command, Commands::Overview { .. }) => {
+            return overview::runtime_failed(cli.json);
+        }
         Err(_)
             if matches!(
                 cli.command,
@@ -299,9 +318,9 @@ fn main() -> ExitCode {
         }
     };
     let status = runtime.block_on(run(cli));
-    if is_stdio {
-        // Tokio's OS stdio uses blocking operations. An unresponsive pipe peer
-        // can leave one of them waiting until the CLI process exits.
+    if detach_runtime_on_exit {
+        // Tokio's OS stdio and blocking tasks may wait on an unresponsive peer or
+        // OS service; detach background threads so the CLI exits promptly on deadline.
         runtime.shutdown_background();
     }
     status
@@ -311,6 +330,8 @@ async fn run(cli: Cli) -> ExitCode {
     let policy = CredentialPolicy::from(cli.credential_backend);
 
     match cli.command {
+        Commands::Overview { stdin: true } => overview::run(cli.json).await,
+        Commands::Overview { stdin: false } => overview::invalid_input(cli.json),
         Commands::WorkspaceConfig(options) => {
             match options
                 .run(cli.data_dir.as_deref(), cli.runtime_dir.as_deref(), policy)

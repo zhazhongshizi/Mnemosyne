@@ -12,7 +12,7 @@ use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 const GIT: &str =
     "need ordinary Git root, untracked targets and exact local .git/info/exclude rules";
 const BLOCK: &str = "local transaction incomplete; retain exclusions and inspect before retrying";
-const RECORD: &str = "workspace-config-v1.json";
+pub(super) const RECORD: &str = "workspace-config-v1.json";
 
 fn absent(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path),Err(e) if e.kind()==ErrorKind::NotFound)
@@ -255,18 +255,18 @@ pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Receipt {
-    client: Client,
-    role: Role,
-    project: Uuid,
-    workspace: Uuid,
-    source_key: String,
-    root_key: String,
-    parent_key: String,
-    principal_hash: String,
-    files: Vec<(String, String)>,
+pub(super) struct Receipt {
+    pub(super) client: Client,
+    pub(super) role: Role,
+    pub(super) project: Uuid,
+    pub(super) workspace: Uuid,
+    pub(super) source_key: String,
+    pub(super) root_key: String,
+    pub(super) parent_key: String,
+    pub(super) principal_hash: String,
+    pub(super) files: Vec<(String, String)>,
 }
 
 fn record(t: &Target) -> Result<Option<Receipt>> {

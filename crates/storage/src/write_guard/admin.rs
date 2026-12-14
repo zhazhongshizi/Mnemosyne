@@ -158,6 +158,75 @@ fn permit_retention_cutoff(issued_at: i64) -> i64 {
     issued_at.saturating_add(RETENTION_MS)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenPermitEvaluation {
+    GenerationChanged,
+    DaemonRestarted,
+    ClockFault,
+    Expired,
+    EligibilityUnknown,
+    Active { remaining_ms_at_sample: u64 },
+}
+
+impl OpenPermitEvaluation {
+    const fn admin_state_str(self) -> &'static str {
+        match self {
+            Self::GenerationChanged => "generation_changed",
+            Self::DaemonRestarted => "daemon_restarted",
+            Self::ClockFault => "clock_fault",
+            Self::Expired => "expired",
+            Self::EligibilityUnknown => "eligibility_unknown",
+            Self::Active { .. } => "active",
+        }
+    }
+}
+
+pub(super) fn within_permit_disclosure_window(
+    issued_at_ms: i64,
+    time: Option<DisclosureTime>,
+) -> Option<DisclosureTime> {
+    let cutoff = permit_retention_cutoff(issued_at_ms);
+    time.filter(|t| t.upper_wall_ms < cutoff)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_open_permit(
+    permit_generation: i64,
+    current_generation: i64,
+    permit_boot: &str,
+    current_instance: &str,
+    permit_fault: bool,
+    expires_at_ms: i64,
+    monotonic_cutoff_ms: i64,
+    time: DisclosureTime,
+) -> Result<OpenPermitEvaluation, StorageError> {
+    if permit_generation != current_generation {
+        Ok(OpenPermitEvaluation::GenerationChanged)
+    } else if permit_boot != current_instance {
+        Ok(OpenPermitEvaluation::DaemonRestarted)
+    } else if permit_fault {
+        Ok(OpenPermitEvaluation::ClockFault)
+    } else if expires_at_ms <= time.wall_ms || time.monotonic_ms >= monotonic_cutoff_ms {
+        Ok(OpenPermitEvaluation::Expired)
+    } else if time.upper_wall_ms >= expires_at_ms {
+        Ok(OpenPermitEvaluation::EligibilityUnknown)
+    } else {
+        let wall_left = expires_at_ms
+            .checked_sub(time.upper_wall_ms)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| StorageError::IntegrityFailure("invalid permit wall deadline".into()))?;
+        let mono_left = monotonic_cutoff_ms
+            .checked_sub(time.monotonic_ms)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| {
+                StorageError::IntegrityFailure("invalid permit monotonic deadline".into())
+            })?;
+        Ok(OpenPermitEvaluation::Active {
+            remaining_ms_at_sample: wall_left.min(mono_left),
+        })
+    }
+}
+
 fn read_status(
     conn: &Connection,
     clock: &SecurityClock,
@@ -188,25 +257,25 @@ fn read_status(
     let Some(mut status) = status else {
         return Ok(None);
     };
-    let cutoff = permit_retention_cutoff(status.issued_at);
-    let Some(time) = time.filter(|t| t.upper_wall_ms < cutoff) else {
+    let Some(time) = within_permit_disclosure_window(status.issued_at, time) else {
         return Ok(None);
     };
     let (_, generation) = clock.floor(conn)?;
+    let instance_text = instance.to_string();
     let state = if let Some(state) = &status.closed {
-        state
-    } else if status.generation != generation {
-        "generation_changed"
-    } else if status.boot != instance.to_string() {
-        "daemon_restarted"
-    } else if clock.permit_fault() {
-        "clock_fault"
-    } else if status.expires <= time.wall_ms || time.monotonic_ms >= status.mono_ms {
-        "expired"
-    } else if time.upper_wall_ms >= status.expires {
-        "eligibility_unknown"
+        state.as_str()
     } else {
-        "active"
+        evaluate_open_permit(
+            status.generation,
+            generation,
+            &status.boot,
+            &instance_text,
+            clock.permit_fault(),
+            status.expires,
+            status.mono_ms,
+            time,
+        )?
+        .admin_state_str()
     };
     status.result["state"] = json!(state);
     status.result["permit_id"] = json!(status.id);
@@ -379,9 +448,8 @@ impl StorageHandle {
                     r.get::<_,i64>(2)?)))
                 .optional().map_err(db)?.ok_or(StorageError::NotFound)?;
             if let Some(reason)=reason {
-                let cutoff = permit_retention_cutoff(issued);
                 let (floor, _) = clock.floor(tx)?;
-                if clock.disclosure_time(floor).is_some_and(|t|t.upper_wall_ms<cutoff) {
+                if within_permit_disclosure_window(issued, clock.disclosure_time(floor)).is_some() {
                     return Ok(json!({"project_id":project,"permit_id":permit,"state":reason,"closed_at_ms":time}));
                 }
                 return Ok(json!({"project_id":project,"permit_id":permit,"state":"inactive"}));

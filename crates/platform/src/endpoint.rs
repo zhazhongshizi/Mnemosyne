@@ -39,8 +39,11 @@ pub fn publish_endpoint_atomic(
     paths: &ResolvedPaths,
     metadata: &EndpointMetadata,
 ) -> Result<Option<fs::File>, PlatformError> {
-    if metadata.credential_backend != mnemosyne_protocol::CredentialBackendKind::ProtectedSecretFile
-        || metadata.credential_revoked
+    if !matches!(
+        metadata.credential_backend,
+        mnemosyne_protocol::CredentialBackendKind::ProtectedSecretFile
+            | mnemosyne_protocol::CredentialBackendKind::OsKeyring
+    ) || metadata.credential_revoked
     {
         write_endpoint_atomic(paths, metadata)?;
         return Ok(None);
@@ -246,4 +249,66 @@ pub fn read_shutdown_outcome(
         return Err(ownership_error());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ensure_private_dir, resolve_and_prepare_paths};
+    use mnemosyne_protocol::{
+        CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
+    };
+
+    #[test]
+    fn publish_endpoint_atomic_holds_guard_for_file_and_os_keyring_but_not_env_or_revoked() {
+        let dir = std::env::temp_dir().join(format!("mnem-endpoint-publish-{}", Uuid::new_v4()));
+        ensure_private_dir(&dir).unwrap();
+        let paths =
+            resolve_and_prepare_paths(Some(&dir.join("data")), Some(&dir.join("runtime"))).unwrap();
+        let instance = Uuid::new_v4();
+        let make = |backend, generation, revoked| EndpointMetadata {
+            schema_version: ENDPOINT_SCHEMA_VERSION,
+            control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
+            instance_id: instance,
+            data_dir_id: paths.data_dir_id.clone(),
+            pid: std::process::id(),
+            http_addr: "127.0.0.1:43111".parse().unwrap(),
+            mcp_path: DEFAULT_MCP_PATH.to_owned(),
+            control_path: DEFAULT_CONTROL_PATH.to_owned(),
+            started_at_unix_ms: 1,
+            credential_backend: backend,
+            credential_generation: generation,
+            credential_revoked: revoked,
+        };
+
+        for (gen_no, backend) in [
+            (1, CredentialBackendKind::ProtectedSecretFile),
+            (2, CredentialBackendKind::OsKeyring),
+        ] {
+            let meta = make(backend, gen_no, false);
+            let guard = publish_endpoint_atomic(&paths, &meta).unwrap();
+            assert!(guard.is_some());
+            assert!(publication_is_live(&paths, &meta));
+            drop(guard);
+            assert!(!publication_is_live(&paths, &meta));
+        }
+
+        let env_meta = make(CredentialBackendKind::EnvOverride, 3, false);
+        assert!(
+            publish_endpoint_atomic(&paths, &env_meta)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!publication_is_live(&paths, &env_meta));
+
+        let revoked_meta = make(CredentialBackendKind::OsKeyring, 4, true);
+        assert!(
+            publish_endpoint_atomic(&paths, &revoked_meta)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!publication_is_live(&paths, &revoked_meta));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

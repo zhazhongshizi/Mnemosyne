@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 pub mod identity;
 pub mod memory;
+pub mod overview;
 
 /// Current schema version for `<runtime_dir>/endpoint.json` discovery metadata.
 pub const ENDPOINT_SCHEMA_VERSION: u32 = 2;
@@ -293,6 +294,8 @@ pub struct DaemonStatusPayload {
 /// Capabilities exposed by the running daemon. Newly added flags default to false.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseCapabilities {
+    #[serde(default)]
+    pub overview_v1: bool,
     #[serde(default)]
     pub project_write_permits_v1: bool,
     pub singleton_daemon: bool,

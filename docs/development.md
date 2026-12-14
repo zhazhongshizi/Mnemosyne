@@ -72,6 +72,22 @@ mnemosyne --data-dir D --runtime-dir R --credential-backend file stop --expect-i
 
 沿用上面的 D、R 和 file 限制。已有空目录首次使用 `start --checked --init-empty`，保存 `ready` 返回的 UUID A。用 `start --checked --expect-instance A` 只确认已有实例。定向停机后，已获准复用的合成库可用 `start --checked --restart-after A`，保存新的 UUID。详见[启动条件、对账与宿主限制](phase-1de-e1b-checked-start.md)。
 
+### E.2 集中只读状态（仅隔离合成）
+
+在同一独占可信本机合成前提下，用单个非终端 JSON v1 对象通过标准输入查询一次指定实例 `A`、项目 `P`、已登记原生工作区 `(W, Root)` 与普通 Agent 主体 `S` 的当前证据，避免路径与身份进入命令行历史或错误回显。禁止混用 `--data-dir`、`--runtime-dir`、`--credential-backend`（含显式 `auto`），不持久保存目标，也不调用任何 MCP 工具。PowerShell 7 合成示例：
+
+```powershell
+$q = @{
+  version = 1; data_dir = $D; runtime_dir = $R; backend = 'file'
+  expected_instance = $A; project_id = $P; workspace_id = $W
+  workspace_root = $Root; principal_id = $S
+}
+$q | ConvertTo-Json -Compress | mnemosyne --json overview --stdin
+```
+
+- 退出码 `0`（`complete`）仅表示规定观测完整，`3`（`partial`）表示目标已核实但存在未证实或角色不一致项，`1`（`unavailable`）表示目标或服务端采样未完成，`2`（`invalid`）表示参数或输入格式错误。健康快照、单事务服务端事实与本地配置布局校验并非同一时点，不是后继写入资格保证；客户端加载、审批、旧 `stdio` 桥存活与实际凭据持有固定为 `unknown`。
+- E.2 为非撤销 `os_keyring` 端点复用同一发布锁证据，但仅在本命令只读通道内接受 `backend = "os_keyring"`；E.1a/E.1b 的 `--summary`、`stop --expect-instance` 与 `start --checked` 仍只接受 `file`。本机自动化测试仅使用隔离合成数据与受控 provider 边界，不触碰真实系统钥匙串或真实数据库。详见[集中只读状态合同记录](phase-1de-e2-overview.md)。
+
 ## Phase 0 探针单独启动和停止
 
 用密码学随机数生成器创建 32 字节并编码为 64 个十六进制字符，将其作为进程环境变量 `MNEMOSYNE_PROBE_TOKEN`。PowerShell 7 示例：

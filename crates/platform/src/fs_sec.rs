@@ -95,6 +95,150 @@ pub fn open_configuration_lock(data_dir: &Path) -> Result<fs::File, PlatformErro
     open_private_lock(&data_dir.join("workspace-config.lock"), true)
 }
 
+/// Opens an already-existing configuration lock read-only (`create=false, write=false`),
+/// verifying private `data_dir`, regular single-link object, and zero byte length.
+pub fn open_existing_configuration_lock(data_dir: &Path) -> Result<fs::File, PlatformError> {
+    verify_private_dir(data_dir)?;
+    let path = data_dir.join("workspace-config.lock");
+    let file = open_no_follow(&path, false, false, false)?;
+    verify_open_object(&path, &file, false, false)?;
+    verify_single_link(&file, &path)?;
+    let len = file
+        .metadata()
+        .map_err(|err| PlatformError::Io {
+            context: "inspect configuration lock metadata".to_owned(),
+            detail: err.to_string(),
+        })?
+        .len();
+    if len != 0 {
+        return Err(PlatformError::InvalidArgument(
+            "configuration lock must be empty".to_owned(),
+        ));
+    }
+    Ok(file)
+}
+
+/// Reads an existing private single-link file inside a private directory on one opened handle.
+pub fn read_existing_private_data_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        verify_private_dir(parent)?;
+    }
+    let file = open_no_follow(path, false, false, false)?;
+    verify_open_object(path, &file, false, true)?;
+    verify_single_link(&file, path)?;
+    read_bounded_handle(file, path, max_bytes)
+}
+
+/// Verifies an existing workspace file has no link/reparse ancestors and is a regular single-link file.
+pub fn inspect_existing_workspace_regular_single_link(path: &Path) -> Result<(), PlatformError> {
+    reject_link_ancestors(path)?;
+    validate_ancestors(path)?;
+    let file = open_no_follow(path, false, false, false)?;
+    let meta = file.metadata().map_err(|err| PlatformError::Io {
+        context: "inspect workspace file".to_owned(),
+        detail: err.to_string(),
+    })?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        return Err(PlatformError::SymlinkRejected(path.to_path_buf()));
+    }
+    if !meta.is_file() {
+        return Err(PlatformError::InvalidArgument(
+            "expected regular workspace file".to_owned(),
+        ));
+    }
+    verify_single_link(&file, path)
+}
+
+/// Reads an existing managed workspace configuration file on one opened handle, enforcing
+/// non-link/trusted ancestors, private permissions/Protected DACL, single link, and `max_bytes`.
+pub fn read_existing_workspace_private_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    reject_link_ancestors(path)?;
+    validate_ancestors(path)?;
+    let file = open_no_follow(path, false, false, false)?;
+    verify_open_object(path, &file, false, true)?;
+    verify_single_link(&file, path)?;
+    read_bounded_handle(file, path, max_bytes)
+}
+
+fn reject_link_ancestors(path: &Path) -> Result<(), PlatformError> {
+    for part in path.ancestors() {
+        let meta = fs::symlink_metadata(part).map_err(|err| PlatformError::Io {
+            context: "inspect workspace path ancestor".to_owned(),
+            detail: err.to_string(),
+        })?;
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+            return Err(PlatformError::SymlinkRejected(part.to_path_buf()));
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_handle(
+    file: fs::File,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| PlatformError::Io {
+            context: format!("read private file {}", path.display()),
+            detail: e.to_string(),
+        })?;
+    if buf.len() > max_bytes {
+        return Err(PlatformError::InvalidArgument(format!(
+            "private file {} exceeds maximum size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn verify_single_link(file: &fs::File, path: &Path) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|err| PlatformError::Io {
+            context: "inspect opened file link count".to_owned(),
+            detail: err.to_string(),
+        })?;
+        if meta.nlink() != 1 {
+            return Err(PlatformError::PermissionTooBroad {
+                path: path.to_path_buf(),
+                detail: "protected file has multiple hard links".to_owned(),
+            });
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` remains open across this synchronous call and `info` is writable.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.nNumberOfLinks != 1
+        {
+            return Err(PlatformError::PermissionTooBroad {
+                path: path.to_path_buf(),
+                detail: "protected file has multiple hard links".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn open_private_lock(path: &Path, create: bool) -> Result<fs::File, PlatformError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         verify_private_dir(parent)?;

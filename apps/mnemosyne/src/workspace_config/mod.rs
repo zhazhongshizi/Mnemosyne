@@ -2,6 +2,7 @@
 #[path = "../../../../plugins/workspace_config.rs"]
 mod adapters;
 mod install;
+pub(crate) mod observe;
 
 use clap::{Args, ValueEnum};
 use mnemosyne_bridge::ControlClient;
