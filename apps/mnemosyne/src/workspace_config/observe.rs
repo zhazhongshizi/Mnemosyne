@@ -606,9 +606,10 @@ mod tests {
             OverviewFilesState::Unknown
         );
 
-        // Same-content replacement with ordinary fs::write -> files = drift!
-        fs::remove_file(&cfg_path).unwrap();
+        // Keep the old object alive so Unix cannot recycle its inode for the replacement.
+        fs::rename(&cfg_path, tmp.0.join("original.toml")).unwrap();
         fs::write(&cfg_path, payload).unwrap();
+        assert_ne!(managed_key(&cfg_path, false).unwrap(), receipt.files[0].0);
         assert_eq!(
             observe_local(&data, &root, &root_key, project, workspace, principal).files,
             OverviewFilesState::Drift
