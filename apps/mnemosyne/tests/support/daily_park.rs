@@ -992,15 +992,48 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
         },
     };
     use std::{
-        io::{Read as _, Write as _},
+        io::{ErrorKind, Read as _, Write as _},
         net::TcpListener,
         sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
     };
 
-    fn read_http_sync(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+    fn remaining_before(deadline: Instant, step: &str) -> Duration {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .unwrap_or_else(|| panic!("mock server timed out during {step}"))
+    }
+
+    fn accept_before(
+        listener: &TcpListener,
+        deadline: Instant,
+        step: usize,
+    ) -> std::net::TcpStream {
+        loop {
+            match listener.accept() {
+                Ok((sock, _)) => {
+                    sock.set_nonblocking(false).unwrap();
+                    let rem = remaining_before(deadline, "accept");
+                    sock.set_read_timeout(Some(rem)).unwrap();
+                    sock.set_write_timeout(Some(rem)).unwrap();
+                    return sock;
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let rem = remaining_before(deadline, &format!("accept request #{step}"));
+                    thread::sleep(Duration::from_millis(10).min(rem));
+                }
+                Err(err) => panic!("mock server accept failed on request #{step}: {err}"),
+            }
+        }
+    }
+
+    fn read_http_sync(stream: &mut std::net::TcpStream, deadline: Instant) -> (String, Vec<u8>) {
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
         loop {
+            let rem = remaining_before(deadline, "read request headers");
+            stream.set_read_timeout(Some(rem)).unwrap();
             stream.read_exact(&mut byte).unwrap();
             buf.push(byte[0]);
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1014,8 +1047,11 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
                             .then(|| v.trim().parse::<usize>().unwrap())
                     })
                     .unwrap_or(0);
+                assert!(content_len <= 16_384, "unexpectedly large request body");
                 let mut body = vec![0u8; content_len];
                 if content_len > 0 {
+                    let rem = remaining_before(deadline, "read request body");
+                    stream.set_read_timeout(Some(rem)).unwrap();
                     stream.read_exact(&mut body).unwrap();
                 }
                 return (headers, body);
@@ -1023,7 +1059,14 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
         }
     }
 
-    fn write_json_sync(stream: &mut std::net::TcpStream, status: u16, body: &[u8]) {
+    fn write_json_sync(
+        stream: &mut std::net::TcpStream,
+        status: u16,
+        body: &[u8],
+        deadline: Instant,
+    ) {
+        let rem = remaining_before(deadline, "write response");
+        stream.set_write_timeout(Some(rem)).unwrap();
         let head = format!(
             "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -1047,6 +1090,7 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
             fs::remove_file(&receipt_path).unwrap();
         }
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let lock = DataDirLock::try_acquire(&paths.lock_file, instance_id).unwrap();
         let ep = EndpointMetadata {
@@ -1069,12 +1113,13 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
         let shutdown_hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&shutdown_hits);
         let paths_bg = paths.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
         let server_thread = thread::spawn(move || {
             let mut lock_opt = Some(lock);
             let mut pub_opt = pub_guard;
-            for _ in 0..3 {
-                let (mut sock, _) = listener.accept().unwrap();
-                let (head, body) = read_http_sync(&mut sock);
+            for step in 1..=3 {
+                let mut sock = accept_before(&listener, deadline, step);
+                let (head, body) = read_http_sync(&mut sock, deadline);
                 let first_line = head.lines().next().unwrap_or("");
                 if first_line.starts_with("GET /control/v1/status ") {
                     let payload = DaemonStatusPayload {
@@ -1104,7 +1149,12 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
                             clock_recovery_write_generation: true,
                         },
                     };
-                    write_json_sync(&mut sock, 200, &serde_json::to_vec(&payload).unwrap());
+                    write_json_sync(
+                        &mut sock,
+                        200,
+                        &serde_json::to_vec(&payload).unwrap(),
+                        deadline,
+                    );
                 } else if first_line.starts_with("POST /control/v1/overview ") {
                     let req: Value = serde_json::from_slice(&body).unwrap();
                     let req_id = Uuid::parse_str(req["request_id"].as_str().unwrap()).unwrap();
@@ -1134,12 +1184,17 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
                             )),
                         },
                     };
-                    write_json_sync(&mut sock, 200, &serde_json::to_vec(&resp).unwrap());
+                    write_json_sync(
+                        &mut sock,
+                        200,
+                        &serde_json::to_vec(&resp).unwrap(),
+                        deadline,
+                    );
                 } else if first_line.starts_with("POST /control/v1/shutdown ") {
                     hits_clone.fetch_add(1, Ordering::AcqRel);
                     if malformed_ack {
                         let bad = format!(r#"["{instance_id}","shutting_down"]"#);
-                        write_json_sync(&mut sock, 200, bad.as_bytes());
+                        write_json_sync(&mut sock, 200, bad.as_bytes(), deadline);
                     }
                     // Drop socket (lost ACK when !malformed_ack), then perform clean disk shutdown.
                     drop(sock);
