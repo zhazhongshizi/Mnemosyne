@@ -393,6 +393,82 @@ fn permit_matches(
         })
 }
 
+pub(crate) fn installed_reader(
+    root: &Path,
+    data: &Path,
+    runtime: &Path,
+    kind: mnemosyne_protocol::overview::OverviewClientKind,
+) -> Option<Uuid> {
+    use mnemosyne_platform::fs_sec::read_existing_workspace_private_file;
+    use mnemosyne_protocol::overview::OverviewClientKind as K;
+    let (client, delivery) = match kind {
+        K::Codex => (Client::Codex, Delivery::Codex),
+        K::Antigravity => (Client::Antigravity, Delivery::Plugin),
+        _ => return None,
+    };
+    let files = adapters::layout(delivery, Role::Read)
+        .iter()
+        .map(|name| {
+            let bytes = read_existing_workspace_private_file(&root.join(name), 16384).ok()?;
+            String::from_utf8(bytes).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // Parsing selects only argv. The generated packet must subsequently match
+    // every installed byte, including command, role, manifest and tool list.
+    let first = files.first()?;
+    let args: Vec<String> = match client {
+        Client::Codex => {
+            let raw = first.lines().nth(2)?.strip_prefix("args = ")?;
+            serde_json::from_str(raw).ok()?
+        }
+        Client::Antigravity => {
+            let config: Value = serde_json::from_str(first).ok()?;
+            serde_json::from_value(config["mcpServers"]["mem-r"]["args"].clone()).ok()?
+        }
+    };
+    let argv = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let [
+        "--data-dir",
+        d,
+        "--runtime-dir",
+        r,
+        "--credential-backend",
+        "file",
+        "mcp",
+        "--agent-credential",
+        id,
+        rest @ ..,
+    ] = argv.as_slice()
+    else {
+        return None;
+    };
+    if *d != data.to_str()? || *r != runtime.to_str()? {
+        return None;
+    }
+    let selector = Uuid::parse_str(id).ok()?;
+    if selector.is_nil() || selector.to_string() != *id {
+        return None;
+    }
+    let mut tail = rest;
+    for flag in ["--idle-timeout-secs", "--max-runtime-secs"] {
+        if let [name, value, more @ ..] = tail
+            && *name == flag
+        {
+            let n = value.parse::<u64>().ok()?;
+            if !(1..=86400).contains(&n) || n.to_string() != *value {
+                return None;
+            }
+            tail = more;
+        }
+    }
+    if !matches!(tail, [] | ["--exit-on-auth-failure"]) {
+        return None;
+    }
+    let exe = env::current_exe().and_then(fs::canonicalize).ok()?;
+    (adapters::render(client, Role::Read, adapters::literal(&exe).ok()?, &argv).ok()? == files)
+        .then_some(selector)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

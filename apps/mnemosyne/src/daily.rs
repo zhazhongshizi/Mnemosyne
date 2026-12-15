@@ -184,6 +184,9 @@ pub(super) fn dispatch() -> Option<ExitCode> {
     let deadline = entry + Duration::from_secs(5);
     let raw: Vec<_> = env::args_os().skip(1).collect();
     let args: Vec<_> = raw.iter().map(|s| s.as_encoded_bytes()).collect();
+    if args.first() == Some(&b"__daily-resume-child".as_slice()) {
+        return Some(park::resume::dispatch(&args, false, entry, true));
+    }
     let mut i = 0;
     loop {
         match *args.get(i)? {
@@ -208,6 +211,7 @@ pub(super) fn dispatch() -> Option<ExitCode> {
     let action = match args.get(i + 1).copied() {
         Some(b"status") => "status",
         Some(b"remember") => "remember",
+        Some(b"resume") => return Some(park::resume::dispatch(&args, json, entry, false)),
         Some(b"park") => return Some(park::dispatch(&args, "park", json, entry)),
         Some(b"parked") => return Some(park::dispatch(&args, "parked", json, entry)),
         _ => "unknown",
@@ -277,6 +281,12 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
         None
     };
     let mut store = Store::open()?;
+    match store.load_resume() {
+        Ok(true) if !remember => return Ok(park::resume::pending_status(&store, deadline).await),
+        Ok(true) => return Err(Outcome::error(3, "unknown", "pending")),
+        Err(_) => return Err(Outcome::error(1, "unknown", "resume_record_invalid")),
+        Ok(false) => {}
+    }
     let saved = store.bytes().map(Profile::parse).transpose()?;
     check_time(deadline)?;
     let Some(query) = saved.as_ref().map(|p| &p.target).or(explicit.as_ref()) else {
@@ -286,7 +296,7 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
         && (explicit.as_ref().is_some_and(|q| q != query)
             || store.identities() != Some((&p.pins.app_base, &p.pins.profile_dir)))
     {
-        store.verify()?;
+        store.verify_resume()?;
         check_time(deadline)?;
         return Err(Failure::Conflict.into());
     }
@@ -301,7 +311,7 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
         ]
     });
     let opened = OverviewControl::open_binding_before(query, expected, deadline).await;
-    store.verify()?;
+    store.verify_resume()?;
     check_time(deadline)?;
     let ctrl = opened.map_err(|reason| {
         if reason == Fatal::TargetChanged {
@@ -318,10 +328,10 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
         (ctrl.workspace_root(), workspace),
     ];
     store.separated(targets)?;
-    store.verify()?;
+    store.verify_resume()?;
     check_time(deadline)?;
     let report = overview::observe(query, &ctrl, deadline).await;
-    store.verify()?;
+    store.verify_resume()?;
     check_time(deadline)?;
     let binding = if saved.is_some() {
         "existing"

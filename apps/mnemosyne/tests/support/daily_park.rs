@@ -10,6 +10,408 @@ use super::daily::daily_base as park_daily_base;
 
 const REMEMBER: &[&str] = &["--json", "daily", "remember", "--stdin", "--confirm"];
 const PARK: &[&str] = &["--json", "daily", "park", "--confirm"];
+const RESUME: &[&str] = &["--json", "daily", "resume", "--confirm"];
+#[test]
+fn daily_resume_two_generations() {
+    for client in ["codex", "antigravity"] {
+        let mut h = SyntheticParkHarness::new(client);
+        let mut ids = vec![h.instance.clone()];
+        let workspace = dir_snapshot(&h.w);
+        let slots = dir_snapshot(&h.d.join("agent-credentials"));
+        let database = managed_key(&h.d.join("mnemosyne.db"), false).unwrap();
+        let auth = h.runtime_instance_dir().join("auth.token");
+        let mut token = fs::read(&auth).unwrap();
+        for _ in 0..2 {
+            invoke_park_json(&h.home, PARK, None, 0);
+            h.stop_cleanly_for_teardown();
+            invoke_park_json(&h.home, PARKED, None, 0);
+            let v = invoke_park_json(&h.home, RESUME, None, 0);
+            assert_eq!(
+                v,
+                json!({"version":1,"action":"resume","result":"ready","reason":"verified","binding":"switched","next":"status"})
+            );
+            assert!(!h.handoff.exists() && !h.f.join("resume-pending-v1.json").exists());
+            let t: Value = serde_json::from_slice(&fs::read(&h.profile).unwrap()).unwrap();
+            let id = t["target"]["expected_instance"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(!ids.contains(&id));
+            ids.push(id);
+            let rotated = fs::read(&auth).unwrap();
+            assert!(token != rotated);
+
+            // Explicit file clients may ignore an env override. Send the old credential
+            // directly to this fixture's pinned endpoint to verify rotation.
+            let ep: EndpointMetadata = serde_json::from_slice(
+                &fs::read(h.runtime_instance_dir().join("endpoint.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(ep.instance_id.to_string(), *ids.last().unwrap());
+            assert_eq!(ep.credential_generation, 1);
+            assert_eq!(status_with(&ep, &token), 401);
+            assert!(
+                workspace == dir_snapshot(&h.w)
+                    && slots == dir_snapshot(&h.d.join("agent-credentials"))
+            );
+            assert_eq!(
+                database,
+                managed_key(&h.d.join("mnemosyne.db"), false).unwrap()
+            );
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(reader_probe(&h));
+            token = rotated;
+            invoke_park_json(&h.home, &["--json", "daily", "status"], None, 0);
+        }
+        invoke_park_json(&h.home, PARK, None, 0);
+    }
+}
+fn status_with(ep: &EndpointMetadata, secret: &[u8]) -> u16 {
+    use std::io::BufRead;
+    let mut socket =
+        std::net::TcpStream::connect_timeout(&ep.http_addr, Duration::from_secs(2)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(socket,"GET /control/v1/status HTTP/1.1\r\nHost: {}\r\nx-mnemosyne-instance: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",ep.http_addr,ep.instance_id,std::str::from_utf8(secret).unwrap().trim()).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(socket)
+        .read_line(&mut line)
+        .unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+async fn reader_probe(h: &SyntheticParkHarness) {
+    let mut cmd = cli_command(
+        &h.d,
+        Some(&h.r),
+        None,
+        &["mcp", "--agent-credential", &h.credential_id],
+    );
+    isolate_env(&mut cmd, &h.home);
+    let mut child = TokioCommand::from(cmd)
+        .current_dir(&h.w)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    for (id, method, params) in [
+        (
+            1,
+            "initialize",
+            json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"resume-reader","version":"1"}}),
+        ),
+        (
+            2,
+            "tools/call",
+            json!({"name":"project_context","arguments":{"project_id":h.project_id}}),
+        ),
+        (
+            3,
+            "tools/call",
+            json!({"name":"project_check_write","arguments":{"project_id":h.project_id}}),
+        ),
+    ] {
+        let msg = json!({"id":id,"jsonrpc":"2.0","method":method,"params":params});
+        input
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        if id == 2 {
+            let body: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(body["principal_id"], h.principal_id);
+        } else if id == 3 {
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("FORBIDDEN")
+            )
+        }
+    }
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+}
+#[test]
+fn daily_resume_race_has_one_owner() {
+    let mut h = SyntheticParkHarness::new("antigravity");
+    invoke_park_json(&h.home, PARK, None, 0);
+    h.stop_cleanly_for_teardown();
+    let start = std::sync::Barrier::new(2);
+    let run = || {
+        start.wait();
+        invoke_park_json(&h.home, RESUME, None, -1)
+    };
+    let (one, two) = thread::scope(|scope| {
+        let second = scope.spawn(run);
+        (run(), second.join().unwrap())
+    });
+    assert_eq!(
+        [one, two].iter().filter(|r| r["result"] == "ready").count(),
+        1
+    );
+    invoke_park_json(&h.home, &["--json", "daily", "status"], None, 0);
+    invoke_park_json(&h.home, PARK, None, 0);
+}
+#[test]
+fn daily_resume_preserves_blocked_and_pending_scenes() {
+    let mut h = SyntheticParkHarness::new("codex");
+    assert_eq!(
+        invoke_park_json(&h.home, RESUME, None, 3)["reason"],
+        "not_parked"
+    );
+    invoke_park_json(&h.home, PARK, None, 0);
+    h.stop_cleanly_for_teardown();
+    let l = h.d.join("daemon.lock");
+    let diag = fs::read(&l).unwrap();
+    let db = h.d.join("mnemosyne.db");
+    let before = dir_snapshot(&h.f);
+    for lock in [l.clone(), h.d.join("workspace-config.lock")] {
+        let file = fs::File::open(lock).unwrap();
+        file.try_lock().unwrap();
+        assert_eq!(invoke_park_json(&h.home, RESUME, None, 3)["reason"], "busy");
+    }
+    for name in [
+        "mnemosyne.db-wal",
+        "mnemosyne.db-shm",
+        "mnemosyne.db-journal",
+        ".offline-recovery-witness-v1",
+    ] {
+        let side = h.d.join(name);
+        fs::write(&side, b"synthetic").unwrap();
+        invoke_park_json(&h.home, RESUME, None, 3);
+        assert_eq!(fs::read(&side).unwrap(), b"synthetic");
+        fs::remove_file(side).unwrap();
+    }
+    for file in [
+        &h.handoff,
+        &h.profile,
+        &h.w.join(".codex/config.toml"),
+        &h.w.join(".git/info/exclude"),
+    ] {
+        let bytes = fs::read(file).unwrap();
+        fs::write(file, b"").unwrap();
+        invoke_park_json(&h.home, RESUME, None, 3);
+        fs::write(file, bytes).unwrap();
+    }
+    let ep = h.runtime_instance_dir().join("endpoint.json");
+    write_private_file_atomic(&ep, b"synthetic").unwrap();
+    invoke_park_json(&h.home, RESUME, None, 3);
+    assert_eq!(fs::read(&ep).unwrap(), b"synthetic");
+    fs::remove_file(ep).unwrap();
+    let saved = h._temp.0.join("saved-db");
+    fs::rename(&db, &saved).unwrap();
+    invoke_park_json(&h.home, RESUME, None, 3);
+    assert!(!db.exists());
+    fs::copy(&saved, &db).unwrap();
+    invoke_park_json(&h.home, RESUME, None, 3);
+    fs::remove_file(&db).unwrap();
+    fs::rename(saved, &db).unwrap();
+    assert!(before == dir_snapshot(&h.f));
+    assert_eq!(diag, fs::read(l).unwrap());
+    let slot =
+        h.d.join("agent-credentials")
+            .join(format!("{}.token", h.credential_id));
+    fs::write(slot, b"unavailable").unwrap();
+    let v = invoke_park_json(&h.home, RESUME, None, 1);
+    assert!(matches!(
+        v["reason"].as_str(),
+        Some("start_failed" | "start_unknown")
+    ));
+    let pending = h.f.join("resume-pending-v1.json");
+    let bytes = fs::read_to_string(&pending).unwrap();
+    assert!(
+        bytes.len() <= 4096 && !bytes.contains(&h.credential_id) && !bytes.contains("SENTINEL")
+    );
+    let scene = dir_snapshot(&h.f);
+    for op in [RESUME, PARK, PARKED] {
+        assert_eq!(invoke_park_json(&h.home, op, None, 3)["reason"], "pending")
+    }
+    invoke_park_json(&h.home, &["--json", "daily", "status"], None, 1);
+    assert!(scene == dir_snapshot(&h.f));
+    let saved = h._temp.0.join("original-target");
+    fs::rename(&h.profile, &saved).unwrap();
+    let target: Value = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+    invoke_remember_json(&h.home, &serde_json::to_vec(&target["target"]).unwrap(), 1);
+    assert!(!h.profile.exists());
+    fs::rename(saved, &h.profile).unwrap();
+    fs::write(&pending, b"{}").unwrap();
+    let invalid = invoke_park_json(&h.home, &["--json", "daily", "status"], None, 1);
+    assert_eq!(invalid["reasons"], json!(["resume_record_invalid"]));
+    assert_eq!(fs::read(pending).unwrap(), b"{}");
+}
+// Drive only the two normal transitions of our own isolated child. Hold
+// PREPARED for observation, then discard either the request or the final reply.
+#[test]
+fn daily_resume_pipe_loss_never_finishes_the_profile() {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    fn digest(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut hex = String::new();
+        for b in Sha256::digest(bytes) {
+            write!(hex, "{b:02x}").unwrap()
+        }
+        hex
+    }
+    fn receive(mut reader: std::process::ChildStdout) -> (std::process::ChildStdout, Value) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let value = read_frame(&mut reader);
+            let _ = tx.send((reader, value));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(16))
+            .expect("resume fixture frame")
+    }
+    fn read_frame(reader: &mut impl Read) -> Value {
+        let mut header = [0; 4];
+        reader.read_exact(&mut header).unwrap();
+        let n = u32::from_be_bytes(header) as usize;
+        assert!((1..=1024).contains(&n));
+        let mut buf = vec![0; n];
+        reader.read_exact(&mut buf).unwrap();
+        let (version, value): (u8, Value) = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(version, 1);
+        value
+    }
+    fn send(writer: &mut impl std::io::Write, body: String) {
+        let bytes = format!("[1,{body}]");
+        writer
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .unwrap();
+        writer.write_all(bytes.as_bytes()).unwrap();
+        writer.flush().unwrap();
+    }
+    for activate in [false, true] {
+        let mut h = SyntheticParkHarness::new("codex");
+        invoke_park_json(&h.home, PARK, None, 0);
+        h.stop_cleanly_for_teardown();
+        let mut cmd = Command::new(bin_path());
+        isolate_env(&mut cmd, &h.home);
+        let mut child = StdChildGuard(Some(
+            cmd.arg("__daily-resume-child")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        let c = child.0.as_mut().unwrap();
+        let reader = c.stdout.take().unwrap();
+        let mut writer = c.stdin.take().unwrap();
+        let (reader, hello) = receive(reader);
+        let b = hello["Hello"]["b"].as_str().unwrap();
+        let challenge = hello["Hello"]["challenge"].as_str().unwrap();
+        assert_ne!(b, h.instance);
+        let attempt = Uuid::new_v4();
+        let raw = fs::read(&h.handoff).unwrap();
+        let handoff: Value = serde_json::from_slice(&raw).unwrap();
+        let original = fs::read_to_string(&h.profile).unwrap();
+        let next = original.replacen(&h.instance, b, 1);
+        let pending = h.f.join("resume-pending-v1.json");
+        let key = |path: &Path| managed_key(path, false).unwrap();
+        let fields = [
+            ("attempt", attempt.to_string()),
+            ("previous", h.instance.clone()),
+            ("candidate", b.to_owned()),
+            ("profile_key", key(&h.profile)),
+            ("profile_sha256", digest(original.as_bytes())),
+            ("next_profile_sha256", digest(next.as_bytes())),
+            ("handoff_key", key(&h.handoff)),
+            ("handoff_sha256", digest(&raw)),
+            ("database_key", key(&h.d.join("mnemosyne.db"))),
+            ("config_lock_key", key(&h.d.join("workspace-config.lock"))),
+            (
+                "delivery_sha256",
+                handoff["delivery_sha256"].as_str().unwrap().to_owned(),
+            ),
+            (
+                "old_auth_key",
+                key(&h.runtime_instance_dir().join("auth.token")),
+            ),
+            (
+                "agent_slot_key",
+                key(&h
+                    .d
+                    .join("agent-credentials")
+                    .join(format!("{}.token", h.credential_id))),
+            ),
+        ];
+        let mut data = String::from("{\"version\":1");
+        for (k, v) in fields {
+            data.push_str(&format!(",\"{k}\":\"{v}\""))
+        }
+        data.push('}');
+        write_private_file_atomic(&pending, data.as_bytes()).unwrap();
+        let scene = dir_snapshot(&h.f);
+        let pk = key(&pending);
+        let hash = digest(data.as_bytes());
+        send(
+            &mut writer,
+            format!(
+                "{{\"Arm\":{{\"b\":\"{b}\",\"challenge\":\"{challenge}\",\"attempt\":\"{attempt}\",\"key\":\"{pk}\",\"hash\":\"{hash}\",\"millis\":14500}}}}"
+            ),
+        );
+        let (reader, prepared) = receive(reader);
+        assert_eq!(prepared, json!({"Prepared":{"b":b,"attempt":attempt}}));
+        let status = invoke_park_json(&h.home, &["--json", "daily", "status"], None, 3);
+        assert_eq!(status["reasons"], json!(["resume_pending_observed"]));
+        assert_eq!(
+            invoke_park_json(&h.home, RESUME, None, 3)["reason"],
+            "pending"
+        );
+        if activate {
+            let lock = open_configuration_lock(&h.d).unwrap();
+            lock.try_lock().unwrap();
+            drop(reader);
+            send(
+                &mut writer,
+                format!("{{\"Activate\":{{\"b\":\"{b}\",\"attempt\":\"{attempt}\"}}}}"),
+            );
+            // The fixture has no acknowledgment. Wait for ordinary management via a
+            // bounded read-only probe, never send a second ACTIVATE.
+            let end = std::time::Instant::now() + Duration::from_secs(7);
+            loop {
+                let mut inspect = cli_command(
+                    &h.d,
+                    Some(&h.r),
+                    None,
+                    &["identity", "get-project", &h.project_id],
+                );
+                isolate_env(&mut inspect, &h.home);
+                if inspect.output().unwrap().status.success() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end);
+                thread::sleep(Duration::from_millis(100));
+            }
+            drop(lock);
+            h.admin_run(&["stop", "--expect-instance", b]);
+        }
+        drop(writer);
+        assert!(await_daemon_exit(&mut child).is_some());
+        assert!(scene == dir_snapshot(&h.f));
+        assert!(!h.runtime_instance_dir().join("endpoint.json").exists());
+    }
+}
 const PARKED: &[&str] = &["--json", "daily", "parked"];
 
 fn isolate_env(cmd: &mut Command, home: &Path) {
@@ -57,8 +459,8 @@ fn invoke_park_json(
     assert_eq!(v["version"], 1);
     assert_eq!(
         v.as_object().unwrap().len(),
-        7,
-        "must have 7 fixed keys: {v}"
+        if args.contains(&"resume") { 6 } else { 7 },
+        "fixed keys: {v}"
     );
     assert!(!v.to_string().contains("SENTINEL"));
     v
@@ -235,6 +637,11 @@ impl SyntheticParkHarness {
             "read",
             "--agent-credential",
             &credential_id,
+            "--idle-timeout-secs",
+            "45",
+            "--max-runtime-secs",
+            "90",
+            "--exit-on-auth-failure",
             "--confirm",
         ]);
 
@@ -383,9 +790,17 @@ fn daily_park_cli_validation_rejects_invalid_and_never_creates_base() {
     assert_eq!(text.lines().count(), 1);
     assert!(!text.contains("SENTINEL"));
 
-    // No resume/restart subcommands exist.
+    assert_eq!(
+        invoke_park_json(&tmp.0, RESUME, None, 1)["reason"],
+        "unavailable"
+    );
+    assert_eq!(
+        invoke_park_json(&tmp.0, RESUME, Some("SENTINEL"), 2)["reason"],
+        "invalid_input"
+    );
     for args in [
-        &["--json", "daily", "resume", "--confirm"][..],
+        &["--json", "daily", "resume"][..],
+        &["--json", "daily", "resume", "--confirm", "--confirm"],
         &["--json", "daily", "restart", "--confirm"][..],
     ] {
         let mut c = Command::new(bin_path());

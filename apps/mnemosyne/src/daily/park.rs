@@ -4,6 +4,8 @@
 //! Trusted local operator only. Never creates `F`, locks, or config files;
 //! never reads ordinary credentials, opens SQLite, or retries shutdown.
 
+#[path = "resume.rs"]
+pub(super) mod resume;
 use std::{
     env,
     fs::{self, TryLockError},
@@ -395,6 +397,12 @@ pub(super) fn dispatch(
         return Report::invalid_input().finish(action, json);
     }
 
+    if let Ok(mut store) = Store::open()
+        && store.load_resume() == Ok(true)
+    {
+        return Report::attention(ShutdownState::NotSent, HandoffState::Unknown, "pending")
+            .finish(action, json);
+    }
     let is_park = action == "park";
     let total_deadline = entry
         + if is_park {

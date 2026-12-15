@@ -114,6 +114,27 @@ pub use windows_checked::BackgroundChild;
 #[cfg(unix)]
 pub type BackgroundChild = std::process::Child;
 
+pub fn spawn_resume(
+    exe: &Path,
+) -> std::io::Result<(BackgroundChild, std::io::PipeReader, std::io::PipeWriter)> {
+    let (reader, out) = std::io::pipe()?;
+    let (input, writer) = std::io::pipe()?;
+    let args = [OsString::from("__daily-resume-child")];
+    #[cfg(windows)]
+    let child = windows_checked::launch_with_input(exe, &args, out, Some(input))?;
+    #[cfg(unix)]
+    let child = {
+        use std::os::unix::process::CommandExt;
+        Command::new(exe)
+            .args(args)
+            .process_group(0)
+            .stdin(input)
+            .stdout(out)
+            .stderr(Stdio::null())
+            .spawn()?
+    };
+    Ok((child, reader, writer))
+}
 pub struct Launch {
     pub child: BackgroundChild,
     pub reader: std::io::PipeReader,
