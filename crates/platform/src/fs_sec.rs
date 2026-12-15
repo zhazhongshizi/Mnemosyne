@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 use crate::error::PlatformError;
 
+pub mod daily;
+
 /// Creates a directory if absent with owner-only permissions/DACL, then strictly verifies it.
 ///
 /// Security invariant (ADR-002 §3, ADR-006 §2):
@@ -825,6 +827,10 @@ mod win_acl {
     }
 
     pub(super) fn create_private_dir(path: &Path) -> Result<(), PlatformError> {
+        create_exclusive(path).map(|_| ())
+    }
+
+    pub(super) fn create_exclusive(path: &Path) -> Result<bool, PlatformError> {
         let user = current_user_sid_string()?;
         let sd = sddl_descriptor(&format!(
             "D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -859,8 +865,9 @@ mod win_acl {
                     detail: err.to_string(),
                 });
             }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn grant_everyone_read_for_testing(
@@ -897,6 +904,17 @@ mod win_acl {
         path: &Path,
         protected: bool,
     ) -> Result<(), PlatformError> {
+        inspect_acl(file, path, protected, None)
+    }
+
+    // Some(true) is the selected app base, Some(false) an existing ancestor.
+    // The original private-file/dir policy (None) stays strict.
+    pub(super) fn inspect_acl(
+        file: &fs::File,
+        path: &Path,
+        protected: bool,
+        base: Option<bool>,
+    ) -> Result<(), PlatformError> {
         let user_sid = current_user_sid_string()?;
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
@@ -924,7 +942,17 @@ mod win_acl {
         let _sd_guard = LocalFreeGuard(sd);
         let trusted =
             |sid: &str| sid == user_sid || sid == SID_LOCAL_SYSTEM || sid == SID_BUILTIN_ADMINS;
-        if owner.is_null() || !trusted(&psid_to_string(owner)?) {
+        let owner_sid = if owner.is_null() {
+            String::new()
+        } else {
+            psid_to_string(owner)?
+        };
+        const INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        if match base {
+            Some(true) => owner_sid != user_sid,
+            Some(false) => !trusted(&owner_sid) && owner_sid != INSTALLER,
+            None => !trusted(&owner_sid),
+        } {
             return Err(PlatformError::PermissionTooBroad {
                 path: path.to_path_buf(),
                 detail: "opened object has an untrusted owner".to_owned(),
@@ -989,6 +1017,29 @@ mod win_acl {
             let allowed = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
             let sid_ptr: PSID = unsafe { (&raw const (*allowed).SidStart) as PSID };
             let sid_str = psid_to_string(sid_ptr)?;
+            if let Some(leaf) = base {
+                use windows_sys::Win32::Storage::FileSystem::*;
+                // SAFETY: the validated allowed ACE remains within the live descriptor.
+                let mask = unsafe { (*allowed).Mask };
+                let mut dangerous = DELETE
+                    | WRITE_DAC
+                    | WRITE_OWNER
+                    | FILE_DELETE_CHILD
+                    | FILE_WRITE_ATTRIBUTES
+                    | FILE_WRITE_EA
+                    | windows_sys::Win32::Foundation::GENERIC_ALL
+                    | GENERIC_WRITE;
+                // Creating siblings on an ancestor does not allow replacing an existing child.
+                if leaf {
+                    dangerous |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+                }
+                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+                    || mask & dangerous == 0
+                    || sid_str == INSTALLER
+                {
+                    continue;
+                }
+            }
             if !trusted(&sid_str) {
                 return Err(PlatformError::PermissionTooBroad {
                     path: path.to_path_buf(),
@@ -1003,7 +1054,7 @@ mod win_acl {
             }
         }
 
-        if !saw_current_user && user_sid != SID_LOCAL_SYSTEM {
+        if base.is_none() && !saw_current_user && user_sid != SID_LOCAL_SYSTEM {
             return Err(PlatformError::PermissionTooBroad {
                 path: path.to_path_buf(),
                 detail: "DACL does not grant access to current user SID".to_owned(),

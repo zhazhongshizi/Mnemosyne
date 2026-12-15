@@ -1543,3 +1543,6 @@ mod bridge_lifecycle;
 
 #[path = "support/overview.rs"]
 mod overview;
+
+#[path = "support/daily.rs"]
+mod daily;

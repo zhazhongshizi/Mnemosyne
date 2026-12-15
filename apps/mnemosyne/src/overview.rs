@@ -32,7 +32,7 @@ const STDIN_WAIT_BUDGET: Duration = Duration::from_secs(1);
 
 const FALLBACK_JSON_LINE: &[u8] = b"{\"version\":1,\"result\":\"unavailable\",\"reasons\":[\"invalid_response\"],\"server\":null,\"local\":null,\"unobserved\":{\"app_loaded\":\"unknown\",\"approval\":\"unknown\",\"bridge\":\"unknown\",\"credential_possession\":\"unknown\"}}\n";
 
-const OTHER_SUBCOMMANDS: &[&[u8]] = &[
+pub(super) const OTHER_SUBCOMMANDS: &[&[u8]] = &[
     b"workspace-config",
     b"daemon",
     b"start",
@@ -156,16 +156,9 @@ async fn execute(deadline: Instant) -> OverviewCliReport {
     let Ok(query) = OverviewStdinInput::parse_strict(&raw_stdin) else {
         return OverviewCliReport::invalid_input();
     };
-    let data_path = Path::new(&query.data_dir);
-    let runtime_path = Path::new(&query.runtime_dir);
-    let workspace_path = Path::new(&query.workspace_root);
-    if validate_local_path(data_path).is_err()
-        || validate_local_path(runtime_path).is_err()
-        || validate_local_path(workspace_path).is_err()
-    {
+    if !valid_paths(&query) {
         return OverviewCliReport::invalid_input();
     }
-
     let control = match OverviewControl::open_before(
         PathBuf::from(&query.data_dir),
         PathBuf::from(&query.runtime_dir),
@@ -179,7 +172,20 @@ async fn execute(deadline: Instant) -> OverviewCliReport {
         Ok(ctrl) => ctrl,
         Err(reason) => return OverviewCliReport::unavailable(reason),
     };
+    observe(&query, &control, deadline).await
+}
 
+pub(super) fn valid_paths(query: &OverviewStdinInput) -> bool {
+    [&query.data_dir, &query.runtime_dir, &query.workspace_root]
+        .into_iter()
+        .all(|path| validate_local_path(Path::new(path)).is_ok())
+}
+
+pub(super) async fn observe(
+    query: &OverviewStdinInput,
+    control: &OverviewControl,
+    deadline: Instant,
+) -> OverviewCliReport {
     let request_id = Uuid::new_v4();
     let Some(proof_input) = encode_workspace_proof_input(
         request_id,
@@ -254,12 +260,12 @@ async fn execute(deadline: Instant) -> OverviewCliReport {
         .unwrap_or_else(|_| OverviewCliReport::unavailable(OverviewFatalReason::InvalidResponse))
 }
 
-enum StdinFailure {
+pub(super) enum StdinFailure {
     InvalidInput,
     Fatal(OverviewFatalReason),
 }
 
-async fn read_stdin_bounded(deadline: Instant) -> Result<Vec<u8>, StdinFailure> {
+pub(super) async fn read_stdin_bounded(deadline: Instant) -> Result<Vec<u8>, StdinFailure> {
     let Some(remaining) = deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())

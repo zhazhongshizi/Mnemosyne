@@ -172,6 +172,24 @@ impl OverviewControl {
         expected_instance: Uuid,
         backend: OverviewBackend,
     ) -> Result<Self, OverviewFatalReason> {
+        Self::open_inner(
+            data_dir,
+            runtime_base,
+            workspace_root,
+            expected_instance,
+            backend,
+            false,
+        )
+    }
+
+    fn open_inner(
+        data_dir: &Path,
+        runtime_base: &Path,
+        workspace_root: &Path,
+        expected_instance: Uuid,
+        backend: OverviewBackend,
+        binding: bool,
+    ) -> Result<Self, OverviewFatalReason> {
         if expected_instance.is_nil() {
             return Err(OverviewFatalReason::UnsafeTarget);
         }
@@ -252,13 +270,18 @@ impl OverviewControl {
         if !publication_is_live(&paths, &ep) {
             return Err(OverviewFatalReason::PublicationUnverified);
         }
-        if ep.instance_id != expected_instance || ep.credential_backend != expected_backend_kind {
+        let mismatch =
+            ep.instance_id != expected_instance || ep.credential_backend != expected_backend_kind;
+        if mismatch && !binding {
             return Err(OverviewFatalReason::TargetChanged);
         }
-
         let keys = target_keys(&paths).map_err(|_| OverviewFatalReason::UnsafeTarget)?;
         if keys[0] != data_key || keys[1] != runtime_base_key {
-            return Err(OverviewFatalReason::TargetChanged);
+            return Err(if binding {
+                OverviewFatalReason::PublicationUnverified
+            } else {
+                OverviewFatalReason::TargetChanged
+            });
         }
         verify_live_publication(&paths, &keys, &ep)
             .map_err(|_| OverviewFatalReason::PublicationUnverified)?;
@@ -268,7 +291,7 @@ impl OverviewControl {
             OverviewBackend::OsKeyring => CredentialPolicy::OsKeyringOnly,
         };
 
-        Ok(Self {
+        let control = Self {
             inner: Arc::new(OverviewTarget {
                 raw_data_dir: data_dir.to_path_buf(),
                 raw_runtime_base: runtime_base.to_path_buf(),
@@ -286,7 +309,16 @@ impl OverviewControl {
                 #[cfg(test)]
                 connects: Default::default(),
             }),
-        })
+        };
+        if mismatch {
+            // Only a stable, independently verified publication mismatch
+            // can be classified as a binding conflict before credential load.
+            control
+                .verify_unchanged()
+                .map_err(|_| OverviewFatalReason::PublicationUnverified)?;
+            return Err(OverviewFatalReason::TargetChanged);
+        }
+        Ok(control)
     }
 
     /// Runs `OverviewControl::open` in an isolated blocking task bounded by `deadline`.
@@ -298,14 +330,70 @@ impl OverviewControl {
         backend: OverviewBackend,
         deadline: Instant,
     ) -> Result<Self, OverviewFatalReason> {
+        Self::open_before_inner(
+            [data_dir, runtime_base, workspace_root],
+            expected_instance,
+            backend,
+            deadline,
+            false,
+        )
+        .await
+    }
+
+    /// Same opening pipeline, but distinguishes a stable pre-load binding
+    /// conflict from an object changing during verification. No extra request.
+    pub async fn open_binding_before(
+        query: &mnemosyne_protocol::overview::OverviewStdinInput,
+        expected: Option<[&str; 5]>,
+        deadline: Instant,
+    ) -> Result<Self, OverviewFatalReason> {
+        let control = Self::open_before_inner(
+            [
+                (&query.data_dir).into(),
+                (&query.runtime_dir).into(),
+                (&query.workspace_root).into(),
+            ],
+            query.expected_instance,
+            query.backend,
+            deadline,
+            true,
+        )
+        .await?;
+        control.check_binding(expected, deadline).await?;
+        Ok(control)
+    }
+
+    async fn check_binding(
+        &self,
+        expected: Option<[&str; 5]>,
+        deadline: Instant,
+    ) -> Result<(), OverviewFatalReason> {
+        self.verify_unchanged_before(deadline)
+            .await
+            .map_err(|_| OverviewFatalReason::PublicationUnverified)?;
+        remaining_budget(deadline)?;
+        if expected.is_some_and(|keys| keys != self.pinned_objects()) {
+            return Err(OverviewFatalReason::TargetChanged);
+        }
+        Ok(())
+    }
+
+    async fn open_before_inner(
+        [data_dir, runtime_base, workspace_root]: [PathBuf; 3],
+        expected_instance: Uuid,
+        backend: OverviewBackend,
+        deadline: Instant,
+        binding: bool,
+    ) -> Result<Self, OverviewFatalReason> {
         let _ = remaining_budget(deadline)?;
         let handle = tokio::task::spawn_blocking(move || {
-            Self::open(
+            Self::open_inner(
                 &data_dir,
                 &runtime_base,
                 &workspace_root,
                 expected_instance,
                 backend,
+                binding,
             )
         });
         match tokio::time::timeout_at(deadline, handle).await {
@@ -313,6 +401,12 @@ impl OverviewControl {
             Ok(Err(_)) => Err(OverviewFatalReason::RuntimeUnavailable),
             Err(_) => Err(OverviewFatalReason::Timeout),
         }
+    }
+
+    /// Local comparison only. Never include these identities in an operator report.
+    pub fn pinned_objects(&self) -> [&str; 5] {
+        let [data, base, runtime, lock] = self.inner.keys.each_ref().map(String::as_str);
+        [data, base, runtime, lock, self.workspace_object_key()]
     }
 
     pub fn paths(&self) -> &ResolvedPaths {
@@ -1102,5 +1196,68 @@ mod tests {
         assert_eq!(res2, Err(OverviewFatalReason::TargetChanged));
         assert_eq!(ctrl2.inner.loads.load(Ordering::Relaxed), 1);
         assert_eq!(ctrl2.inner.connects.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn daily_preload_conflict_or_lost_publication_never_loads_or_connects() {
+        let mut f = TransportFixture::new(OverviewBackend::OsKeyring).await;
+        let ctrl = OverviewControl::open(
+            &f.data,
+            &f.runtime,
+            &f.workspace,
+            f.instance,
+            OverviewBackend::OsKeyring,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for i in 0..5 {
+            let mut keys = ctrl.pinned_objects();
+            keys[i] = "different";
+            assert_eq!(
+                ctrl.check_binding(Some(keys), deadline).await,
+                Err(OverviewFatalReason::TargetChanged)
+            );
+        }
+        drop(f.publication.take());
+        assert_eq!(
+            ctrl.check_binding(Some(["different"; 5]), deadline).await,
+            Err(OverviewFatalReason::PublicationUnverified)
+        );
+        assert_eq!(ctrl.inner.loads.load(Ordering::Relaxed), 0);
+        assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn daily_controlled_locked_or_missing_store_does_not_fallback() {
+        let f = TransportFixture::new(OverviewBackend::OsKeyring).await;
+        for error in [
+            PlatformError::CredentialNotFound("missing".into()),
+            PlatformError::InsecureCredentialStorage("locked".into()),
+        ] {
+            let ctrl = OverviewControl::open(
+                &f.data,
+                &f.runtime,
+                &f.workspace,
+                f.instance,
+                OverviewBackend::OsKeyring,
+            )
+            .unwrap();
+            let res = ctrl
+                .overview_with_loader(
+                    OverviewHopParams {
+                        request_id: Uuid::new_v4(),
+                        project_id: Uuid::new_v4(),
+                        workspace_id: Uuid::new_v4(),
+                        principal_id: Uuid::new_v4(),
+                        workspace_proof: "d".repeat(64),
+                    },
+                    Instant::now() + Duration::from_secs(5),
+                    move |_, _, _| Err(error),
+                )
+                .await;
+            assert_eq!(res, Err(OverviewFatalReason::CredentialUnavailable));
+            assert_eq!(ctrl.inner.loads.load(Ordering::Relaxed), 1);
+            assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 0);
+        }
     }
 }
