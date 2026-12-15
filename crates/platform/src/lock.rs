@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, TryLockError},
-    io::{Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -8,7 +8,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{error::PlatformError, fs_sec::open_private_lock};
+use crate::{
+    error::PlatformError,
+    fs_sec::{
+        daily::{
+            ExistingLockOpenError, open_existing_readonly_lock_handle,
+            verify_handle_matches_path_key,
+        },
+        open_private_lock,
+    },
+};
 
 /// Diagnostic metadata written inside `daemon.lock` AFTER the OS kernel exclusive lock is held.
 ///
@@ -145,6 +154,110 @@ impl DataDirLock {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingLockError {
+    Missing,
+    Busy,
+    KeyMismatch,
+    Unsafe,
+}
+
+/// Non-creating, non-mutating OS lock held on an already-existing `daemon.lock` object.
+/// Opens read-only (`write=false, create=false`), binds the exact PAL object key on the
+/// opened handle, and keeps the OS lock until dropped. Never overwrites diagnostic metadata.
+#[derive(Debug)]
+pub struct HeldExistingLock {
+    file: File,
+    path: PathBuf,
+    expected_key: String,
+}
+
+impl HeldExistingLock {
+    /// Non-blocking exclusive lock on an existing `daemon.lock` matching `expected_key`.
+    pub fn try_lock_exclusive(
+        lock_path: &Path,
+        expected_key: &str,
+    ) -> Result<Self, ExistingLockError> {
+        Self::try_lock_inner(lock_path, expected_key, true)
+    }
+
+    /// Non-blocking shared lock on an existing `daemon.lock` matching `expected_key`.
+    pub fn try_lock_shared(
+        lock_path: &Path,
+        expected_key: &str,
+    ) -> Result<Self, ExistingLockError> {
+        Self::try_lock_inner(lock_path, expected_key, false)
+    }
+
+    fn try_lock_inner(
+        lock_path: &Path,
+        expected_key: &str,
+        exclusive: bool,
+    ) -> Result<Self, ExistingLockError> {
+        let file =
+            open_existing_readonly_lock_handle(lock_path, expected_key).map_err(|e| match e {
+                ExistingLockOpenError::Missing => ExistingLockError::Missing,
+                ExistingLockOpenError::KeyMismatch => ExistingLockError::KeyMismatch,
+                ExistingLockOpenError::Unsafe => ExistingLockError::Unsafe,
+            })?;
+        let lock_res = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match lock_res {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(ExistingLockError::Busy),
+            Err(TryLockError::Error(_)) => return Err(ExistingLockError::Unsafe),
+        }
+        if !verify_handle_matches_path_key(&file, lock_path, expected_key) {
+            let _ = file.unlock();
+            return Err(ExistingLockError::KeyMismatch);
+        }
+        Ok(Self {
+            file,
+            path: lock_path.to_path_buf(),
+            expected_key: expected_key.to_owned(),
+        })
+    }
+
+    /// Re-verifies that the held handle still corresponds to the path and expected object key.
+    pub fn verify_unchanged(&self) -> bool {
+        verify_handle_matches_path_key(&self.file, &self.path, &self.expected_key)
+    }
+
+    /// Reads the last diagnostic metadata from the held lock handle (veto check only).
+    /// Never modifies or truncates the file.
+    pub fn read_diagnostic(&mut self) -> Result<LockDiagnosticMetadata, ExistingLockError> {
+        if !self.verify_unchanged() {
+            return Err(ExistingLockError::KeyMismatch);
+        }
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| ExistingLockError::Unsafe)?;
+        let mut bytes = Vec::new();
+        (&self.file)
+            .take(1025)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ExistingLockError::Unsafe)?;
+        if bytes.len() > 1024 {
+            return Err(ExistingLockError::Unsafe);
+        }
+        let diag = serde_json::from_slice::<LockDiagnosticMetadata>(&bytes)
+            .map_err(|_| ExistingLockError::Unsafe)?;
+        if !self.verify_unchanged() {
+            return Err(ExistingLockError::KeyMismatch);
+        }
+        Ok(diag)
+    }
+}
+
+impl Drop for HeldExistingLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 impl Drop for DataDirLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
@@ -241,5 +354,85 @@ mod tests {
         FAILURE.set(Some(Step::Sync));
         drop(DataDirLock::try_acquire(&p.lock_file, Uuid::new_v4()).unwrap());
         assert!(FAILURE.get().is_none());
+    }
+
+    #[test]
+    fn held_existing_lock_never_creates_or_mutates_and_binds_exact_object() {
+        use crate::workspace::managed_key;
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("mnem-held-lock-{}", Uuid::new_v4()));
+        ensure_private_dir(&root).unwrap();
+        let _fixture = Fixture(root.clone());
+        let root = fs::canonicalize(root).unwrap();
+        let lock_path = root.join("daemon.lock");
+
+        // Missing file -> Missing, never created.
+        assert_eq!(
+            HeldExistingLock::try_lock_exclusive(&lock_path, "0:0").unwrap_err(),
+            ExistingLockError::Missing
+        );
+        assert!(!lock_path.exists());
+
+        // Acquire with daemon lock, verify busy on both exclusive & shared.
+        let id = Uuid::new_v4();
+        let daemon_lock = DataDirLock::try_acquire(&lock_path, id).unwrap();
+        let key = managed_key(&lock_path, false).unwrap();
+        assert_eq!(
+            HeldExistingLock::try_lock_exclusive(&lock_path, &key).unwrap_err(),
+            ExistingLockError::Busy
+        );
+        assert_eq!(
+            HeldExistingLock::try_lock_shared(&lock_path, &key).unwrap_err(),
+            ExistingLockError::Busy
+        );
+        assert_eq!(
+            HeldExistingLock::try_lock_exclusive(&lock_path, "wrong:key").unwrap_err(),
+            ExistingLockError::KeyMismatch
+        );
+
+        // Release daemon lock -> acquire exclusive non-mutating lock and verify diagnostics intact.
+        drop(daemon_lock);
+        let original = fs::read(&lock_path).unwrap();
+        let mut held = HeldExistingLock::try_lock_exclusive(&lock_path, &key).unwrap();
+        assert!(held.verify_unchanged());
+        let diag = held.read_diagnostic().unwrap();
+        assert_eq!(diag.instance_id, id);
+        // While held exclusively, another daemon or shared reader must see Busy/AlreadyLocked.
+        assert!(matches!(
+            DataDirLock::try_acquire(&lock_path, Uuid::new_v4()),
+            Err(PlatformError::AlreadyLocked(_))
+        ));
+        assert_eq!(
+            HeldExistingLock::try_lock_shared(&lock_path, &key).unwrap_err(),
+            ExistingLockError::Busy
+        );
+        drop(held);
+        assert_eq!(fs::read(&lock_path).unwrap(), original);
+
+        // Shared locks allow concurrent read-only readers and block exclusive writers.
+        let mut s1 = HeldExistingLock::try_lock_shared(&lock_path, &key).unwrap();
+        let mut s2 = HeldExistingLock::try_lock_shared(&lock_path, &key).unwrap();
+        assert_eq!(s1.read_diagnostic().unwrap().instance_id, id);
+        assert_eq!(s2.read_diagnostic().unwrap().instance_id, id);
+        assert!(matches!(
+            DataDirLock::try_acquire(&lock_path, Uuid::new_v4()),
+            Err(PlatformError::AlreadyLocked(_))
+        ));
+        drop(s1);
+        drop(s2);
+
+        // Replacing lock object (even with identical bytes) fails with KeyMismatch.
+        fs::rename(&lock_path, root.join("old-daemon.lock")).unwrap();
+        write_private_file_atomic(&lock_path, &original).unwrap();
+        assert_ne!(managed_key(&lock_path, false).unwrap(), key);
+        assert_eq!(
+            HeldExistingLock::try_lock_exclusive(&lock_path, &key).unwrap_err(),
+            ExistingLockError::KeyMismatch
+        );
     }
 }

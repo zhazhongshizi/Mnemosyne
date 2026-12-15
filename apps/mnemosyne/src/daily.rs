@@ -1,4 +1,6 @@
 //! Trusted local operator only. Stored identifiers never confer authority.
+mod park;
+
 use crate::overview::{self, StdinFailure};
 use mnemosyne_bridge::control::OverviewControl;
 use mnemosyne_platform::fs_sec::daily::{Failure, Store};
@@ -19,14 +21,14 @@ type Query = OverviewStdinInput;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Pins {
-    app_base: String,
-    profile_dir: String,
-    data: String,
-    runtime_base: String,
-    runtime_dir: String,
-    daemon_lock: String,
-    workspace: String,
+pub(super) struct Pins {
+    pub(super) app_base: String,
+    pub(super) profile_dir: String,
+    pub(super) data: String,
+    pub(super) runtime_base: String,
+    pub(super) runtime_dir: String,
+    pub(super) daemon_lock: String,
+    pub(super) workspace: String,
 }
 
 impl Pins {
@@ -43,6 +45,20 @@ impl Pins {
             workspace: w.into(),
         })
     }
+    pub(super) fn valid_key(s: &str) -> bool {
+        let Some((a, b)) = s.split_once(':') else {
+            return false;
+        };
+        let (Ok(volume), Ok(object)) = (u64::from_str_radix(a, 16), u128::from_str_radix(b, 16))
+        else {
+            return false;
+        };
+        if cfg!(windows) {
+            *s == format!("{volume:x}:{object:032x}")
+        } else {
+            object <= u128::from(u64::MAX) && *s == format!("{volume:x}:{object:x}")
+        }
+    }
     fn valid(&self) -> bool {
         [
             &self.app_base,
@@ -54,33 +70,19 @@ impl Pins {
             &self.workspace,
         ]
         .into_iter()
-        .all(|s| {
-            let Some((a, b)) = s.split_once(':') else {
-                return false;
-            };
-            let (Ok(volume), Ok(object)) =
-                (u64::from_str_radix(a, 16), u128::from_str_radix(b, 16))
-            else {
-                return false;
-            };
-            if cfg!(windows) {
-                *s == format!("{volume:x}:{object:032x}")
-            } else {
-                object <= u128::from(u64::MAX) && *s == format!("{volume:x}:{object:x}")
-            }
-        })
+        .all(|s| Self::valid_key(s))
     }
 }
 
 #[derive(Serialize)]
-struct Profile {
-    version: u8,
-    target: Query,
-    client: Client,
-    pins: Pins,
+pub(super) struct Profile {
+    pub(super) version: u8,
+    pub(super) target: Query,
+    pub(super) client: Client,
+    pub(super) pins: Pins,
 }
 impl Profile {
-    fn parse(bytes: &[u8]) -> Result<Self, Failure> {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, Failure> {
         // Keep the original target bytes. A Value round trip would silently
         // collapse duplicate keys and lose the nested v1 input size limit.
         #[derive(Deserialize)]
@@ -115,11 +117,11 @@ impl Profile {
     }
 }
 
-struct Outcome {
-    code: u8,
-    binding: &'static str,
-    reasons: Vec<String>,
-    client: Option<Client>,
+pub(super) struct Outcome {
+    pub(super) code: u8,
+    pub(super) binding: &'static str,
+    pub(super) reasons: Vec<String>,
+    pub(super) client: Option<Client>,
 }
 impl Outcome {
     fn error(code: u8, binding: &'static str, reason: &'static str) -> Self {
@@ -178,7 +180,8 @@ impl From<Failure> for Outcome {
 }
 
 pub(super) fn dispatch() -> Option<ExitCode> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let entry = Instant::now();
+    let deadline = entry + Duration::from_secs(5);
     let raw: Vec<_> = env::args_os().skip(1).collect();
     let args: Vec<_> = raw.iter().map(|s| s.as_encoded_bytes()).collect();
     let mut i = 0;
@@ -205,6 +208,8 @@ pub(super) fn dispatch() -> Option<ExitCode> {
     let action = match args.get(i + 1).copied() {
         Some(b"status") => "status",
         Some(b"remember") => "remember",
+        Some(b"park") => return Some(park::dispatch(&args, "park", json, entry)),
+        Some(b"parked") => return Some(park::dispatch(&args, "parked", json, entry)),
         _ => "unknown",
     };
     let valid = matches!(
@@ -372,7 +377,7 @@ fn timed(e: Failure, deadline: Instant) -> Outcome {
     }
 }
 
-fn qualify(
+pub(super) fn qualify(
     report: OverviewCliReport,
     expected: Option<Client>,
     binding: &'static str,

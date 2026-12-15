@@ -13,8 +13,10 @@ use mnemosyne_protocol::{
 use crate::http_client::{LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once};
 
 mod overview;
+mod park;
 mod targeted;
 pub use overview::OverviewControl;
+pub use park::{BoundShutdown, BoundShutdownOutcome};
 pub use targeted::TargetedControl;
 
 /// Client errors returned by `ControlClient` and `StdioMcpBridge`.

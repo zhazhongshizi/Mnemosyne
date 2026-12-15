@@ -1,7 +1,7 @@
 //! Workspace configuration is delivery, never an authorization source.
 #[path = "../../../../plugins/workspace_config.rs"]
 mod adapters;
-mod install;
+pub(crate) mod install;
 pub(crate) mod observe;
 
 use clap::{Args, ValueEnum};
