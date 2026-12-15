@@ -881,8 +881,12 @@ fn daily_parked_offline_fault_cases_preserve_scene_and_never_fabricate_handoff()
     );
 
     // 2. Shutdown receipt with failures -> exit 1 failed/shutdown_failed!
+    // Keep the original receipt object alive across replacements so Unix cannot recycle its inode.
     let receipt_path = inst_dir.join("shutdown.json");
+    let orig_receipt_key = managed_key(&receipt_path, false).unwrap();
     let orig_receipt = fs::read(&receipt_path).unwrap();
+    let orig_receipt_alive = h.r.join("orig-shutdown-alive.json");
+    fs::rename(&receipt_path, &orig_receipt_alive).unwrap();
     let mut failed_receipt: Value = serde_json::from_slice(&orig_receipt).unwrap();
     failed_receipt["failures"] = json!(["wal_checkpoint"]);
     write_private_file_atomic(&receipt_path, &serde_json::to_vec(&failed_receipt).unwrap())
@@ -891,17 +895,15 @@ fn daily_parked_offline_fault_cases_preserve_scene_and_never_fabricate_handoff()
     assert_eq!(v["result"], "failed");
     assert_eq!(v["shutdown"], "failed");
     assert_eq!(v["reason"], "shutdown_failed");
-    // Restore original receipt (note: atomic write changes shutdown.json object key!).
-    // So verify that restored receipt with NEW object key is rejected as binding_changed!
-    let saved_receipt = h.r.join("saved-shutdown.json");
-    fs::rename(&receipt_path, &saved_receipt).unwrap();
+    // Restore original receipt bytes onto a distinct object key -> rejected as binding_changed!
     write_private_file_atomic(&receipt_path, &orig_receipt).unwrap();
+    assert_ne!(managed_key(&receipt_path, false).unwrap(), orig_receipt_key);
     let v = invoke_park_json(&h.home, PARKED, None, 3);
     assert_eq!(v["result"], "attention");
     assert_eq!(v["shutdown"], "clean");
     assert_eq!(v["handoff"], "unknown");
     assert_eq!(v["reason"], "binding_changed");
-    fs::remove_file(&saved_receipt).unwrap();
+    fs::remove_file(&orig_receipt_alive).unwrap();
 
     // Re-sync handoff's shutdown_key to current receipt_path so we can test the remaining cases.
     let mut synced: Value = serde_json::from_slice(&orig_handoff).unwrap();
