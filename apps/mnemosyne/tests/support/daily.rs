@@ -1,6 +1,10 @@
 use super::*;
 use std::io::Write as _;
 
+#[cfg(windows)]
+#[path = "../../../../crates/platform/tests/support/daily_base.rs"]
+mod daily_base;
+
 const REMEMBER: &[&str] = &["--json", "daily", "remember", "--stdin", "--confirm"];
 const STATUS: &[&str] = &["--json", "daily", "status"];
 
@@ -157,6 +161,12 @@ fn roundtrip(client: &str) {
     let base = fs::canonicalize(&temp.0).unwrap();
     let home = base.join("用户 home");
     let u = home.join("Library").join("Application Support");
+    #[cfg(windows)]
+    {
+        ensure_private_dir(u.parent().unwrap()).unwrap();
+        daily_base::create_user_base(&u);
+    }
+    #[cfg(unix)]
     ensure_private_dir(&u).unwrap();
     let f = u.join("mnemosyne-daily");
     let profile = f.join("target-v1.json");

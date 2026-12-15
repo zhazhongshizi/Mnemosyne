@@ -471,6 +471,10 @@ impl Store {
     }
 }
 
+#[cfg(all(test, windows))]
+#[path = "../../tests/support/daily_base.rs"]
+mod daily_base;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,8 +489,14 @@ mod tests {
             let dir = root.join(format!("mnem-daily-test-{}", Uuid::new_v4()));
             ensure_private_dir(&dir).unwrap();
             let f = Self(dir);
-            ensure_private_dir(&f.u()).unwrap();
+            f.create_base();
             f
+        }
+        fn create_base(&self) {
+            #[cfg(windows)]
+            daily_base::create_user_base(&self.u());
+            #[cfg(unix)]
+            ensure_private_dir(&self.u()).unwrap();
         }
         fn u(&self) -> PathBuf {
             self.0.join("U")
@@ -532,7 +542,7 @@ mod tests {
         let mut s = f.open();
         fs::rename(f.u(), f.0.join("old")).unwrap();
         assert!(Store::at(f.u()).is_err());
-        ensure_private_dir(&f.u()).unwrap();
+        f.create_base();
         assert_eq!(s.verify(), Err(Invalid));
         assert_eq!(s.prepare(end()), Err(Invalid));
         assert!(!s.dir.exists());
@@ -641,7 +651,11 @@ mod tests {
             let path = if replace_base { f.u() } else { s.dir.clone() };
             let res = s.publish(b"private".to_vec(), end(), |_| {
                 fs::rename(&path, f.0.join("saved")).unwrap();
-                ensure_private_dir(&path).unwrap();
+                if replace_base {
+                    f.create_base();
+                } else {
+                    ensure_private_dir(&path).unwrap();
+                }
                 true
             });
             assert_eq!(res, Err(Invalid));
