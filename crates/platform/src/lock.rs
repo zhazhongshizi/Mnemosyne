@@ -243,12 +243,31 @@ impl HeldExistingLock {
         if bytes.len() > 1024 {
             return Err(ExistingLockError::Unsafe);
         }
-        let diag = serde_json::from_slice::<LockDiagnosticMetadata>(&bytes)
+        let text = std::str::from_utf8(&bytes).map_err(|_| ExistingLockError::Unsafe)?;
+        if !text.trim_ascii_start().starts_with('{') {
+            return Err(ExistingLockError::Unsafe);
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StrictLockDiagnostic {
+            pid: u32,
+            instance_id: String,
+            locked_at_unix_ms: u64,
+        }
+        let strict = serde_json::from_slice::<StrictLockDiagnostic>(&bytes)
             .map_err(|_| ExistingLockError::Unsafe)?;
+        let instance_id = Uuid::parse_str(&strict.instance_id)
+            .ok()
+            .filter(|id| !id.is_nil() && id.to_string() == strict.instance_id)
+            .ok_or(ExistingLockError::Unsafe)?;
         if !self.verify_unchanged() {
             return Err(ExistingLockError::KeyMismatch);
         }
-        Ok(diag)
+        Ok(LockDiagnosticMetadata {
+            pid: strict.pid,
+            instance_id,
+            locked_at_unix_ms: strict.locked_at_unix_ms,
+        })
     }
 }
 

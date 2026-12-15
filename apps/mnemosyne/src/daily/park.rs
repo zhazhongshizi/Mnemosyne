@@ -31,11 +31,12 @@ use mnemosyne_platform::{
     workspace::{canonical_workspace, managed_key, validate_local_path},
 };
 use mnemosyne_protocol::{
-    ShutdownOutcome,
+    ShutdownFailure, ShutdownOutcome,
     identity::WorkspaceLocation,
     overview::{
         OverviewBackend, OverviewCliReport, OverviewClientKind, OverviewFatalReason,
         OverviewFilesState, OverviewReceiptState, OverviewRoleKind, is_lowercase_hex_64,
+        parse_nonzero_canonical_uuid,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -243,13 +244,15 @@ impl Report {
         }
     }
 
-    fn for_phase_interruption(phase: u8, is_park: bool) -> Self {
+    fn for_phase_interruption(phase: u8, dispatched: bool, is_park: bool) -> Self {
         if !is_park {
             return Self::unavailable(ShutdownState::Unknown, HandoffState::Unknown);
         }
         match phase {
-            PHASE_PRE_DISPATCH => Self::unavailable(ShutdownState::NotSent, HandoffState::Unknown),
-            PHASE_DISPATCHED => Self::stop_unknown(),
+            PHASE_PRE_DISPATCH if !dispatched => {
+                Self::unavailable(ShutdownState::NotSent, HandoffState::Unknown)
+            }
+            PHASE_PRE_DISPATCH | PHASE_DISPATCHED => Self::stop_unknown(),
             PHASE_CLEAN_VERIFIED => Self::handoff_failed(HandoffState::Absent),
             PHASE_PUBLISHING_HANDOFF | PHASE_DONE => Self::handoff_unknown(),
             _ => Self::stop_unknown(),
@@ -411,8 +414,10 @@ pub(super) fn dispatch(
 
     let phase = Arc::new(AtomicU8::new(PHASE_PRE_DISPATCH));
     let cancelled = Arc::new(AtomicBool::new(false));
+    let dispatched = Arc::new(AtomicBool::new(false));
     let phase_ref = Arc::clone(&phase);
     let cancel_ref = Arc::clone(&cancelled);
+    let dispatched_ref = Arc::clone(&dispatched);
 
     let report = runtime.block_on(async move {
         let work = async {
@@ -422,6 +427,7 @@ pub(super) fn dispatch(
                     total_deadline,
                     Arc::clone(&phase_ref),
                     Arc::clone(&cancel_ref),
+                    Arc::clone(&dispatched_ref),
                 )
                 .await
             } else {
@@ -432,14 +438,22 @@ pub(super) fn dispatch(
             biased;
             _ = tokio::signal::ctrl_c() => {
                 cancel_ref.store(true, Ordering::Release);
-                Report::for_phase_interruption(phase_ref.load(Ordering::Acquire), is_park)
+                Report::for_phase_interruption(
+                    phase_ref.load(Ordering::Acquire),
+                    dispatched_ref.load(Ordering::Acquire),
+                    is_park,
+                )
             }
             res = tokio::time::timeout_at(total_deadline, work) => {
                 match res {
                     Ok(report) => report,
                     Err(_) => {
                         cancel_ref.store(true, Ordering::Release);
-                        Report::for_phase_interruption(phase_ref.load(Ordering::Acquire), is_park)
+                        Report::for_phase_interruption(
+                            phase_ref.load(Ordering::Acquire),
+                            dispatched_ref.load(Ordering::Acquire),
+                            is_park,
+                        )
                     }
                 }
             }
@@ -452,19 +466,12 @@ pub(super) fn dispatch(
     let report = if Instant::now() >= total_deadline && report.result != ParkResult::Invalid {
         if report.reason == "handoff_unknown" || report.reason == "stop_unknown" {
             report
-        } else if is_park {
-            let p = phase.load(Ordering::Acquire);
-            if p >= PHASE_PUBLISHING_HANDOFF {
-                Report::handoff_unknown()
-            } else if p == PHASE_DISPATCHED {
-                Report::stop_unknown()
-            } else if p == PHASE_CLEAN_VERIFIED {
-                Report::handoff_failed(HandoffState::Absent)
-            } else {
-                Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown)
-            }
         } else {
-            Report::unavailable(ShutdownState::Unknown, HandoffState::Unknown)
+            Report::for_phase_interruption(
+                phase.load(Ordering::Acquire),
+                dispatched.load(Ordering::Acquire),
+                is_park,
+            )
         }
     } else {
         report
@@ -590,8 +597,9 @@ fn audit_runtime_dir_running(
             MAX_SHUTDOWN_RECEIPT_BYTES,
         )
         .map_err(|_| RuntimeDirAuditError::Unsafe)?;
-        let outcome: ShutdownOutcome =
-            serde_json::from_slice(&bytes).map_err(|_| RuntimeDirAuditError::Unsafe)?;
+        let Some(outcome) = parse_strict_shutdown_receipt(&bytes) else {
+            return Err(RuntimeDirAuditError::Unsafe);
+        };
         if outcome.data_dir_id != paths.data_dir_id || outcome.instance_id == expected_instance {
             return Err(RuntimeDirAuditError::Unsafe);
         }
@@ -643,6 +651,33 @@ enum ShutdownReceiptCheck {
     Invalid,
 }
 
+fn parse_strict_shutdown_receipt(bytes: &[u8]) -> Option<ShutdownOutcome> {
+    if bytes.is_empty() || bytes.len() > MAX_SHUTDOWN_RECEIPT_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.trim_ascii_start().starts_with('{') {
+        return None;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictShutdownReceipt {
+        instance_id: String,
+        data_dir_id: String,
+        failures: Vec<ShutdownFailure>,
+    }
+    let strict: StrictShutdownReceipt = serde_json::from_slice(bytes).ok()?;
+    let instance_id = parse_nonzero_canonical_uuid(&strict.instance_id)?;
+    if !is_lowercase_hex_64(&strict.data_dir_id) {
+        return None;
+    }
+    Some(ShutdownOutcome {
+        instance_id,
+        data_dir_id: strict.data_dir_id,
+        failures: strict.failures,
+    })
+}
+
 fn inspect_shutdown_receipt(
     paths: &ResolvedPaths,
     expected_instance: Uuid,
@@ -656,7 +691,7 @@ fn inspect_shutdown_receipt(
     else {
         return ShutdownReceiptCheck::Invalid;
     };
-    let Ok(outcome) = serde_json::from_slice::<ShutdownOutcome>(&bytes) else {
+    let Some(outcome) = parse_strict_shutdown_receipt(&bytes) else {
         return ShutdownReceiptCheck::Invalid;
     };
     if outcome.data_dir_id != paths.data_dir_id || outcome.instance_id != expected_instance {
@@ -746,6 +781,7 @@ async fn execute_park(
     total_deadline: Instant,
     phase: Arc<AtomicU8>,
     cancelled: Arc<AtomicBool>,
+    dispatched: Arc<AtomicBool>,
 ) -> Report {
     let check_preflight_time = || {
         !cancelled.load(Ordering::Acquire)
@@ -1047,7 +1083,6 @@ async fn execute_park(
     let pre_profile_sha = profile_sha256.clone();
     let pre_app_base = profile.pins.app_base.clone();
     let pre_profile_dir = profile.pins.profile_dir.clone();
-    let pre_phase = Arc::clone(&phase);
     let pre_cancel = Arc::clone(&cancelled);
 
     let pre_dispatch_check = move || -> Result<(), OverviewFatalReason> {
@@ -1109,22 +1144,21 @@ async fn execute_park(
         Ok(())
     };
 
-    // Mark dispatched once pre-dispatch checks succeed inside BoundShutdown; if NotSent is returned
-    // we safely classify as NotSent, whereas an async cancellation during the call sees Dispatched.
-    // Wait: we set PHASE_DISPATCHED immediately before calling `shutdown_once` ONLY AFTER a fast
-    // synchronous check so pre-dispatch cancels stay PreDispatch, and in-flight cancels see Dispatched.
-    if pre_dispatch_check().is_err() {
-        return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
-    }
-    pre_phase.store(PHASE_DISPATCHED, Ordering::Release);
-
+    // `BoundShutdown::shutdown_once` sets `dispatched = true` ONLY synchronously right before
+    // `send_request`, after TCP connect, HTTP/1.1 handshake, and the final deadline/cancel gate.
+    // Pre-send timeouts, slow handshakes, or cancellations therefore stay `NotSent`.
     let shutdown_outcome = bound
-        .shutdown_once(pre_dispatch_check, Arc::clone(&cancelled), total_deadline)
+        .shutdown_once(
+            pre_dispatch_check,
+            Arc::clone(&cancelled),
+            Arc::clone(&dispatched),
+            preflight_deadline,
+            total_deadline,
+        )
         .await;
 
     match shutdown_outcome {
         BoundShutdownOutcome::NotSent(OverviewFatalReason::TargetChanged) => {
-            phase.store(PHASE_PRE_DISPATCH, Ordering::Release);
             return Report::attention(
                 ShutdownState::NotSent,
                 HandoffState::Absent,
@@ -1132,11 +1166,9 @@ async fn execute_park(
             );
         }
         BoundShutdownOutcome::NotSent(_) => {
-            phase.store(PHASE_PRE_DISPATCH, Ordering::Release);
             return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
         }
         BoundShutdownOutcome::Rejected => {
-            phase.store(PHASE_PRE_DISPATCH, Ordering::Release);
             return Report::attention(
                 ShutdownState::Rejected,
                 HandoffState::Absent,
@@ -1144,9 +1176,12 @@ async fn execute_park(
             );
         }
         BoundShutdownOutcome::Unknown => {
+            phase.store(PHASE_DISPATCHED, Ordering::Release);
             return Report::stop_unknown();
         }
-        BoundShutdownOutcome::Acknowledged => {}
+        BoundShutdownOutcome::Acknowledged => {
+            phase.store(PHASE_DISPATCHED, Ordering::Release);
+        }
     }
 
     // Step 6: ACK confirmed. Zero management requests from here onward.
@@ -1701,25 +1736,62 @@ mod tests {
     }
 
     #[test]
+    fn strict_shutdown_receipt_rejects_arrays_unknown_fields_and_non_canonical_uuid() {
+        let id = Uuid::new_v4();
+        let data_id = "a".repeat(64);
+        let valid = format!(r#"{{"instance_id":"{id}","data_dir_id":"{data_id}","failures":[]}}"#);
+        let parsed = parse_strict_shutdown_receipt(valid.as_bytes()).unwrap();
+        assert_eq!(parsed.instance_id, id);
+        assert_eq!(parsed.data_dir_id, data_id);
+        assert!(parsed.failures.is_empty());
+
+        let upper_id = id.to_string().to_ascii_uppercase();
+        for bad in [
+            format!(r#"["{id}","{data_id}",[]]"#),
+            format!(r#"{{"instance_id":"{upper_id}","data_dir_id":"{data_id}","failures":[]}}"#),
+            format!(
+                r#"{{"instance_id":"{id}","data_dir_id":"{data_id}","failures":[],"extra":1}}"#
+            ),
+            format!(
+                r#"{{"instance_id":"{id}","data_dir_id":"{data_id}","failures":[],"failures":[]}}"#
+            ),
+            format!(
+                r#"{{"instance_id":"{id}","data_dir_id":"{}","failures":[]}}"#,
+                "A".repeat(64)
+            ),
+            format!("{valid}{{}}"),
+        ] {
+            assert!(
+                parse_strict_shutdown_receipt(bad.as_bytes()).is_none(),
+                "must reject malformed receipt: {bad}"
+            );
+        }
+    }
+
+    #[test]
     fn phase_interruption_preserves_unknown_ambiguity_priority() {
         assert_eq!(
-            Report::for_phase_interruption(PHASE_PRE_DISPATCH, true),
+            Report::for_phase_interruption(PHASE_PRE_DISPATCH, false, true),
             Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown)
         );
         assert_eq!(
-            Report::for_phase_interruption(PHASE_DISPATCHED, true),
+            Report::for_phase_interruption(PHASE_PRE_DISPATCH, true, true),
             Report::stop_unknown()
         );
         assert_eq!(
-            Report::for_phase_interruption(PHASE_CLEAN_VERIFIED, true),
+            Report::for_phase_interruption(PHASE_DISPATCHED, true, true),
+            Report::stop_unknown()
+        );
+        assert_eq!(
+            Report::for_phase_interruption(PHASE_CLEAN_VERIFIED, true, true),
             Report::handoff_failed(HandoffState::Absent)
         );
         assert_eq!(
-            Report::for_phase_interruption(PHASE_PUBLISHING_HANDOFF, true),
+            Report::for_phase_interruption(PHASE_PUBLISHING_HANDOFF, true, true),
             Report::handoff_unknown()
         );
         assert_eq!(
-            Report::for_phase_interruption(PHASE_DONE, true),
+            Report::for_phase_interruption(PHASE_DONE, true, true),
             Report::handoff_unknown()
         );
     }

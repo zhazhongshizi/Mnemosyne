@@ -235,8 +235,28 @@ fn sha256_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(windows)]
+fn open_metadata_only_no_follow(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, READ_CONTROL,
+    };
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || is_reparse_point(&meta))
+    {
+        return Err(Invalid);
+    }
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| Invalid)
+}
+
 /// Validates an already-existing regular private single-link database file without opening SQLite
-/// or reading file contents, returning its PAL object key.
+/// or opening the file for data reads, returning its PAL object key.
 ///
 /// On Windows, SQLite inherits the private data directory's user-only DACL (without the protected
 /// bit on the child file itself). On Unix, SQLite creates files inside the `0700` private directory
@@ -247,13 +267,7 @@ pub fn inspect_existing_database_key(data_dir: &Path, db_path: &Path) -> Result<
     if db_path.parent() != Some(data_dir) {
         return Err(Invalid);
     }
-    let id = key(db_path, false)?;
-    let file = open_no_follow(db_path, false, false, false).map_err(|_| Invalid)?;
-    verify_sqlite_file_handle(db_path, &file, true)?;
-    if handle_key(&file)? != id || key(db_path, false)? != id {
-        return Err(Invalid);
-    }
-    Ok(id)
+    inspect_sqlite_file_key(db_path, true)
 }
 
 /// Validates an optional running SQLite sidecar (`-wal` / `-shm`) without reading its contents.
@@ -262,40 +276,54 @@ pub fn verify_existing_sqlite_sidecar(data_dir: &Path, sidecar_path: &Path) -> R
     if sidecar_path.parent() != Some(data_dir) {
         return Err(Invalid);
     }
-    let id = key(sidecar_path, false)?;
-    let file = open_no_follow(sidecar_path, false, false, false).map_err(|_| Invalid)?;
-    verify_sqlite_file_handle(sidecar_path, &file, false)?;
-    if handle_key(&file)? != id || key(sidecar_path, false)? != id {
-        return Err(Invalid);
-    }
-    Ok(())
+    inspect_sqlite_file_key(sidecar_path, false).map(|_| ())
 }
 
-fn verify_sqlite_file_handle(path: &Path, file: &fs::File, require_db_len: bool) -> Result<()> {
-    let meta = file.metadata().map_err(|_| Invalid)?;
-    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
-        return Err(Invalid);
-    }
-    if require_db_len && meta.len() < 100 {
-        return Err(Invalid);
-    }
-    verify_single_link(file, path).map_err(|_| Invalid)?;
+fn inspect_sqlite_file_key(path: &Path, require_db_len: bool) -> Result<String> {
+    let id = key(path, false)?;
     #[cfg(windows)]
-    verify_open_object(path, file, false, false).map_err(|_| Invalid)?;
+    {
+        let file = open_metadata_only_no_follow(path)?;
+        let meta = file.metadata().map_err(|_| Invalid)?;
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+            return Err(Invalid);
+        }
+        if require_db_len && meta.len() < 100 {
+            return Err(Invalid);
+        }
+        verify_single_link(&file, path).map_err(|_| Invalid)?;
+        verify_open_object(path, &file, false, false).map_err(|_| Invalid)?;
+        if handle_key(&file)? != id || key(path, false)? != id {
+            return Err(Invalid);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        validate_ancestors(path).map_err(|_| Invalid)?;
+        let meta = fs::symlink_metadata(path).map_err(|_| Invalid)?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+            return Err(Invalid);
+        }
+        if require_db_len && meta.len() < 100 {
+            return Err(Invalid);
+        }
         // SAFETY: `libc::geteuid()` has no pointer arguments or preconditions.
         let uid = unsafe { libc::geteuid() };
         if meta.uid() != uid || (meta.mode() & 0o022) != 0 {
             return Err(Invalid);
         }
+        let actual = format!("{:x}:{:x}", meta.dev(), meta.ino());
+        if actual != id || key(path, false)? != id {
+            return Err(Invalid);
+        }
     }
-    Ok(())
+    Ok(id)
 }
 
 /// Verifies an existing private single-link regular file inside a private parent directory
-/// without reading its contents (e.g. `auth.token` presence/identity check) and returns its key.
+/// without opening the file for data reads (e.g. `auth.token` presence/identity/ACL check)
+/// and returns its PAL object key.
 pub fn inspect_private_single_link_key(path: &Path) -> Result<String> {
     let parent = path
         .parent()
@@ -303,11 +331,34 @@ pub fn inspect_private_single_link_key(path: &Path) -> Result<String> {
         .ok_or(Invalid)?;
     verify_private_dir(parent).map_err(|_| Invalid)?;
     let id = key(path, false)?;
-    let file = open_no_follow(path, false, false, false).map_err(|_| Invalid)?;
-    verify_open_object(path, &file, false, true).map_err(|_| Invalid)?;
-    verify_single_link(&file, path).map_err(|_| Invalid)?;
-    if handle_key(&file)? != id || key(path, false)? != id {
-        return Err(Invalid);
+    #[cfg(windows)]
+    {
+        // Opens with `FILE_READ_ATTRIBUTES | READ_CONTROL` only (no `FILE_READ_DATA`).
+        let file = open_metadata_only_no_follow(path)?;
+        verify_open_object(path, &file, false, true).map_err(|_| Invalid)?;
+        verify_single_link(&file, path).map_err(|_| Invalid)?;
+        if handle_key(&file)? != id || key(path, false)? != id {
+            return Err(Invalid);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Inspect via `lstat(2)` without calling `open(2)` on the secret file.
+        validate_ancestors(path).map_err(|_| Invalid)?;
+        let meta = fs::symlink_metadata(path).map_err(|_| Invalid)?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+            return Err(Invalid);
+        }
+        // SAFETY: `libc::geteuid()` has no pointer arguments or preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+            return Err(Invalid);
+        }
+        let actual = format!("{:x}:{:x}", meta.dev(), meta.ino());
+        if actual != id || key(path, false)? != id {
+            return Err(Invalid);
+        }
     }
     Ok(id)
 }
@@ -1254,5 +1305,37 @@ mod tests {
                 Some(b"published-handoff".as_slice())
             );
         }
+    }
+
+    #[test]
+    fn inspect_private_single_link_key_verifies_metadata_without_read_data_access() {
+        let f = Fixture::new();
+        let secret_dir = f.0.join("secret-dir");
+        ensure_private_dir(&secret_dir).unwrap();
+        let secret = secret_dir.join("auth.token");
+        write_private_file_atomic(&secret, b"top-secret-token").unwrap();
+
+        let expected = key(&secret, false).unwrap();
+        assert_eq!(inspect_private_single_link_key(&secret).unwrap(), expected);
+
+        #[cfg(windows)]
+        {
+            use std::io::Read as _;
+            let mut meta_only = open_metadata_only_no_follow(&secret).unwrap();
+            let mut buf = [0u8; 4];
+            assert!(
+                meta_only.read(&mut buf).is_err(),
+                "metadata-only handle must not have FILE_READ_DATA access"
+            );
+        }
+
+        // Extra hard link and loosened ACL/permissions must be rejected.
+        let extra = secret_dir.join("auth.link");
+        fs::hard_link(&secret, &extra).unwrap();
+        assert_eq!(inspect_private_single_link_key(&secret), Err(Invalid));
+        fs::remove_file(&extra).unwrap();
+
+        loosen_permissions_for_testing(&secret, false).unwrap();
+        assert_eq!(inspect_private_single_link_key(&secret), Err(Invalid));
     }
 }

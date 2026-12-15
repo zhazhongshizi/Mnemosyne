@@ -4,38 +4,46 @@
 //! `OverviewControl`. Performs zero rediscovery, zero 401 token-reload retries, zero legacy
 //! fallback, and zero follow-up management requests after dispatch.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use bytes::Bytes;
-use http::Method;
+use http::{
+    HeaderMap, HeaderValue, Method, Request,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST},
+};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, DataDirLock, ENV_AUTH_TOKEN_VAR, PlatformError,
     ResolvedPaths, SecretToken, endpoint::publication_is_live, lock::LockObservation,
     read_endpoint_checked, workspace::managed_key,
 };
 use mnemosyne_protocol::{
-    CredentialBackendKind, ErrorCode, ErrorEnvelope,
+    CredentialBackendKind, DAEMON_INSTANCE_HEADER, ErrorCode,
     overview::{OverviewBackend, OverviewFatalReason},
 };
-use serde::Deserialize;
-use tokio::time::Instant;
-use uuid::Uuid;
+use serde::{Deserialize, de::DeserializeOwned};
+use tokio::{net::TcpStream, time::Instant};
 
 use super::{
-    overview::{
-        MAX_CONNECT_TIMEOUT, OverviewControl, OverviewTarget, remaining_budget,
-        verify_target_unchanged,
-    },
+    overview::{MAX_CONNECT_TIMEOUT, OverviewControl, OverviewTarget, verify_target_unchanged},
     targeted::target_keys,
 };
-use crate::http_client::{LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once};
+
+const MAX_SHUTDOWN_ACK_BYTES: usize = 1024;
+const MAX_SHUTDOWN_RESPONSE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundShutdownOutcome {
-    /// Confirmed 200 OK with strict `ControlAckResponse { instance_id == A, status == "shutting_down" }`.
+    /// Confirmed 200 OK with strict JSON object `{ instance_id == canonical A, status == "shutting_down" }`.
     Acknowledged,
     /// Failed before any request byte was transmitted.
     NotSent(OverviewFatalReason),
@@ -48,8 +56,72 @@ pub enum BoundShutdownOutcome {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StrictShutdownAck {
-    instance_id: Uuid,
+    instance_id: String,
     status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictErrorEnvelope {
+    code: ErrorCode,
+    #[allow(dead_code)]
+    message: String,
+}
+
+struct ConnectionTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ConnectionTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let Some(value) = values.next().filter(|_| values.next().is_none()) else {
+        return false;
+    };
+    let Ok(raw) = value.to_str() else {
+        return false;
+    };
+    raw.split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn parse_strict_json_object<T: DeserializeOwned>(body: &[u8], max_bytes: usize) -> Option<T> {
+    if body.is_empty() || body.len() > max_bytes {
+        return None;
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    if !text.trim_ascii_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_slice(body).ok()
+}
+
+fn has_exact_instance_header(headers: &HeaderMap, expected_instance: &str) -> bool {
+    let mut markers = headers.get_all(DAEMON_INSTANCE_HEADER).iter();
+    markers
+        .next()
+        .is_some_and(|header| header.as_bytes() == expected_instance.as_bytes())
+        && markers.next().is_none()
+}
+
+fn pre_send_remaining(
+    cancelled: &AtomicBool,
+    dispatch_deadline: Instant,
+    total_deadline: Instant,
+) -> Result<Duration, OverviewFatalReason> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(OverviewFatalReason::Interrupted);
+    }
+    let now = Instant::now();
+    let limit = dispatch_deadline.min(total_deadline);
+    limit
+        .checked_duration_since(now)
+        .filter(|d| !d.is_zero())
+        .ok_or(OverviewFatalReason::Timeout)
 }
 
 /// Single-use, strictly-bound shutdown handle pinned to one file-backed live publication.
@@ -75,35 +147,47 @@ impl BoundShutdown {
 
     /// Dispatches `POST /control/v1/shutdown` at most once against the exact bound publication.
     ///
-    /// `pre_dispatch_check` runs both before and after loading the administrator credential so
-    /// caller-side locks, profile pins, database identity, config snapshot, and cancellation are
-    /// re-verified immediately prior to TCP connect.
+    /// - `pre_dispatch_check` runs both before and after loading the administrator credential.
+    /// - `cancelled` and `dispatch_deadline` are checked again immediately before `send_request`
+    ///   (after TCP connect, HTTP/1.1 handshake, and `sender.ready()`), with zero `.await` points
+    ///   between that final gate and request transmission.
+    /// - `dispatched` is set to `true` ONLY at that synchronous send point, so any failure,
+    ///   timeout, or cancellation prior to `send_request` is accurately classified as `NotSent`.
     pub async fn shutdown_once<P>(
         self,
         pre_dispatch_check: P,
         cancelled: Arc<AtomicBool>,
-        deadline: Instant,
+        dispatched: Arc<AtomicBool>,
+        dispatch_deadline: Instant,
+        total_deadline: Instant,
     ) -> BoundShutdownOutcome
     where
         P: Fn() -> Result<(), OverviewFatalReason> + Send + Sync + 'static,
     {
-        self.shutdown_once_with_loader(
+        self.shutdown_once_inner(
             pre_dispatch_check,
             cancelled,
-            deadline,
+            dispatched,
+            dispatch_deadline,
+            total_deadline,
             |paths, policy, expected_kind| {
                 CredentialManager::new(paths, policy).load(Some(expected_kind))
             },
+            async {},
         )
         .await
     }
 
-    async fn shutdown_once_with_loader<P, F>(
+    #[allow(clippy::too_many_arguments)]
+    async fn shutdown_once_inner<P, F, H>(
         self,
         pre_dispatch_check: P,
         cancelled: Arc<AtomicBool>,
-        deadline: Instant,
+        dispatched: Arc<AtomicBool>,
+        dispatch_deadline: Instant,
+        total_deadline: Instant,
         loader: F,
+        after_handshake: H,
     ) -> BoundShutdownOutcome
     where
         P: Fn() -> Result<(), OverviewFatalReason> + Send + Sync + 'static,
@@ -114,13 +198,12 @@ impl BoundShutdown {
             ) -> Result<(SecretToken, CredentialBackendKind), PlatformError>
             + Send
             + 'static,
+        H: Future<Output = ()>,
     {
-        if cancelled.load(Ordering::Acquire) {
-            return BoundShutdownOutcome::NotSent(OverviewFatalReason::Interrupted);
-        }
-        if let Err(reason) = remaining_budget(deadline) {
+        if let Err(reason) = pre_send_remaining(&cancelled, dispatch_deadline, total_deadline) {
             return BoundShutdownOutcome::NotSent(reason);
         }
+        let effective_dispatch_deadline = dispatch_deadline.min(total_deadline);
 
         // Step 1: Pre-load verify + single file-backend credential load + post-load verify.
         let load_target = Arc::clone(&self.inner);
@@ -156,63 +239,154 @@ impl BoundShutdown {
             Ok(token)
         });
 
-        let token = match tokio::time::timeout_at(deadline, load_handle).await {
+        let token = match tokio::time::timeout_at(effective_dispatch_deadline, load_handle).await {
             Ok(Ok(Ok(token))) => token,
             Ok(Ok(Err(reason))) => return BoundShutdownOutcome::NotSent(reason),
             Ok(Err(_)) => {
                 return BoundShutdownOutcome::NotSent(OverviewFatalReason::RuntimeUnavailable);
             }
-            Err(_) => return BoundShutdownOutcome::NotSent(OverviewFatalReason::Timeout),
-        };
-
-        // Final gate immediately before opening the loopback socket.
-        if cancelled.load(Ordering::Acquire) {
-            return BoundShutdownOutcome::NotSent(OverviewFatalReason::Interrupted);
-        }
-        let rem = match remaining_budget(deadline) {
-            Ok(rem) => rem,
-            Err(reason) => return BoundShutdownOutcome::NotSent(reason),
-        };
-
-        let shutdown_path = format!("{}/shutdown", self.inner.original.control_path);
-        #[cfg(test)]
-        self.inner.connects.fetch_add(1, Ordering::Relaxed);
-
-        let call = send_bound_loopback_http_once(
-            LoopbackRequest {
-                addr: self.inner.original.http_addr,
-                method: Method::POST,
-                path: &shutdown_path,
-                token: &token,
-                mcp_protocol_version: None,
-                body: Some(Bytes::from_static(b"{}")),
-                connect_timeout: rem.min(MAX_CONNECT_TIMEOUT),
-                request_timeout: rem,
-            },
-            Some(self.inner.original.instance_id),
-        );
-
-        let resp = match tokio::time::timeout_at(deadline, call).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(UpstreamCallError::PreConnect(msg))) => {
-                let reason = if Instant::now() >= deadline || msg.contains("timed out") {
-                    OverviewFatalReason::Timeout
+            Err(_) => {
+                let reason = if cancelled.load(Ordering::Acquire) {
+                    OverviewFatalReason::Interrupted
                 } else {
-                    OverviewFatalReason::Unreachable
+                    OverviewFatalReason::Timeout
                 };
                 return BoundShutdownOutcome::NotSent(reason);
             }
-            Ok(Err(UpstreamCallError::PostSend(_))) | Err(_) => {
-                return BoundShutdownOutcome::Unknown;
-            }
         };
 
-        // Zero follow-up network requests after dispatch. Only strict ACK or locally corroborated
-        // pre-execution rejection can exit Unknown.
-        match resp.status {
+        // Step 2: Establish loopback TCP connection and HTTP/1.1 client handshake strictly
+        // before `effective_dispatch_deadline`. Zero request bytes are sent during this phase.
+        let conn_rem = match pre_send_remaining(&cancelled, dispatch_deadline, total_deadline) {
+            Ok(rem) => rem,
+            Err(reason) => return BoundShutdownOutcome::NotSent(reason),
+        };
+        let addr = self.inner.original.http_addr;
+        let stream =
+            match tokio::time::timeout(conn_rem.min(MAX_CONNECT_TIMEOUT), TcpStream::connect(addr))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(_)) => {
+                    return BoundShutdownOutcome::NotSent(OverviewFatalReason::Unreachable);
+                }
+                Err(_) => {
+                    let reason = if cancelled.load(Ordering::Acquire) {
+                        OverviewFatalReason::Interrupted
+                    } else {
+                        OverviewFatalReason::Timeout
+                    };
+                    return BoundShutdownOutcome::NotSent(reason);
+                }
+            };
+        let _ = stream.set_nodelay(true);
+
+        let hs_rem = match pre_send_remaining(&cancelled, dispatch_deadline, total_deadline) {
+            Ok(rem) => rem,
+            Err(reason) => return BoundShutdownOutcome::NotSent(reason),
+        };
+        let (mut sender, conn) = match tokio::time::timeout(
+            hs_rem.min(MAX_CONNECT_TIMEOUT),
+            http1::handshake(TokioIo::new(stream)),
+        )
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) => return BoundShutdownOutcome::NotSent(OverviewFatalReason::Unreachable),
+            Err(_) => {
+                let reason = if cancelled.load(Ordering::Acquire) {
+                    OverviewFatalReason::Interrupted
+                } else {
+                    OverviewFatalReason::Timeout
+                };
+                return BoundShutdownOutcome::NotSent(reason);
+            }
+        };
+        let _connection = ConnectionTask(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+
+        let ready_rem = match pre_send_remaining(&cancelled, dispatch_deadline, total_deadline) {
+            Ok(rem) => rem,
+            Err(reason) => return BoundShutdownOutcome::NotSent(reason),
+        };
+        match tokio::time::timeout(ready_rem.min(MAX_CONNECT_TIMEOUT), sender.ready()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return BoundShutdownOutcome::NotSent(OverviewFatalReason::Unreachable),
+            Err(_) => {
+                let reason = if cancelled.load(Ordering::Acquire) {
+                    OverviewFatalReason::Interrupted
+                } else {
+                    OverviewFatalReason::Timeout
+                };
+                return BoundShutdownOutcome::NotSent(reason);
+            }
+        }
+
+        // Build the request fully before the final synchronous pre-send gate.
+        let shutdown_path = format!("{}/shutdown", self.inner.original.control_path);
+        let expected_instance = self.inner.original.instance_id.to_string();
+        let Ok(mut authorization) = token.with_bearer_header(HeaderValue::from_bytes) else {
+            return BoundShutdownOutcome::NotSent(OverviewFatalReason::CredentialUnavailable);
+        };
+        authorization.set_sensitive(true);
+        let Ok(req) = Request::builder()
+            .method(Method::POST)
+            .uri(&shutdown_path)
+            .header(HOST, addr.to_string())
+            .header(AUTHORIZATION, authorization)
+            .header(ACCEPT, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json")
+            .header(DAEMON_INSTANCE_HEADER, &expected_instance)
+            .body(Full::new(Bytes::from_static(b"{}")))
+        else {
+            return BoundShutdownOutcome::NotSent(OverviewFatalReason::UnsafeTarget);
+        };
+
+        // Test seam for slow handshake / pre-send delay; compiles to a no-op in production.
+        after_handshake.await;
+
+        // Step 3: Final synchronous gate immediately before `send_request` (zero `.await` gap).
+        if let Err(reason) = pre_send_remaining(&cancelled, dispatch_deadline, total_deadline) {
+            return BoundShutdownOutcome::NotSent(reason);
+        }
+        let Some(req_rem) = total_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return BoundShutdownOutcome::NotSent(OverviewFatalReason::Timeout);
+        };
+
+        // Point of no return: mark dispatched synchronously right before transmitting the request.
+        dispatched.store(true, Ordering::Release);
+        #[cfg(test)]
+        self.inner.connects.fetch_add(1, Ordering::Relaxed);
+        let sent = sender.send_request(req);
+
+        // Step 4: Wait for response within `total_deadline`. Any error/timeout from here is Unknown.
+        let (status, headers, body) = match tokio::time::timeout(req_rem, async {
+            let resp = sent.await.map_err(|_| ())?;
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            let limited = Limited::new(resp.into_body(), MAX_SHUTDOWN_RESPONSE_BYTES);
+            let collected = limited.collect().await.map_err(|_| ())?;
+            Ok::<(u16, HeaderMap, Vec<u8>), ()>((status, headers, collected.to_bytes().to_vec()))
+        })
+        .await
+        {
+            Ok(Ok(triple)) => triple,
+            _ => return BoundShutdownOutcome::Unknown,
+        };
+
+        // Step 5: Strict response classification (zero follow-up network requests).
+        if !is_json_content_type(&headers) {
+            return BoundShutdownOutcome::Unknown;
+        }
+        match status {
             200 => {
-                if let Ok(ack) = serde_json::from_slice::<StrictShutdownAck>(&resp.body)
-                    && ack.instance_id == self.inner.original.instance_id
+                if let Some(ack) =
+                    parse_strict_json_object::<StrictShutdownAck>(&body, MAX_SHUTDOWN_ACK_BYTES)
+                    && ack.instance_id == expected_instance
                     && ack.status == "shutting_down"
                 {
                     BoundShutdownOutcome::Acknowledged
@@ -221,9 +395,12 @@ impl BoundShutdown {
                 }
             }
             401 => {
-                if !resp.authentication_rejected
-                    || !serde_json::from_slice::<ErrorEnvelope>(&resp.body)
-                        .is_ok_and(|env| env.code == ErrorCode::Unauthenticated)
+                if !has_exact_instance_header(&headers, &expected_instance)
+                    || !parse_strict_json_object::<StrictErrorEnvelope>(
+                        &body,
+                        MAX_SHUTDOWN_RESPONSE_BYTES,
+                    )
+                    .is_some_and(|env| env.code == ErrorCode::Unauthenticated)
                 {
                     return BoundShutdownOutcome::Unknown;
                 }
@@ -231,22 +408,29 @@ impl BoundShutdown {
                 let handle = tokio::task::spawn_blocking(move || {
                     verify_same_instance_still_live_after_401(&verify_target)
                 });
-                match tokio::time::timeout_at(deadline, handle).await {
-                    Ok(Ok(Ok(()))) if Instant::now() < deadline => BoundShutdownOutcome::Rejected,
+                match tokio::time::timeout_at(total_deadline, handle).await {
+                    Ok(Ok(Ok(()))) if Instant::now() < total_deadline => {
+                        BoundShutdownOutcome::Rejected
+                    }
                     _ => BoundShutdownOutcome::Unknown,
                 }
             }
             409 => {
-                if !serde_json::from_slice::<ErrorEnvelope>(&resp.body)
-                    .is_ok_and(|env| env.code == ErrorCode::Conflict)
+                if !parse_strict_json_object::<StrictErrorEnvelope>(
+                    &body,
+                    MAX_SHUTDOWN_RESPONSE_BYTES,
+                )
+                .is_some_and(|env| env.code == ErrorCode::Conflict)
                 {
                     return BoundShutdownOutcome::Unknown;
                 }
                 let verify_target = Arc::clone(&self.inner);
                 let handle =
                     tokio::task::spawn_blocking(move || verify_target_unchanged(&verify_target));
-                match tokio::time::timeout_at(deadline, handle).await {
-                    Ok(Ok(Ok(()))) if Instant::now() < deadline => BoundShutdownOutcome::Rejected,
+                match tokio::time::timeout_at(total_deadline, handle).await {
+                    Ok(Ok(Ok(()))) if Instant::now() < total_deadline => {
+                        BoundShutdownOutcome::Rejected
+                    }
                     _ => BoundShutdownOutcome::Unknown,
                 }
             }
@@ -312,12 +496,13 @@ mod tests {
     };
     use mnemosyne_protocol::{
         CONTROL_PROTOCOL_VERSION, DAEMON_INSTANCE_HEADER, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
-        ENDPOINT_SCHEMA_VERSION, EndpointMetadata,
+        ENDPOINT_SCHEMA_VERSION, EndpointMetadata, ErrorEnvelope,
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
+    use uuid::Uuid;
 
     use super::*;
 
@@ -438,9 +623,19 @@ mod tests {
         }
     }
 
-    async fn write_reply(mut sock: TcpStream, status: u16, headers: &str, body: &[u8]) {
+    async fn write_reply(sock: TcpStream, status: u16, headers: &str, body: &[u8]) {
+        write_reply_ct(sock, status, headers, "application/json", body).await;
+    }
+
+    async fn write_reply_ct(
+        mut sock: TcpStream,
+        status: u16,
+        headers: &str,
+        content_type: &str,
+        body: &[u8],
+    ) {
         let head = format!(
-            "HTTP/1.1 {status} Test\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} Test\r\n{headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         sock.write_all(head.as_bytes()).await.unwrap();
@@ -464,32 +659,145 @@ mod tests {
         let bound = BoundShutdown::from_overview(ctrl).unwrap();
         let target = Arc::clone(&bound.inner);
         let cancelled = Arc::new(AtomicBool::new(true));
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let dl = Instant::now() + Duration::from_secs(5);
         let out = bound
-            .shutdown_once(
-                || Ok(()),
-                cancelled,
-                Instant::now() + Duration::from_secs(5),
-            )
+            .shutdown_once(|| Ok(()), cancelled, Arc::clone(&dispatched), dl, dl)
             .await;
         assert_eq!(
             out,
             BoundShutdownOutcome::NotSent(OverviewFatalReason::Interrupted)
         );
+        assert!(!dispatched.load(Ordering::Acquire));
         assert_eq!(target.loads.load(Ordering::Relaxed), 0);
         assert_eq!(target.connects.load(Ordering::Relaxed), 0);
 
         let ctrl = f.open(OverviewBackend::File);
         let bound = BoundShutdown::from_overview(ctrl).unwrap();
         let target = Arc::clone(&bound.inner);
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
         let out = bound
-            .shutdown_once(|| Ok(()), Arc::new(AtomicBool::new(false)), Instant::now())
+            .shutdown_once(
+                || Ok(()),
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&dispatched),
+                now,
+                now,
+            )
             .await;
         assert_eq!(
             out,
             BoundShutdownOutcome::NotSent(OverviewFatalReason::Timeout)
         );
+        assert!(!dispatched.load(Ordering::Acquire));
         assert_eq!(target.loads.load(Ordering::Relaxed), 0);
         assert_eq!(target.connects.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn slow_handshake_past_deadline_or_cancel_never_sends_and_reports_not_sent() {
+        let mut f = ParkFixture::new(OverviewBackend::File).await;
+
+        // 1. Handshake completes AFTER dispatch_deadline -> final gate aborts with 0 bytes sent
+        //    and returns NotSent(Timeout) (NEVER Unknown!).
+        let ctrl = f.open(OverviewBackend::File);
+        let bound = BoundShutdown::from_overview(ctrl).unwrap();
+        let target = Arc::clone(&bound.inner);
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_hook = Arc::clone(&entered);
+        let dispatch_dl = Instant::now() + Duration::from_millis(500);
+        let total_dl = Instant::now() + Duration::from_secs(5);
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(3), f.listener.accept())
+                .await
+                .expect("accept should not hang")
+                .unwrap();
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(3), sock.read_to_end(&mut buf))
+                .await
+                .expect("read_to_end should see EOF");
+            (f.listener, buf)
+        });
+        let out = bound
+            .shutdown_once_inner(
+                || Ok(()),
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&dispatched),
+                dispatch_dl,
+                total_dl,
+                |paths, policy, kind| CredentialManager::new(paths, policy).load(Some(kind)),
+                async move {
+                    entered_hook.store(true, Ordering::Release);
+                    tokio::time::sleep_until(dispatch_dl + Duration::from_millis(20)).await;
+                },
+            )
+            .await;
+        let (listener, received) = server.await.unwrap();
+        f.listener = listener;
+        assert!(entered.load(Ordering::Acquire));
+        assert_eq!(
+            out,
+            BoundShutdownOutcome::NotSent(OverviewFatalReason::Timeout)
+        );
+        assert!(!dispatched.load(Ordering::Acquire));
+        assert_eq!(target.connects.load(Ordering::Relaxed), 0);
+        assert!(
+            received.is_empty(),
+            "zero request bytes may be transmitted after dispatch_deadline"
+        );
+
+        // 2. Cancellation arrives during slow handshake -> final gate aborts with 0 bytes sent
+        //    and returns NotSent(Interrupted) (NEVER Unknown!).
+        let ctrl = f.open(OverviewBackend::File);
+        let bound = BoundShutdown::from_overview(ctrl).unwrap();
+        let target = Arc::clone(&bound.inner);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancelled);
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_hook = Arc::clone(&entered);
+        let dl = Instant::now() + Duration::from_secs(5);
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(3), f.listener.accept())
+                .await
+                .expect("accept should not hang")
+                .unwrap();
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(3), sock.read_to_end(&mut buf))
+                .await
+                .expect("read_to_end should see EOF");
+            (f.listener, buf)
+        });
+        let out = bound
+            .shutdown_once_inner(
+                || Ok(()),
+                cancelled,
+                Arc::clone(&dispatched),
+                dl,
+                dl,
+                |paths, policy, kind| CredentialManager::new(paths, policy).load(Some(kind)),
+                async move {
+                    entered_hook.store(true, Ordering::Release);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    cancel_trigger.store(true, Ordering::Release);
+                },
+            )
+            .await;
+        let (listener, received) = server.await.unwrap();
+        f.listener = listener;
+        assert!(entered.load(Ordering::Acquire));
+        assert_eq!(
+            out,
+            BoundShutdownOutcome::NotSent(OverviewFatalReason::Interrupted)
+        );
+        assert!(!dispatched.load(Ordering::Acquire));
+        assert_eq!(target.connects.load(Ordering::Relaxed), 0);
+        assert!(
+            received.is_empty(),
+            "zero request bytes may be transmitted after pre-send cancel"
+        );
     }
 
     #[tokio::test]
@@ -499,19 +807,98 @@ mod tests {
         let bound = BoundShutdown::from_overview(ctrl).unwrap();
         let target = Arc::clone(&bound.inner);
         f.publication.take();
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let dl = Instant::now() + Duration::from_secs(5);
         let out = bound
             .shutdown_once(
                 || Ok(()),
                 Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(5),
+                Arc::clone(&dispatched),
+                dl,
+                dl,
             )
             .await;
         assert_eq!(
             out,
             BoundShutdownOutcome::NotSent(OverviewFatalReason::TargetChanged)
         );
+        assert!(!dispatched.load(Ordering::Acquire));
         assert_eq!(target.loads.load(Ordering::Relaxed), 0);
         assert_eq!(target.connects.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_200_ack_variants_never_confirm_shutdown() {
+        let mut f = ParkFixture::new(OverviewBackend::File).await;
+        let id = f.instance.to_string();
+        let upper_id = id.to_ascii_uppercase();
+        let bad_cases: Vec<(&str, String)> = vec![
+            // JSON array form would deserialize into a struct without object-start check!
+            ("application/json", format!(r#"["{id}","shutting_down"]"#)),
+            // Non-canonical uppercase UUID
+            (
+                "application/json",
+                format!(r#"{{"instance_id":"{upper_id}","status":"shutting_down"}}"#),
+            ),
+            // Duplicate key
+            (
+                "application/json",
+                format!(
+                    r#"{{"instance_id":"{id}","status":"shutting_down","status":"shutting_down"}}"#
+                ),
+            ),
+            // Unknown field
+            (
+                "application/json",
+                format!(r#"{{"instance_id":"{id}","status":"shutting_down","extra":1}}"#),
+            ),
+            // Trailing JSON garbage
+            (
+                "application/json",
+                format!(r#"{{"instance_id":"{id}","status":"shutting_down"}}{{}}"#),
+            ),
+            // Wrong status
+            (
+                "application/json",
+                format!(r#"{{"instance_id":"{id}","status":"ok"}}"#),
+            ),
+            // Wrong content-type
+            (
+                "text/plain",
+                format!(r#"{{"instance_id":"{id}","status":"shutting_down"}}"#),
+            ),
+        ];
+
+        for (ct, body) in bad_cases {
+            let ctrl = f.open(OverviewBackend::File);
+            let bound = BoundShutdown::from_overview(ctrl).unwrap();
+            let dispatched = Arc::new(AtomicBool::new(false));
+            let ct = ct.to_owned();
+            let body_bytes = body.clone().into_bytes();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = f.listener.accept().await.unwrap();
+                let _ = read_request(&mut sock).await;
+                write_reply_ct(sock, 200, "", &ct, &body_bytes).await;
+                f.listener
+            });
+            let dl = Instant::now() + Duration::from_secs(5);
+            let out = bound
+                .shutdown_once(
+                    || Ok(()),
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::clone(&dispatched),
+                    dl,
+                    dl,
+                )
+                .await;
+            f.listener = server.await.unwrap();
+            assert!(dispatched.load(Ordering::Acquire));
+            assert_eq!(
+                out,
+                BoundShutdownOutcome::Unknown,
+                "malformed 200 ACK must be Unknown: {body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -546,11 +933,14 @@ mod tests {
             .await;
             (f.listener, new_pub)
         });
+        let dl = Instant::now() + Duration::from_secs(5);
         let out = bound
             .shutdown_once(
                 || Ok(()),
                 Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+                dl,
+                dl,
             )
             .await;
         let (listener, new_pub) = server.await.unwrap();
@@ -576,11 +966,14 @@ mod tests {
             write_reply(sock, 401, "", &body).await;
             f.listener
         });
+        let dl = Instant::now() + Duration::from_secs(5);
         let out = bound
             .shutdown_once(
                 || Ok(()),
                 Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+                dl,
+                dl,
             )
             .await;
         f.listener = server.await.unwrap();
@@ -601,11 +994,14 @@ mod tests {
             write_reply(sock, 409, "", &body).await;
             f.listener
         });
+        let dl = Instant::now() + Duration::from_secs(5);
         let out = bound
             .shutdown_once(
                 || Ok(()),
                 Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+                dl,
+                dl,
             )
             .await;
         f.listener = server.await.unwrap();
@@ -625,11 +1021,14 @@ mod tests {
             write_reply(sock, 403, "", &body).await;
             f.listener
         });
+        let dl = Instant::now() + Duration::from_secs(5);
         let out = bound
             .shutdown_once(
                 || Ok(()),
                 Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+                dl,
+                dl,
             )
             .await;
         f.listener = server.await.unwrap();
@@ -644,41 +1043,20 @@ mod tests {
             drop(sock);
             f.listener
         });
+        let dl = Instant::now() + Duration::from_secs(5);
         let out = bound
             .shutdown_once(
                 || Ok(()),
                 Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+                dl,
+                dl,
             )
             .await;
         f.listener = server.await.unwrap();
         assert_eq!(out, BoundShutdownOutcome::Unknown);
 
-        // 6. Strict 200 ACK with matching instance -> Acknowledged; wrong status/extra field -> Unknown.
-        let ctrl = f.open(OverviewBackend::File);
-        let bound = BoundShutdown::from_overview(ctrl).unwrap();
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = f.listener.accept().await.unwrap();
-            let _ = read_request(&mut sock).await;
-            let body = serde_json::json!({
-                "instance_id": instance,
-                "status": "shutting_down",
-                "extra": 1
-            })
-            .to_string();
-            write_reply(sock, 200, "", body.as_bytes()).await;
-            f.listener
-        });
-        let out = bound
-            .shutdown_once(
-                || Ok(()),
-                Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(5),
-            )
-            .await;
-        f.listener = server.await.unwrap();
-        assert_eq!(out, BoundShutdownOutcome::Unknown);
-
+        // 6. Strict 200 ACK with canonical lowercase UUID -> Acknowledged.
         let ctrl = f.open(OverviewBackend::File);
         let bound = BoundShutdown::from_overview(ctrl).unwrap();
         let server = tokio::spawn(async move {
@@ -692,11 +1070,14 @@ mod tests {
             write_reply(sock, 200, "", body.as_bytes()).await;
             f.listener
         });
+        let dl = Instant::now() + Duration::from_secs(5);
         let out = bound
             .shutdown_once(
                 || Ok(()),
                 Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+                dl,
+                dl,
             )
             .await;
         let _ = server.await.unwrap();

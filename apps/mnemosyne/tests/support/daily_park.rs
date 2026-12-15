@@ -973,3 +973,229 @@ fn daily_parked_offline_fault_cases_preserve_scene_and_never_fabricate_handoff()
         "observed"
     );
 }
+
+#[test]
+fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_clean() {
+    use mnemosyne_platform::{
+        DataDirLock, endpoint::publish_endpoint_atomic, paths::observation_paths,
+        remove_endpoint_if_exists, write_shutdown_outcome,
+    };
+    use mnemosyne_protocol::{
+        CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
+        DaemonStatusPayload, ENDPOINT_SCHEMA_VERSION, EndpointMetadata, PhaseCapabilities,
+        ShutdownOutcome, StorageHealthSummary,
+        overview::{
+            OVERVIEW_VERSION, OverviewClockState, OverviewCountState, OverviewCredentials,
+            OverviewGrantState, OverviewOtherGrants, OverviewPermit, OverviewPermitState,
+            OverviewProjectState, OverviewProtectionState, OverviewResponse, OverviewSubjectState,
+            OverviewWorkspaceState, ServerFacts,
+        },
+    };
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    fn read_http_sync(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).unwrap();
+            buf.push(byte[0]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_end = pos + 4;
+                let headers = String::from_utf8(buf[..header_end].to_vec()).unwrap();
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    stream.read_exact(&mut body).unwrap();
+                }
+                return (headers, body);
+            }
+        }
+    }
+
+    fn write_json_sync(stream: &mut std::net::TcpStream, status: u16, body: &[u8]) {
+        let head = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+    }
+
+    let mut h = SyntheticParkHarness::new("codex");
+    h.stop_cleanly_for_teardown();
+
+    let paths = observation_paths(&h.d, &h.r).unwrap();
+    let instance_id = Uuid::parse_str(&h.instance).unwrap();
+
+    // Test both: (1) Lost ACK (socket dropped after POST /shutdown), and
+    //            (2) Malformed 200 ACK (JSON array form `["<id>","shutting_down"]`).
+    for malformed_ack in [false, true] {
+        let receipt_path = paths.runtime_dir.join("shutdown.json");
+        if receipt_path.exists() {
+            fs::remove_file(&receipt_path).unwrap();
+        }
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lock = DataDirLock::try_acquire(&paths.lock_file, instance_id).unwrap();
+        let ep = EndpointMetadata {
+            schema_version: ENDPOINT_SCHEMA_VERSION,
+            control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
+            instance_id,
+            data_dir_id: paths.data_dir_id.clone(),
+            pid: std::process::id(),
+            http_addr: addr,
+            mcp_path: DEFAULT_MCP_PATH.to_owned(),
+            control_path: DEFAULT_CONTROL_PATH.to_owned(),
+            started_at_unix_ms: 100,
+            credential_backend: CredentialBackendKind::ProtectedSecretFile,
+            credential_generation: 1,
+            credential_revoked: false,
+        };
+        let pub_guard = publish_endpoint_atomic(&paths, &ep).unwrap();
+        assert!(pub_guard.is_some());
+
+        let shutdown_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&shutdown_hits);
+        let paths_bg = paths.clone();
+        let server_thread = thread::spawn(move || {
+            let mut lock_opt = Some(lock);
+            let mut pub_opt = pub_guard;
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (head, body) = read_http_sync(&mut sock);
+                let first_line = head.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /control/v1/status ") {
+                    let payload = DaemonStatusPayload {
+                        control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
+                        instance_id,
+                        http_addr: addr,
+                        credential_backend: CredentialBackendKind::ProtectedSecretFile,
+                        credential_generation: 1,
+                        recovered_stale_instance: None,
+                        rejected_connections: 0,
+                        storage: StorageHealthSummary {
+                            sqlite_version: "3.54.1".to_owned(),
+                            schema_version: 13,
+                            journal_mode: "wal".to_owned(),
+                            foreign_keys_enabled: true,
+                            integrity_ok: true,
+                        },
+                        capabilities: PhaseCapabilities {
+                            overview_v1: true,
+                            project_write_permits_v1: true,
+                            singleton_daemon: true,
+                            streamable_http_mcp: true,
+                            stdio_bridge: true,
+                            credential_rotation: true,
+                            project_memory_crud: false,
+                            memory_transactions: true,
+                            clock_recovery_write_generation: true,
+                        },
+                    };
+                    write_json_sync(&mut sock, 200, &serde_json::to_vec(&payload).unwrap());
+                } else if first_line.starts_with("POST /control/v1/overview ") {
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let req_id = Uuid::parse_str(req["request_id"].as_str().unwrap()).unwrap();
+                    let resp = OverviewResponse {
+                        version: OVERVIEW_VERSION,
+                        request_id: req_id,
+                        instance_id,
+                        credential_generation: 1,
+                        facts: ServerFacts {
+                            project: OverviewProjectState::Registered,
+                            workspace: OverviewWorkspaceState::Matched,
+                            subject: OverviewSubjectState::Agent,
+                            grant: OverviewGrantState::Read,
+                            other_grants: OverviewOtherGrants::No,
+                            credentials: Some(OverviewCredentials {
+                                state: OverviewCountState::Known,
+                                active: Some(1),
+                                expired: Some(0),
+                                revoked: Some(0),
+                                undetermined: Some(0),
+                                pending: Some(0),
+                            }),
+                            protection: OverviewProtectionState::Disabled,
+                            clock: OverviewClockState::Available,
+                            permit: Some(OverviewPermit::state_only(
+                                OverviewPermitState::NotApplicable,
+                            )),
+                        },
+                    };
+                    write_json_sync(&mut sock, 200, &serde_json::to_vec(&resp).unwrap());
+                } else if first_line.starts_with("POST /control/v1/shutdown ") {
+                    hits_clone.fetch_add(1, Ordering::AcqRel);
+                    if malformed_ack {
+                        let bad = format!(r#"["{instance_id}","shutting_down"]"#);
+                        write_json_sync(&mut sock, 200, bad.as_bytes());
+                    }
+                    // Drop socket (lost ACK when !malformed_ack), then perform clean disk shutdown.
+                    drop(sock);
+                    pub_opt.take();
+                    remove_endpoint_if_exists(&paths_bg, instance_id).unwrap();
+                    write_shutdown_outcome(
+                        &paths_bg,
+                        &ShutdownOutcome {
+                            instance_id,
+                            data_dir_id: paths_bg.data_dir_id.clone(),
+                            failures: vec![],
+                        },
+                    )
+                    .unwrap();
+                    lock_opt.take();
+                    break;
+                } else {
+                    panic!("unexpected HTTP request: {first_line}");
+                }
+            }
+        });
+
+        let parked = invoke_park_json(&h.home, PARK, None, 1);
+        server_thread.join().unwrap();
+        assert_eq!(
+            parked,
+            json!({
+                "version": 1,
+                "action": "park",
+                "result": "unknown",
+                "shutdown": "unknown",
+                "handoff": "unknown",
+                "reason": "stop_unknown",
+                "next": "parked"
+            })
+        );
+        assert_eq!(shutdown_hits.load(Ordering::Acquire), 1);
+        assert!(
+            !h.handoff.exists(),
+            "lost or malformed ACK must NEVER publish parked-v1.json even when disk shutdown is clean"
+        );
+
+        // Subsequent `daily parked` must report clean + absent + not_confirmed and NOT fabricate handoff.
+        let check = invoke_park_json(&h.home, PARKED, None, 3);
+        assert_eq!(
+            check,
+            json!({
+                "version": 1,
+                "action": "parked",
+                "result": "attention",
+                "shutdown": "clean",
+                "handoff": "absent",
+                "reason": "not_confirmed",
+                "next": "inspect"
+            })
+        );
+        assert!(!h.handoff.exists());
+    }
+}
