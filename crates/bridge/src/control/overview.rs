@@ -37,7 +37,7 @@ use crate::http_client::{
     LoopbackHttpResponse, LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once,
 };
 
-const MAX_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+pub(super) const MAX_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct OverviewHopParams {
     request_id: Uuid,
@@ -47,22 +47,22 @@ struct OverviewHopParams {
     workspace_proof: String,
 }
 
-struct OverviewTarget {
-    raw_data_dir: PathBuf,
-    raw_runtime_base: PathBuf,
-    raw_workspace_root: PathBuf,
-    canonical_workspace_root: PathBuf,
-    paths: ResolvedPaths,
-    backend: OverviewBackend,
-    policy: CredentialPolicy,
-    original: EndpointMetadata,
-    keys: [String; 4],
-    workspace_canonical_path: String,
-    workspace_object_key: String,
+pub(super) struct OverviewTarget {
+    pub(super) raw_data_dir: PathBuf,
+    pub(super) raw_runtime_base: PathBuf,
+    pub(super) raw_workspace_root: PathBuf,
+    pub(super) canonical_workspace_root: PathBuf,
+    pub(super) paths: ResolvedPaths,
+    pub(super) backend: OverviewBackend,
+    pub(super) policy: CredentialPolicy,
+    pub(super) original: EndpointMetadata,
+    pub(super) keys: [String; 4],
+    pub(super) workspace_canonical_path: String,
+    pub(super) workspace_object_key: String,
     #[cfg(test)]
-    loads: std::sync::atomic::AtomicUsize,
+    pub(super) loads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    connects: std::sync::atomic::AtomicUsize,
+    pub(super) connects: std::sync::atomic::AtomicUsize,
 }
 
 /// Dedicated read-only targeted transport for `mnemosyne [--json] overview --stdin`.
@@ -109,7 +109,7 @@ fn verify_private_non_git_root(path: &Path) -> Result<(PathBuf, String), Overvie
     Ok((canonical, info.object_key))
 }
 
-fn remaining_budget(deadline: Instant) -> Result<Duration, OverviewFatalReason> {
+pub(super) fn remaining_budget(deadline: Instant) -> Result<Duration, OverviewFatalReason> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
@@ -421,6 +421,10 @@ impl OverviewControl {
         &self.inner.workspace_canonical_path
     }
 
+    pub(super) fn into_target(self) -> Arc<OverviewTarget> {
+        self.inner
+    }
+
     pub fn workspace_object_key(&self) -> &str {
         &self.inner.workspace_object_key
     }
@@ -633,7 +637,7 @@ impl OverviewControl {
     }
 }
 
-fn verify_target_unchanged(target: &OverviewTarget) -> Result<(), OverviewFatalReason> {
+pub(super) fn verify_target_unchanged(target: &OverviewTarget) -> Result<(), OverviewFatalReason> {
     if std::env::var_os(ENV_AUTH_TOKEN_VAR).is_some() {
         return Err(OverviewFatalReason::EnvironmentOverride);
     }

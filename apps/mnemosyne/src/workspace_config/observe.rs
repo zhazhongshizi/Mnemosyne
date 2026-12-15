@@ -121,6 +121,11 @@ fn private_data_file_still_matches(
         && managed_key(path, false).ok().as_deref() == Some(expected_key)
 }
 
+pub(crate) struct HeldDeliverySnapshot {
+    pub(crate) local: OverviewLocalSection,
+    pub(crate) delivery_sha256: String,
+}
+
 pub(crate) fn observe_local(
     data_dir: &Path,
     workspace_root: &Path,
@@ -130,6 +135,38 @@ pub(crate) fn observe_local(
     principal_id: Uuid,
 ) -> OverviewLocalSection {
     observe_with_check(
+        data_dir,
+        workspace_root,
+        workspace_object_key,
+        project_id,
+        workspace_id,
+        principal_id,
+        || {},
+    )
+}
+
+pub(crate) struct HeldLockRef<'a> {
+    pub(crate) file: &'a fs::File,
+    pub(crate) key: &'a str,
+}
+
+/// Shared read-only verification for callers that already hold `workspace-config.lock`
+/// (exclusively in `daily park`, or shared in `daily parked`). Never re-opens or re-locks
+/// the configuration lock file.
+pub(crate) fn observe_local_with_held_lock(
+    held_lock: HeldLockRef<'_>,
+    data_dir: &Path,
+    workspace_root: &Path,
+    workspace_object_key: &str,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    principal_id: Uuid,
+) -> (OverviewLocalSection, Option<HeldDeliverySnapshot>) {
+    let lock_path = data_dir.join(LOCK_NAME);
+    observe_held_inner(
+        held_lock.file,
+        &lock_path,
+        held_lock.key,
         data_dir,
         workspace_root,
         workspace_object_key,
@@ -173,35 +210,64 @@ fn observe_with_check(
     if lock_file.try_lock_shared().is_err() {
         return OverviewLocalSection::unknown();
     }
-    if !lock_still_matches(&lock_file, &lock_path, &lock_key_before) {
-        return OverviewLocalSection::unknown();
+    observe_held_inner(
+        &lock_file,
+        &lock_path,
+        &lock_key_before,
+        data_dir,
+        workspace_root,
+        workspace_object_key,
+        project_id,
+        workspace_id,
+        principal_id,
+        before_recheck,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_held_inner(
+    lock_file: &fs::File,
+    lock_path: &Path,
+    lock_key_before: &str,
+    data_dir: &Path,
+    workspace_root: &Path,
+    workspace_object_key: &str,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    principal_id: Uuid,
+    before_recheck: impl FnOnce(),
+) -> (OverviewLocalSection, Option<HeldDeliverySnapshot>) {
+    let record_path = data_dir.join(RECORD);
+    if !lock_still_matches(lock_file, lock_path, lock_key_before) {
+        return (OverviewLocalSection::unknown(), None);
     }
 
     match fs::symlink_metadata(&record_path) {
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            if lock_still_matches(&lock_file, &lock_path, &lock_key_before)
+            if lock_still_matches(lock_file, lock_path, lock_key_before)
                 && is_not_found(&record_path)
             {
-                return OverviewLocalSection::absent();
+                return (OverviewLocalSection::absent(), None);
             }
-            return OverviewLocalSection::unknown();
+            return (OverviewLocalSection::unknown(), None);
         }
-        Err(_) => return OverviewLocalSection::unknown(),
+        Err(_) => return (OverviewLocalSection::unknown(), None),
         Ok(_) => {}
     }
 
     let Ok(record_key_before) = managed_key(&record_path, false) else {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     };
     let Ok(record_bytes) = read_existing_private_data_file(&record_path, MAX_RECEIPT_BYTES) else {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     };
     if managed_key(&record_path, false).ok().as_deref() != Some(&record_key_before) {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     }
 
     let Some(receipt) = validate_receipt(&record_bytes) else {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     };
 
     let expected_principal_hash = sha256_hex(principal_id.as_bytes());
@@ -210,7 +276,7 @@ fn observe_with_check(
         || receipt.principal_hash != expected_principal_hash
         || receipt.source_key != workspace_object_key
     {
-        if lock_still_matches(&lock_file, &lock_path, &lock_key_before)
+        if lock_still_matches(lock_file, lock_path, lock_key_before)
             && private_data_file_still_matches(
                 &record_path,
                 &record_key_before,
@@ -218,28 +284,28 @@ fn observe_with_check(
                 MAX_RECEIPT_BYTES,
             )
         {
-            return OverviewLocalSection::other();
+            return (OverviewLocalSection::other(), None);
         }
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     }
 
     let binding_path = data_dir.join(format!("workspace-role-{expected_principal_hash}.json"));
     let Ok(binding_key_before) = managed_key(&binding_path, false) else {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     };
     let Ok(binding_bytes) = read_existing_private_data_file(&binding_path, MAX_ROLE_BINDING_BYTES)
     else {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     };
     if managed_key(&binding_path, false).ok().as_deref() != Some(&binding_key_before) {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     }
     let Ok(expected_binding) = serde_json::to_vec(&(project_id, receipt.client, receipt.role))
     else {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     };
     if binding_bytes != expected_binding {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     }
 
     let client = match receipt.client {
@@ -259,7 +325,7 @@ fn observe_with_check(
     };
 
     before_recheck();
-    if !lock_still_matches(&lock_file, &lock_path, &lock_key_before)
+    if !lock_still_matches(lock_file, lock_path, lock_key_before)
         || !private_data_file_still_matches(
             &record_path,
             &record_key_before,
@@ -273,15 +339,34 @@ fn observe_with_check(
             MAX_ROLE_BINDING_BYTES,
         )
     {
-        return OverviewLocalSection::unknown();
+        return (OverviewLocalSection::unknown(), None);
     }
 
-    OverviewLocalSection {
+    let local = OverviewLocalSection {
         receipt: OverviewReceiptState::Matched,
         client,
         role,
         files,
-    }
+    };
+    let snapshot = if files == OverviewFilesState::Matched {
+        let receipt_sha256 = sha256_hex(&record_bytes);
+        let binding_sha256 = sha256_hex(&binding_bytes);
+        serde_json::to_vec(&[
+            record_key_before.as_str(),
+            receipt_sha256.as_str(),
+            binding_key_before.as_str(),
+            binding_sha256.as_str(),
+        ])
+        .ok()
+        .map(|compact| HeldDeliverySnapshot {
+            local: local.clone(),
+            delivery_sha256: sha256_hex(&compact),
+        })
+    } else {
+        None
+    };
+
+    (local, snapshot)
 }
 
 fn inspect_workspace_files(

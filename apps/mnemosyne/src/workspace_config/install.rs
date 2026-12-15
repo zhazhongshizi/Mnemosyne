@@ -28,7 +28,10 @@ fn digest(bytes: &[u8]) -> String {
     }
 }
 
-async fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+async fn git_bounded(root: &Path, args: &[&str], budget: Duration) -> Result<Vec<u8>> {
+    if budget.is_zero() {
+        return Err(GIT);
+    }
     let mut cmd = Command::new("git");
     cmd.current_dir(root).env_clear();
     for var in ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR"] {
@@ -50,7 +53,7 @@ async fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    timeout(Duration::from_secs(3), async {
+    timeout(budget, async {
         let mut child = cmd.spawn().map_err(|_| GIT)?;
         let mut data = Vec::new();
         child
@@ -85,13 +88,13 @@ fn plugin_dir(t: &Target, files: &[&str]) -> Result<PathBuf> {
     Ok(t.root.join(files[0].rsplit_once('/').ok_or(PATH)?.0))
 }
 
-fn verify_plugin_slot(t: &Target, files: &[&str]) -> Result<()> {
-    let plugin = plugin_dir(t, files)?;
+fn verify_plugin_slot_at(root: &Path, files: &[&str]) -> Result<()> {
+    let plugin = root.join(files[0].rsplit_once('/').ok_or(PATH)?.0);
     let slots = plugin.parent().ok_or(PATH)?;
     // check-ignore uses our literal spelling. A case-insensitive filesystem
     // might still enumerate a different spelling to an ordinary git add.
-    let agents = t.root.join(".agents");
-    for (parent, child) in [(&t.root, ".agents"), (&agents, "plugins")] {
+    let agents = root.join(".agents");
+    for (parent, child) in [(root, ".agents"), (agents.as_path(), "plugins")] {
         if !absent(&parent.join(child))
             && !fs::read_dir(parent)
                 .map_err(|_| PATH)?
@@ -116,18 +119,25 @@ fn verify_plugin_slot(t: &Target, files: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
-    if managed_key(&t.root, true).map_err(|_| PATH)? != t.key {
+fn verify_workspace_dirs_inner(
+    root: &Path,
+    root_key: &str,
+    source: &Path,
+    source_key: &str,
+    delivery: Delivery,
+    files: &[&str],
+) -> Result<()> {
+    if managed_key(root, true).map_err(|_| PATH)? != root_key {
         return Err(PATH);
     }
-    if managed_key(&t.source, true).map_err(|_| PATH)? != t.source_key {
+    if managed_key(source, true).map_err(|_| PATH)? != source_key {
         return Err(PATH);
     }
-    if t.delivery == Delivery::Export {
-        private_root(&t.root)?;
-        return only_entries(&t.root, files);
+    if delivery == Delivery::Export {
+        private_root(root)?;
+        return only_entries(root, files);
     }
-    for ancestor in t.root.ancestors().skip(1) {
+    for ancestor in root.ancestors().skip(1) {
         if !absent(&ancestor.join(".git")) {
             return Err(GIT);
         }
@@ -137,11 +147,11 @@ fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
         .ok_or(PATH)?
         .canonicalize()
         .map_err(|_| PATH)?;
-    if home == t.root
-        || (t.delivery == Delivery::Plugin
+    if home == root
+        || (delivery == Delivery::Plugin
             && [".gemini", ".agents"]
                 .iter()
-                .any(|dir| t.root.starts_with(home.join(dir))))
+                .any(|dir| root.starts_with(home.join(dir))))
     {
         return Err(PATH);
     }
@@ -160,19 +170,19 @@ fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
         } else {
             config.canonicalize().map_err(|_| PATH)?
         };
-        if global.starts_with(&t.root) || t.root.starts_with(&global) {
+        if global.starts_with(root) || root.starts_with(&global) {
             return Err(PATH);
         }
     }
-    managed_key(&t.root.join(".git"), true).map_err(|_| GIT)?;
-    managed_key(&t.root.join(".git/info/exclude"), false).map_err(|_| GIT)?;
-    if !absent(&t.root.join(".git/commondir")) {
+    managed_key(&root.join(".git"), true).map_err(|_| GIT)?;
+    managed_key(&root.join(".git/info/exclude"), false).map_err(|_| GIT)?;
+    if !absent(&root.join(".git/commondir")) {
         return Err(GIT);
     }
     for name in files {
         let parent = Path::new(name).parent().ok_or(PATH)?;
         for ancestor in parent.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            let dir = t.root.join(ancestor);
+            let dir = root.join(ancestor);
             if !absent(&dir) {
                 managed_key(&dir, true).map_err(|_| PATH)?;
                 if !absent(&dir.join(".git")) {
@@ -181,32 +191,48 @@ fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
             }
         }
     }
-    if t.delivery == Delivery::Plugin {
-        verify_plugin_slot(t, files)?;
+    if delivery == Delivery::Plugin {
+        verify_plugin_slot_at(root, files)?;
     }
     Ok(())
 }
 
-pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
-    verify_dirs(t, files)?;
-    if t.delivery == Delivery::Export {
-        return Ok(());
-    }
-    if git(
-        &t.root,
+fn verify_dirs(t: &Target, files: &[&str]) -> Result<()> {
+    verify_workspace_dirs_inner(&t.root, &t.key, &t.source, &t.source_key, t.delivery, files)
+}
+
+async fn preflight_git_inner(
+    root: &Path,
+    delivery: Delivery,
+    files: &[&str],
+    deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
+    let budget = || -> Result<Duration> {
+        match deadline {
+            Some(dl) => dl
+                .checked_duration_since(tokio::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .map(|d| d.min(Duration::from_secs(3)))
+                .ok_or(GIT),
+            None => Ok(Duration::from_secs(3)),
+        }
+    };
+    if git_bounded(
+        root,
         &[
             "rev-parse",
             "--is-inside-work-tree",
             "--show-prefix",
             "--git-dir",
         ],
+        budget()?,
     )
     .await?
         != b"true\n\n.git\n"
     {
         return Err(GIT);
     }
-    if t.delivery == Delivery::Plugin {
+    if delivery == Delivery::Plugin {
         // Check the whole exclusive namespace, not just two files. A tracked
         // file or gitlink at an ancestor may be absent in the working tree.
         for specs in [
@@ -216,9 +242,10 @@ pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
                 ":(icase,literal).agents/mcp_config.json",
             ],
         ] {
-            if !git(
-                &t.root,
+            if !git_bounded(
+                root,
                 &["ls-files", "--cached", "-z", "--", specs[0], specs[1]],
+                budget()?,
             )
             .await?
             .is_empty()
@@ -228,13 +255,17 @@ pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
         }
     }
     for name in files {
-        let pattern = if t.delivery == Delivery::Plugin {
+        let pattern = if delivery == Delivery::Plugin {
             format!("/{}/", name.rsplit_once('/').ok_or(PATH)?.0)
         } else {
             let spec = format!(":(icase,literal){name}");
-            if !git(&t.root, &["ls-files", "--cached", "-z", "--", &spec])
-                .await?
-                .is_empty()
+            if !git_bounded(
+                root,
+                &["ls-files", "--cached", "-z", "--", &spec],
+                budget()?,
+            )
+            .await?
+            .is_empty()
             {
                 return Err(GIT);
             }
@@ -242,7 +273,7 @@ pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
         };
         // All managed relative paths are fixed ASCII literals. -z would
         // require --stdin, so insist on the exact single verbose result.
-        let out = git(&t.root, &["check-ignore", "-v", "--", name]).await?;
+        let out = git_bounded(root, &["check-ignore", "-v", "--", name], budget()?).await?;
         let line = std::str::from_utf8(&out)
             .map_err(|_| GIT)?
             .strip_prefix(".git/info/exclude:")
@@ -253,6 +284,70 @@ pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) async fn preflight(t: &Target, files: &[&str]) -> Result<()> {
+    verify_dirs(t, files)?;
+    if t.delivery == Delivery::Export {
+        return Ok(());
+    }
+    preflight_git_inner(&t.root, t.delivery, files, None).await
+}
+
+/// Strictly read-only directory and plugin-slot verification for a workspace-installed
+/// read-only delivery (`Codex` or `Antigravity`). Never creates locks or edits files.
+pub(crate) fn verify_readonly_installed_dirs(
+    workspace_root: &Path,
+    workspace_object_key: &str,
+    client: mnemosyne_protocol::overview::OverviewClientKind,
+) -> Result<()> {
+    let delivery = match client {
+        mnemosyne_protocol::overview::OverviewClientKind::Codex => Delivery::Codex,
+        mnemosyne_protocol::overview::OverviewClientKind::Antigravity => Delivery::Plugin,
+        mnemosyne_protocol::overview::OverviewClientKind::Unknown => return Err(CONFLICT),
+    };
+    let files = adapters::layout(delivery, Role::Read);
+    verify_workspace_dirs_inner(
+        workspace_root,
+        workspace_object_key,
+        workspace_root,
+        workspace_object_key,
+        delivery,
+        files,
+    )
+}
+
+/// Strictly read-only Git local-exclude, untracked, and exclusive-slot verification bounded by
+/// `deadline`. Never creates locks or modifies repository files.
+pub(crate) async fn verify_readonly_installed_git_before(
+    workspace_root: &Path,
+    workspace_object_key: &str,
+    client: mnemosyne_protocol::overview::OverviewClientKind,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let delivery = match client {
+        mnemosyne_protocol::overview::OverviewClientKind::Codex => Delivery::Codex,
+        mnemosyne_protocol::overview::OverviewClientKind::Antigravity => Delivery::Plugin,
+        mnemosyne_protocol::overview::OverviewClientKind::Unknown => return Err(CONFLICT),
+    };
+    let files = adapters::layout(delivery, Role::Read);
+    verify_workspace_dirs_inner(
+        workspace_root,
+        workspace_object_key,
+        workspace_root,
+        workspace_object_key,
+        delivery,
+        files,
+    )?;
+    preflight_git_inner(workspace_root, delivery, files, Some(deadline)).await?;
+    verify_workspace_dirs_inner(
+        workspace_root,
+        workspace_object_key,
+        workspace_root,
+        workspace_object_key,
+        delivery,
+        files,
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

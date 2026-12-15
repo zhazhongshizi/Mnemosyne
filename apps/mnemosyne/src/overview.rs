@@ -181,11 +181,11 @@ pub(super) fn valid_paths(query: &OverviewStdinInput) -> bool {
         .all(|path| validate_local_path(Path::new(path)).is_ok())
 }
 
-pub(super) async fn observe(
+pub(super) async fn observe_server(
     query: &OverviewStdinInput,
     control: &OverviewControl,
     deadline: Instant,
-) -> OverviewCliReport {
+) -> Result<mnemosyne_protocol::overview::OverviewServerSection, OverviewFatalReason> {
     let request_id = Uuid::new_v4();
     let Some(proof_input) = encode_workspace_proof_input(
         request_id,
@@ -194,11 +194,11 @@ pub(super) async fn observe(
         control.workspace_canonical_path(),
         control.workspace_object_key(),
     ) else {
-        return OverviewCliReport::unavailable(OverviewFatalReason::UnsafeTarget);
+        return Err(OverviewFatalReason::UnsafeTarget);
     };
     let workspace_proof = sha256_lower_hex(&proof_input);
 
-    let server = match control
+    control
         .overview(
             request_id,
             query.project_id,
@@ -208,7 +208,14 @@ pub(super) async fn observe(
             deadline,
         )
         .await
-    {
+}
+
+pub(super) async fn observe(
+    query: &OverviewStdinInput,
+    control: &OverviewControl,
+    deadline: Instant,
+) -> OverviewCliReport {
+    let server = match observe_server(query, control, deadline).await {
         Ok(server) => server,
         Err(reason) => return OverviewCliReport::unavailable(reason),
     };

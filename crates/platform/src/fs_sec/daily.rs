@@ -1,10 +1,13 @@
 //! Private single-profile store. No discovery, recursive creation or in-place repair.
 use super::*;
 use crate::workspace::{managed_key, validate_local_path};
+use sha2::{Digest, Sha256};
 use std::{env, io::ErrorKind, path::PathBuf, time::Instant};
 
 const NAME: &str = "target-v1.json";
+const HANDOFF_NAME: &str = "parked-v1.json";
 const LIMIT: usize = 65536;
+pub const HANDOFF_LIMIT: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -204,6 +207,10 @@ struct Record {
     bytes: Vec<u8>,
 }
 fn read(p: &Path) -> Result<Record> {
+    read_limited(p, LIMIT)
+}
+
+fn read_limited(p: &Path, limit: usize) -> Result<Record> {
     let id = key(p, false)?;
     let file = open_no_follow(p, false, false, false).map_err(|_| Invalid)?;
     verify_open_object(p, &file, false, true).map_err(|_| Invalid)?;
@@ -212,11 +219,248 @@ fn read(p: &Path) -> Result<Record> {
     if handle_key(&file)? != id {
         return Err(Invalid);
     }
-    let bytes = read_bounded_handle(file, p, LIMIT).map_err(|_| Invalid)?;
+    let bytes = read_bounded_handle(file, p, limit).map_err(|_| Invalid)?;
     if key(p, false)? != id {
         return Err(Invalid);
     }
     Ok(Record { id, bytes })
+}
+
+fn sha256_lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(windows)]
+fn open_metadata_only_no_follow(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, READ_CONTROL,
+    };
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || is_reparse_point(&meta))
+    {
+        return Err(Invalid);
+    }
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| Invalid)
+}
+
+/// Validates an already-existing regular private single-link database file without opening SQLite
+/// or opening the file for data reads, returning its PAL object key.
+///
+/// On Windows, SQLite inherits the private data directory's user-only DACL (without the protected
+/// bit on the child file itself). On Unix, SQLite creates files inside the `0700` private directory
+/// respecting process umask (`0644` or `0600`), so we enforce current-user ownership, single link,
+/// non-symlink regular file, no group/world write bits, and minimum SQLite header length (100 B).
+pub fn inspect_existing_database_key(data_dir: &Path, db_path: &Path) -> Result<String> {
+    verify_private_dir(data_dir).map_err(|_| Invalid)?;
+    if db_path.parent() != Some(data_dir) {
+        return Err(Invalid);
+    }
+    inspect_sqlite_file_key(db_path, true)
+}
+
+/// Validates an optional running SQLite sidecar (`-wal` / `-shm`) without reading its contents.
+pub fn verify_existing_sqlite_sidecar(data_dir: &Path, sidecar_path: &Path) -> Result<()> {
+    verify_private_dir(data_dir).map_err(|_| Invalid)?;
+    if sidecar_path.parent() != Some(data_dir) {
+        return Err(Invalid);
+    }
+    inspect_sqlite_file_key(sidecar_path, false).map(|_| ())
+}
+
+fn inspect_sqlite_file_key(path: &Path, require_db_len: bool) -> Result<String> {
+    let id = key(path, false)?;
+    #[cfg(windows)]
+    {
+        let file = open_metadata_only_no_follow(path)?;
+        let meta = file.metadata().map_err(|_| Invalid)?;
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+            return Err(Invalid);
+        }
+        if require_db_len && meta.len() < 100 {
+            return Err(Invalid);
+        }
+        verify_single_link(&file, path).map_err(|_| Invalid)?;
+        verify_open_object(path, &file, false, false).map_err(|_| Invalid)?;
+        if handle_key(&file)? != id || key(path, false)? != id {
+            return Err(Invalid);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        validate_ancestors(path).map_err(|_| Invalid)?;
+        let meta = fs::symlink_metadata(path).map_err(|_| Invalid)?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+            return Err(Invalid);
+        }
+        if require_db_len && meta.len() < 100 {
+            return Err(Invalid);
+        }
+        // SAFETY: `libc::geteuid()` has no pointer arguments or preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid || (meta.mode() & 0o022) != 0 {
+            return Err(Invalid);
+        }
+        let actual = format!("{:x}:{:x}", meta.dev(), meta.ino());
+        if actual != id || key(path, false)? != id {
+            return Err(Invalid);
+        }
+    }
+    Ok(id)
+}
+
+/// Verifies an existing private single-link regular file inside a private parent directory
+/// without opening the file for data reads (e.g. `auth.token` presence/identity/ACL check)
+/// and returns its PAL object key.
+pub fn inspect_private_single_link_key(path: &Path) -> Result<String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or(Invalid)?;
+    verify_private_dir(parent).map_err(|_| Invalid)?;
+    let id = key(path, false)?;
+    #[cfg(windows)]
+    {
+        // Opens with `FILE_READ_ATTRIBUTES | READ_CONTROL` only (no `FILE_READ_DATA`).
+        let file = open_metadata_only_no_follow(path)?;
+        verify_open_object(path, &file, false, true).map_err(|_| Invalid)?;
+        verify_single_link(&file, path).map_err(|_| Invalid)?;
+        if handle_key(&file)? != id || key(path, false)? != id {
+            return Err(Invalid);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Inspect via `lstat(2)` without calling `open(2)` on the secret file.
+        validate_ancestors(path).map_err(|_| Invalid)?;
+        let meta = fs::symlink_metadata(path).map_err(|_| Invalid)?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+            return Err(Invalid);
+        }
+        // SAFETY: `libc::geteuid()` has no pointer arguments or preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+            return Err(Invalid);
+        }
+        let actual = format!("{:x}:{:x}", meta.dev(), meta.ino());
+        if actual != id || key(path, false)? != id {
+            return Err(Invalid);
+        }
+    }
+    Ok(id)
+}
+
+/// Reads an existing private single-link regular file inside a private parent directory on one
+/// opened handle, returning `(object_key, raw_bytes, sha256_lower_hex)`.
+pub fn read_private_single_link_with_identity(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(String, Vec<u8>, String)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or(Invalid)?;
+    verify_private_dir(parent).map_err(|_| Invalid)?;
+    let id = key(path, false)?;
+    let file = open_no_follow(path, false, false, false).map_err(|_| Invalid)?;
+    verify_open_object(path, &file, false, true).map_err(|_| Invalid)?;
+    verify_single_link(&file, path).map_err(|_| Invalid)?;
+    if handle_key(&file)? != id {
+        return Err(Invalid);
+    }
+    let bytes = read_bounded_handle(file, path, max_bytes).map_err(|_| Invalid)?;
+    if key(path, false)? != id {
+        return Err(Invalid);
+    }
+    let digest = sha256_lower_hex(&bytes);
+    Ok((id, bytes, digest))
+}
+
+/// Opens an existing empty private single-link `workspace-config.lock` read-only (never creating)
+/// and returns `(file, object_key)` bound to the same OS handle.
+pub fn open_existing_config_lock_with_key(data_dir: &Path) -> Result<(fs::File, String)> {
+    let path = data_dir.join("workspace-config.lock");
+    let id = key(&path, false)?;
+    let file = open_existing_configuration_lock(data_dir).map_err(|_| Invalid)?;
+    if handle_key(&file)? != id || key(&path, false)? != id {
+        return Err(Invalid);
+    }
+    Ok((file, id))
+}
+
+/// Opens an already-existing lock file read-only (`create=false, write=false`), verifying private
+/// parent directory, non-symlink regular file, user-only ACL/mode, single link, and exact handle key.
+pub(crate) fn open_existing_readonly_lock_handle(
+    lock_path: &Path,
+    expected_key: &str,
+) -> std::result::Result<fs::File, ExistingLockOpenError> {
+    let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(ExistingLockOpenError::Unsafe);
+    };
+    if verify_private_dir(parent).is_err() {
+        return Err(ExistingLockOpenError::Unsafe);
+    }
+    match fs::symlink_metadata(lock_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(ExistingLockOpenError::Missing),
+        Err(_) => return Err(ExistingLockOpenError::Unsafe),
+        Ok(m) if m.file_type().is_symlink() || is_reparse_point(&m) || !m.is_file() => {
+            return Err(ExistingLockOpenError::Unsafe);
+        }
+        Ok(_) => {}
+    }
+    let Ok(before) = key(lock_path, false) else {
+        return Err(ExistingLockOpenError::Unsafe);
+    };
+    if before != expected_key {
+        return Err(ExistingLockOpenError::KeyMismatch);
+    }
+    let Ok(file) = open_no_follow(lock_path, false, false, false) else {
+        return Err(ExistingLockOpenError::Unsafe);
+    };
+    if verify_open_object(lock_path, &file, false, false).is_err()
+        || verify_single_link(&file, lock_path).is_err()
+    {
+        return Err(ExistingLockOpenError::Unsafe);
+    }
+    let Ok(actual) = handle_key(&file) else {
+        return Err(ExistingLockOpenError::Unsafe);
+    };
+    if actual != expected_key {
+        return Err(ExistingLockOpenError::KeyMismatch);
+    }
+    if key(lock_path, false).ok().as_deref() != Some(expected_key) {
+        return Err(ExistingLockOpenError::KeyMismatch);
+    }
+    Ok(file)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExistingLockOpenError {
+    Missing,
+    KeyMismatch,
+    Unsafe,
+}
+
+pub(crate) fn verify_handle_matches_path_key(
+    file: &fs::File,
+    path: &Path,
+    expected_key: &str,
+) -> bool {
+    handle_key(file).ok().as_deref() == Some(expected_key)
+        && key(path, false).ok().as_deref() == Some(expected_key)
 }
 
 pub struct Store {
@@ -226,6 +470,13 @@ pub struct Store {
     dir: PathBuf,
     dir_key: Option<String>,
     record: Option<Record>,
+    handoff: Option<Record>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffPresence {
+    Absent,
+    Present,
 }
 
 impl Store {
@@ -242,6 +493,7 @@ impl Store {
             dir,
             dir_key: None,
             record: None,
+            handoff: None,
         };
         if !missing(&s.dir)? {
             s.dir_key = Some(directory(&s.dir)?);
@@ -257,8 +509,84 @@ impl Store {
     pub fn bytes(&self) -> Option<&[u8]> {
         self.record.as_ref().map(|r| r.bytes.as_slice())
     }
+    pub fn profile_key(&self) -> Option<&str> {
+        self.record.as_ref().map(|r| r.id.as_str())
+    }
+    pub fn profile_sha256(&self) -> Option<String> {
+        self.record.as_ref().map(|r| sha256_lower_hex(&r.bytes))
+    }
+    pub fn handoff_bytes(&self) -> Option<&[u8]> {
+        self.handoff.as_ref().map(|r| r.bytes.as_slice())
+    }
+    pub fn handoff_key(&self) -> Option<&str> {
+        self.handoff.as_ref().map(|r| r.id.as_str())
+    }
     pub fn identities(&self) -> Option<(&str, &str)> {
         Some((&self.base_key, self.dir_key.as_deref()?))
+    }
+
+    /// Strict directory audit for `daily park` (pre-handoff) and `daily parked`.
+    /// Requires existing `F` and `target-v1.json`, rejects any unknown/temp entries in `F`,
+    /// and reports whether `parked-v1.json` is absent or present.
+    pub fn inspect_strict_dir_entries(&self) -> Result<HandoffPresence> {
+        self.verify()?;
+        if self.dir_key.is_none() || self.record.is_none() {
+            return Err(Invalid);
+        }
+        let mut saw_profile = false;
+        let mut saw_handoff = false;
+        for entry in fs::read_dir(&self.dir).map_err(|_| Invalid)? {
+            let entry = entry.map_err(|_| Invalid)?;
+            let name = entry.file_name();
+            if name == NAME {
+                saw_profile = true;
+            } else if name == HANDOFF_NAME {
+                saw_handoff = true;
+            } else {
+                return Err(Invalid);
+            }
+        }
+        if !saw_profile {
+            return Err(Invalid);
+        }
+        Ok(if saw_handoff {
+            HandoffPresence::Present
+        } else {
+            HandoffPresence::Absent
+        })
+    }
+
+    /// Reads and binds `parked-v1.json` (<= 4 KiB, single-link, exact private mode/ACL)
+    /// into this store handle when present, after strictly auditing `F`.
+    pub fn load_handoff(&mut self) -> Result<HandoffPresence> {
+        match self.inspect_strict_dir_entries()? {
+            HandoffPresence::Absent => {
+                self.handoff = None;
+                Ok(HandoffPresence::Absent)
+            }
+            HandoffPresence::Present => {
+                let path = self.dir.join(HANDOFF_NAME);
+                let rec = read_limited(&path, HANDOFF_LIMIT)?;
+                self.handoff = Some(rec);
+                self.verify_with_handoff()?;
+                Ok(HandoffPresence::Present)
+            }
+        }
+    }
+
+    /// Verifies `U`, `F`, `target-v1.json`, strict `F` entries, and `parked-v1.json` state.
+    pub fn verify_with_handoff(&self) -> Result<()> {
+        let presence = self.inspect_strict_dir_entries()?;
+        let path = self.dir.join(HANDOFF_NAME);
+        match (&self.handoff, presence) {
+            (None, HandoffPresence::Absent) => Ok(()),
+            (Some(rec), HandoffPresence::Present)
+                if read_limited(&path, HANDOFF_LIMIT)? == *rec =>
+            {
+                Ok(())
+            }
+            _ => Err(Invalid),
+        }
     }
 
     fn verify_base(&self) -> Result<()> {
@@ -465,6 +793,130 @@ impl Store {
         }
         self.record = Some(pending);
         if !check(self) || self.verify().is_err() || now() >= deadline {
+            return Err(PublishUnknown);
+        }
+        Ok(())
+    }
+
+    /// Publishes `parked-v1.json` into existing `F` without overwriting, reusing E.3a's
+    /// same-directory temporary object, sync, pre-link identity/deadline check, hard-link
+    /// commit, unlink, single-link readback, and ambiguity handling.
+    pub fn publish_handoff(
+        &mut self,
+        bytes: Vec<u8>,
+        deadline: Instant,
+        check: impl FnMut(&Self) -> bool,
+    ) -> Result<()> {
+        self.publish_handoff_inner(bytes, deadline, check, Instant::now)
+    }
+
+    fn verify_handoff_dir_with_temp(&self, tmp_name: &std::ffi::OsStr) -> Result<()> {
+        self.verify()?;
+        let mut saw_profile = false;
+        let mut saw_tmp = false;
+        for entry in fs::read_dir(&self.dir).map_err(|_| Invalid)? {
+            let entry = entry.map_err(|_| Invalid)?;
+            let name = entry.file_name();
+            if name == NAME {
+                saw_profile = true;
+            } else if name == tmp_name {
+                saw_tmp = true;
+            } else if name == HANDOFF_NAME {
+                return Err(Conflict);
+            } else {
+                return Err(Invalid);
+            }
+        }
+        if !saw_profile || !saw_tmp {
+            return Err(Invalid);
+        }
+        Ok(())
+    }
+
+    fn publish_handoff_inner(
+        &mut self,
+        bytes: Vec<u8>,
+        deadline: Instant,
+        mut check: impl FnMut(&Self) -> bool,
+        now: impl Fn() -> Instant,
+    ) -> Result<()> {
+        if self.record.is_none()
+            || self.dir_key.is_none()
+            || self.handoff.is_some()
+            || bytes.is_empty()
+            || bytes.len() > HANDOFF_LIMIT
+        {
+            return Err(Invalid);
+        }
+        if self.inspect_strict_dir_entries()? == HandoffPresence::Present {
+            return Err(Conflict);
+        }
+        let dest = self.dir.join(HANDOFF_NAME);
+        let tmp_name_str = format!(".parked-{}.tmp", Uuid::new_v4());
+        let tmp = self.dir.join(&tmp_name_str);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(windows)]
+        win_acl::private_temp_file_options(&mut opts);
+        let mut file = opts.open(&tmp).map_err(|_| Invalid)?;
+        #[cfg(windows)]
+        win_acl::apply_user_only_file_dacl(&file, &tmp).map_err(|_| Invalid)?;
+        verify_open_object(&tmp, &file, false, true).map_err(|_| Invalid)?;
+        let id = handle_key(&file)?;
+        if key(&tmp, false)? != id {
+            return Err(Invalid);
+        }
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Invalid)?;
+        drop(file);
+        let pending = Record { id, bytes };
+        let tmp_os = std::ffi::OsStr::new(&tmp_name_str);
+        let result = (|| {
+            if !check(self) {
+                return Err(Invalid);
+            }
+            self.verify_handoff_dir_with_temp(tmp_os)?;
+            if read_limited(&tmp, HANDOFF_LIMIT)? != pending {
+                return Err(Invalid);
+            }
+            if !missing(&dest)? {
+                return Err(Conflict);
+            }
+            if now() >= deadline {
+                return Err(Timeout);
+            }
+            match fs::hard_link(&tmp, &dest) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(Conflict),
+                Err(_) => Err(PublishUnknown),
+            }
+        })();
+        if let Err(e) = result {
+            if e != PublishUnknown
+                && self.verify_dirs().is_ok()
+                && read_limited(&tmp, HANDOFF_LIMIT).is_ok_and(|r| r == pending)
+            {
+                let _ = fs::remove_file(&tmp);
+            }
+            return Err(e);
+        }
+        // Once hard_link succeeds, a second name may exist. Never roll back dest;
+        // any uncertainty dominates expiry, drift, and conflicts.
+        if self.verify().is_err()
+            || key(&tmp, false).as_ref() != Ok(&pending.id)
+            || key(&dest, false).as_ref() != Ok(&pending.id)
+            || fs::remove_file(&tmp).is_err()
+        {
+            return Err(PublishUnknown);
+        }
+        self.handoff = Some(pending);
+        if !check(self) || self.verify_with_handoff().is_err() || now() >= deadline {
             return Err(PublishUnknown);
         }
         Ok(())
@@ -762,5 +1214,128 @@ mod tests {
         }
         reject(&s, targets, dirs[0].parent().unwrap(), Some(targets[1].1));
         reject(&s, targets, dirs[1].parent().unwrap(), Some(targets[0].1));
+    }
+
+    #[test]
+    fn handoff_publish_handles_expiry_competition_ambiguity_and_single_link() {
+        // 1. Sync then expiry -> Timeout, no parked-v1.json, temp cleaned up.
+        let f = Fixture::new();
+        let mut s = f.open();
+        s.prepare(end()).unwrap();
+        s.publish(b"profile-v1".to_vec(), end(), |_| true).unwrap();
+        assert_eq!(
+            s.inspect_strict_dir_entries().unwrap(),
+            HandoffPresence::Absent
+        );
+        let deadline = end();
+        let res = s.publish_handoff_inner(b"handoff-1".to_vec(), deadline, |_| true, || deadline);
+        assert_eq!(res, Err(Timeout));
+        assert!(!s.dir.join(HANDOFF_NAME).exists());
+        assert_eq!(fs::read_dir(&s.dir).unwrap().count(), 1);
+
+        // 2. Drift in pre-link check -> Invalid, no parked-v1.json, temp cleaned up.
+        let res = s.publish_handoff(b"handoff-2".to_vec(), end(), |_| false);
+        assert_eq!(res, Err(Invalid));
+        assert!(!s.dir.join(HANDOFF_NAME).exists());
+        assert_eq!(fs::read_dir(&s.dir).unwrap().count(), 1);
+
+        // 3. Competing parked-v1.json -> Conflict, original winner preserved.
+        let mut s2 = f.open();
+        s.publish_handoff(b"winner-handoff".to_vec(), end(), |_| true)
+            .unwrap();
+        assert_eq!(
+            s2.publish_handoff(b"loser-handoff".to_vec(), end(), |_| true),
+            Err(Conflict)
+        );
+        assert_eq!(
+            fs::read(s.dir.join(HANDOFF_NAME)).unwrap(),
+            b"winner-handoff"
+        );
+
+        // 4. Extra hard link on parked-v1.json fails strict load_handoff.
+        let extra = f.0.join("extra-link");
+        fs::hard_link(s.dir.join(HANDOFF_NAME), &extra).unwrap();
+        let mut s3 = f.open();
+        assert_eq!(s3.load_handoff(), Err(Invalid));
+        fs::remove_file(&extra).unwrap();
+        assert_eq!(s3.load_handoff().unwrap(), HandoffPresence::Present);
+        assert_eq!(s3.handoff_bytes(), Some(b"winner-handoff".as_slice()));
+
+        // 5. Unexpected temp file in F fails inspect_strict_dir_entries.
+        let stray = s.dir.join(".parked-stray.tmp");
+        write_private_file_atomic(&stray, b"{").unwrap();
+        assert_eq!(s3.inspect_strict_dir_entries(), Err(Invalid));
+        fs::remove_file(&stray).unwrap();
+        assert_eq!(
+            s3.inspect_strict_dir_entries().unwrap(),
+            HandoffPresence::Present
+        );
+
+        // 6. Post-link expiry or drift -> PublishUnknown, never deletes parked-v1.json.
+        for drift in [false, true] {
+            let f2 = Fixture::new();
+            let mut st = f2.open();
+            st.prepare(end()).unwrap();
+            st.publish(b"profile-v1".to_vec(), end(), |_| true).unwrap();
+            let dl = end();
+            let committed = Cell::new(false);
+            let checked = Cell::new(false);
+            let res = st.publish_handoff_inner(
+                b"published-handoff".to_vec(),
+                dl,
+                |_| {
+                    if committed.replace(true) {
+                        return !drift;
+                    }
+                    true
+                },
+                || {
+                    if checked.replace(true) {
+                        dl
+                    } else {
+                        Instant::now()
+                    }
+                },
+            );
+            assert_eq!(res, Err(PublishUnknown));
+            let mut reader = f2.open();
+            assert_eq!(reader.load_handoff().unwrap(), HandoffPresence::Present);
+            assert_eq!(
+                reader.handoff_bytes(),
+                Some(b"published-handoff".as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_private_single_link_key_verifies_metadata_without_read_data_access() {
+        let f = Fixture::new();
+        let secret_dir = f.0.join("secret-dir");
+        ensure_private_dir(&secret_dir).unwrap();
+        let secret = secret_dir.join("auth.token");
+        write_private_file_atomic(&secret, b"top-secret-token").unwrap();
+
+        let expected = key(&secret, false).unwrap();
+        assert_eq!(inspect_private_single_link_key(&secret).unwrap(), expected);
+
+        #[cfg(windows)]
+        {
+            use std::io::Read as _;
+            let mut meta_only = open_metadata_only_no_follow(&secret).unwrap();
+            let mut buf = [0u8; 4];
+            assert!(
+                meta_only.read(&mut buf).is_err(),
+                "metadata-only handle must not have FILE_READ_DATA access"
+            );
+        }
+
+        // Extra hard link and loosened ACL/permissions must be rejected.
+        let extra = secret_dir.join("auth.link");
+        fs::hard_link(&secret, &extra).unwrap();
+        assert_eq!(inspect_private_single_link_key(&secret), Err(Invalid));
+        fs::remove_file(&extra).unwrap();
+
+        loosen_permissions_for_testing(&secret, false).unwrap();
+        assert_eq!(inspect_private_single_link_key(&secret), Err(Invalid));
     }
 }

@@ -3,7 +3,7 @@ use std::io::Write as _;
 
 #[cfg(windows)]
 #[path = "../../../../crates/platform/tests/support/daily_base.rs"]
-mod daily_base;
+pub(super) mod daily_base;
 
 const REMEMBER: &[&str] = &["--json", "daily", "remember", "--stdin", "--confirm"];
 const STATUS: &[&str] = &["--json", "daily", "status"];

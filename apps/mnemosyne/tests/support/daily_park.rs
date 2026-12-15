@@ -1,0 +1,1258 @@
+use super::*;
+use mnemosyne_platform::{
+    ensure_private_dir, fs_sec::open_configuration_lock, loosen_permissions_for_testing,
+    workspace::managed_key, write_private_file_atomic,
+};
+use std::io::Write as _;
+
+#[cfg(windows)]
+use super::daily::daily_base as park_daily_base;
+
+const REMEMBER: &[&str] = &["--json", "daily", "remember", "--stdin", "--confirm"];
+const PARK: &[&str] = &["--json", "daily", "park", "--confirm"];
+const PARKED: &[&str] = &["--json", "daily", "parked"];
+
+fn isolate_env(cmd: &mut Command, home: &Path) {
+    let u = home.join("Library").join("Application Support");
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("LOCALAPPDATA", &u)
+        .env("XDG_DATA_HOME", &u)
+        .env("APPDATA", home)
+        .env_remove(mnemosyne_platform::ENV_AUTH_TOKEN_VAR);
+}
+
+fn invoke_park_json(
+    home: &Path,
+    args: &[&str],
+    env_token: Option<&str>,
+    expected_code: i32,
+) -> Value {
+    let mut cmd = Command::new(bin_path());
+    isolate_env(&mut cmd, home);
+    if let Some(tok) = env_token {
+        cmd.env(mnemosyne_platform::ENV_AUTH_TOKEN_VAR, tok);
+    }
+    let out = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.len() < 4096);
+    assert_eq!(out.stdout.iter().filter(|b| **b == b'\n').count(), 1);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let actual = out.status.code().unwrap();
+    if expected_code >= 0 {
+        assert_eq!(actual, expected_code, "args={args:?} payload={v}");
+    } else {
+        assert!([0, 1, 3].contains(&actual), "unexpected code {actual}: {v}");
+    }
+    assert_eq!(v["version"], 1);
+    assert_eq!(
+        v.as_object().unwrap().len(),
+        7,
+        "must have 7 fixed keys: {v}"
+    );
+    assert!(!v.to_string().contains("SENTINEL"));
+    v
+}
+
+fn invoke_remember_json(home: &Path, bytes: &[u8], expected_code: i32) -> Value {
+    let mut cmd = Command::new(bin_path());
+    isolate_env(&mut cmd, home);
+    let mut child = cmd
+        .args(REMEMBER)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(bytes);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.stderr.is_empty());
+    assert_eq!(out.status.code(), Some(expected_code));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn dir_snapshot(root: &Path) -> Vec<(PathBuf, String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let p = entry.unwrap().path();
+        if p.to_string_lossy().ends_with("-shm") {
+            continue;
+        }
+        let dir = p.is_dir();
+        let key = managed_key(&p, dir).unwrap();
+        let bytes = if dir {
+            out.extend(dir_snapshot(&p));
+            vec![]
+        } else {
+            match fs::read(&p) {
+                Ok(bytes) => bytes,
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(33) && p.ends_with("daemon.lock") => {
+                    fs::metadata(&p).unwrap().len().to_le_bytes().to_vec()
+                }
+                Err(e) => panic!("{:?}: {e}", p.file_name()),
+            }
+        };
+        out.push((p, key, bytes));
+    }
+    out.sort();
+    out
+}
+
+struct SyntheticParkHarness {
+    _temp: TempDirGuard,
+    _ws_temp: TempDirGuard,
+    home: PathBuf,
+    f: PathBuf,
+    profile: PathBuf,
+    handoff: PathBuf,
+    d: PathBuf,
+    r: PathBuf,
+    w: PathBuf,
+    daemon: StdChildGuard,
+    instance: String,
+    project_id: String,
+    workspace_id: String,
+    principal_id: String,
+    credential_id: String,
+}
+
+impl SyntheticParkHarness {
+    fn new(client: &str) -> Self {
+        #[cfg(windows)]
+        let temp = {
+            let path = PathBuf::from(env::var_os("USERPROFILE").unwrap())
+                .join(format!("mnem-park-SENTINEL-{}", Uuid::new_v4()));
+            ensure_private_dir(&path).unwrap();
+            TempDirGuard(path)
+        };
+        #[cfg(unix)]
+        let temp = TempDirGuard::new("park-SENTINEL");
+
+        let base = fs::canonicalize(&temp.0).unwrap();
+        let home = base.join("用户 park");
+        let u = home.join("Library").join("Application Support");
+        #[cfg(windows)]
+        {
+            ensure_private_dir(u.parent().unwrap()).unwrap();
+            park_daily_base::create_user_base(&u);
+        }
+        #[cfg(unix)]
+        ensure_private_dir(&u).unwrap();
+        let f = u.join("mnemosyne-daily");
+        let profile = f.join("target-v1.json");
+        let handoff = f.join("parked-v1.json");
+        let d = base.join("数据 D");
+        let r = base.join("运行 R");
+
+        let ws_temp = TempDirGuard::new("park-ws");
+        let w = fs::canonicalize(&ws_temp.0).unwrap().join("工作区 根");
+        fs::create_dir(&w).unwrap();
+        let mut git = Command::new("git");
+        isolate_env(&mut git, &home);
+        assert!(
+            git.current_dir(&w)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            w.join(".git/info/exclude"),
+            "/.codex/config.toml\n/.agents/plugins/mnem-r/\n",
+        )
+        .unwrap();
+
+        let make_cmd = |args: &[&str]| {
+            let mut c = cli_command(&d, Some(&r), None, args);
+            isolate_env(&mut c, &home);
+            c
+        };
+        let mut daemon = StdChildGuard(Some(
+            make_cmd(&["daemon"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        let instance = await_ready(&mut daemon, &d, Some(&r)).to_string();
+        let run = |args: &[&str]| -> Value {
+            let out = make_cmd(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "cmd {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let id = |args: &[&str], field: &str| run(args)[field].as_str().unwrap().to_owned();
+        let project_id = id(&["identity", "create-project", "SENTINEL"], "project_id");
+        let workspace_id = id(
+            &[
+                "identity",
+                "register-workspace",
+                &project_id,
+                w.to_str().unwrap(),
+            ],
+            "workspace_id",
+        );
+        let principal_id = id(&["identity", "create-agent"], "principal_id");
+        let credential_id = id(
+            &[
+                "identity",
+                "issue-credential",
+                &principal_id,
+                "--ttl-seconds",
+                "600",
+            ],
+            "credential_id",
+        );
+        run(&["identity", "grant", &principal_id, &project_id, "read"]);
+        run(&[
+            "workspace-config",
+            "apply",
+            "--root",
+            w.to_str().unwrap(),
+            "--project-id",
+            &project_id,
+            "--workspace-id",
+            &workspace_id,
+            "--client",
+            client,
+            "--role",
+            "read",
+            "--agent-credential",
+            &credential_id,
+            "--confirm",
+        ]);
+
+        let q = json!({
+            "version": 1,
+            "data_dir": d,
+            "runtime_dir": r,
+            "backend": "file",
+            "expected_instance": instance,
+            "project_id": project_id,
+            "workspace_id": workspace_id,
+            "workspace_root": w,
+            "principal_id": principal_id,
+        });
+        let remembered = invoke_remember_json(&home, &serde_json::to_vec(&q).unwrap(), 0);
+        assert_eq!(remembered["binding"], "created");
+
+        Self {
+            _temp: temp,
+            _ws_temp: ws_temp,
+            home,
+            f,
+            profile,
+            handoff,
+            d,
+            r,
+            w,
+            daemon,
+            instance,
+            project_id,
+            workspace_id,
+            principal_id,
+            credential_id,
+        }
+    }
+
+    fn admin_run(&self, args: &[&str]) -> Value {
+        self.admin_run_stdin(args, None)
+    }
+
+    fn admin_run_stdin(&self, args: &[&str], stdin_bytes: Option<&[u8]>) -> Value {
+        let mut c = cli_command(&self.d, Some(&self.r), None, args);
+        isolate_env(&mut c, &self.home);
+        let out = if let Some(bytes) = stdin_bytes {
+            let mut child = c
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(bytes);
+            child.wait_with_output().unwrap()
+        } else {
+            c.output().unwrap()
+        };
+        assert!(
+            out.status.success(),
+            "admin {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn runtime_instance_dir(&self) -> PathBuf {
+        mnemosyne_platform::paths::observation_paths(&self.d, &self.r)
+            .unwrap()
+            .runtime_dir
+    }
+
+    fn assert_daemon_still_running(&mut self) {
+        let child = self.daemon.0.as_mut().unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "daemon must remain running after rejected park"
+        );
+    }
+
+    fn stop_cleanly_for_teardown(&mut self) {
+        if let Some(mut child) = self.daemon.0.take() {
+            if child.try_wait().unwrap().is_none() {
+                let mut c = cli_command(
+                    &self.d,
+                    Some(&self.r),
+                    None,
+                    &["stop", "--expect-instance", &self.instance],
+                );
+                isolate_env(&mut c, &self.home);
+                let _ = c.output();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn daily_park_cli_validation_rejects_invalid_and_never_creates_base() {
+    let tmp = TempDirGuard::new("park-invalid");
+    for args in [
+        &["--json", "daily", "park"][..],
+        &["--json", "daily", "park", "--confirm", "--stdin"][..],
+        &["--json", "daily", "park", "--confirm", "--force"][..],
+        &[
+            "--data-dir",
+            "SENTINEL",
+            "--json",
+            "daily",
+            "park",
+            "--confirm",
+        ][..],
+        &[
+            "--runtime-dir",
+            "SENTINEL",
+            "--json",
+            "daily",
+            "park",
+            "--confirm",
+        ][..],
+        &[
+            "--credential-backend",
+            "file",
+            "--json",
+            "daily",
+            "park",
+            "--confirm",
+        ][..],
+        &["--json", "daily", "parked", "--confirm"][..],
+        &["--json", "daily", "parked", "--stdin"][..],
+        &["--data-dir", "SENTINEL", "--json", "daily", "parked"][..],
+    ] {
+        let v = invoke_park_json(&tmp.0, args, None, 2);
+        assert_eq!(v["result"], "invalid");
+        assert_eq!(v["shutdown"], "not_sent");
+        assert_eq!(v["handoff"], "unknown");
+        assert_eq!(v["reason"], "invalid_input");
+        assert_eq!(v["next"], "check_input");
+    }
+
+    // Human single-line output without leaks.
+    let mut cmd = Command::new(bin_path());
+    isolate_env(&mut cmd, &tmp.0);
+    let out = cmd.args(["daily", "park", "SENTINEL"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stderr.is_empty());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(!text.contains("SENTINEL"));
+
+    // No resume/restart subcommands exist.
+    for args in [
+        &["--json", "daily", "resume", "--confirm"][..],
+        &["--json", "daily", "restart", "--confirm"][..],
+    ] {
+        let mut c = Command::new(bin_path());
+        isolate_env(&mut c, &tmp.0);
+        let out = c.args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stderr.is_empty());
+    }
+
+    // Missing U/F -> unavailable, never creates base or F.
+    let v = invoke_park_json(&tmp.0, PARK, None, 1);
+    assert_eq!(v["result"], "failed");
+    assert_eq!(v["reason"], "unavailable");
+    let v = invoke_park_json(&tmp.0, PARKED, None, 1);
+    assert_eq!(v["result"], "failed");
+    assert_eq!(v["reason"], "unavailable");
+    assert!(!tmp.0.join("Library").exists());
+}
+
+#[test]
+fn daily_park_and_parked_codex_full_roundtrip_and_checked_compat() {
+    park_roundtrip("codex");
+}
+
+#[test]
+fn daily_park_and_parked_antigravity_full_roundtrip_and_checked_compat() {
+    park_roundtrip("antigravity");
+}
+
+fn park_roundtrip(client: &str) {
+    let mut h = SyntheticParkHarness::new(client);
+
+    // While running, `daily parked` must report unavailable (lock busy) without mutating disk.
+    let v = invoke_park_json(&h.home, PARKED, None, 1);
+    assert_eq!(v["result"], "failed");
+    assert_eq!(v["reason"], "unavailable");
+    assert!(!h.handoff.exists());
+
+    // Capture pre-park profile & managed workspace snapshots.
+    let profile_before = (
+        managed_key(&h.profile, false).unwrap(),
+        fs::read(&h.profile).unwrap(),
+    );
+    let workspace_before = dir_snapshot(&h.w);
+    let db_key_before = managed_key(&h.d.join("mnemosyne.db"), false).unwrap();
+
+    // Perform `daily park --confirm`.
+    let parked = invoke_park_json(&h.home, PARK, None, 0);
+    assert_eq!(
+        parked,
+        json!({
+            "version": 1,
+            "action": "park",
+            "result": "parked",
+            "shutdown": "clean",
+            "handoff": "matched",
+            "reason": "verified",
+            "next": "none"
+        })
+    );
+    // Daemon exited cleanly.
+    let status = h.daemon.0.take().unwrap().wait().unwrap();
+    assert!(status.success());
+
+    // Verify endpoint absent, shutdown.json clean, WAL/SHM absent, DB key unchanged,
+    // profile and managed workspace unchanged, handoff contains no secrets/paths/UUIDs.
+    let inst_dir = h.runtime_instance_dir();
+    assert!(!inst_dir.join("endpoint.json").exists());
+    assert!(inst_dir.join("shutdown.json").exists());
+    assert!(inst_dir.join("auth.token").exists());
+    assert!(!h.d.join("mnemosyne.db-wal").exists());
+    assert!(!h.d.join("mnemosyne.db-shm").exists());
+    assert_eq!(
+        managed_key(&h.d.join("mnemosyne.db"), false).unwrap(),
+        db_key_before
+    );
+    assert_eq!(
+        (
+            managed_key(&h.profile, false).unwrap(),
+            fs::read(&h.profile).unwrap()
+        ),
+        profile_before
+    );
+    assert_eq!(dir_snapshot(&h.w), workspace_before);
+
+    let handoff_raw = fs::read_to_string(&h.handoff).unwrap();
+    assert!(handoff_raw.len() <= 4096);
+    for forbidden in [
+        &h.instance,
+        &h.project_id,
+        &h.workspace_id,
+        &h.principal_id,
+        &h.credential_id,
+        "SENTINEL",
+    ] {
+        assert!(!handoff_raw.contains(forbidden));
+    }
+    let handoff_json: Value = serde_json::from_str(&handoff_raw).unwrap();
+    assert_eq!(handoff_json.as_object().unwrap().len(), 8);
+    assert_eq!(handoff_json["version"], 1);
+    assert_eq!(handoff_json["database_key"], db_key_before);
+
+    // Run `daily parked` twice (JSON + human) and verify zero disk changes!
+    let snap_f = dir_snapshot(&h.f);
+    let snap_d = dir_snapshot(&h.d);
+    let snap_r = dir_snapshot(&h.r);
+    let snap_w = dir_snapshot(&h.w);
+
+    for _ in 0..2 {
+        let v = invoke_park_json(&h.home, PARKED, None, 0);
+        assert_eq!(
+            v,
+            json!({
+                "version": 1,
+                "action": "parked",
+                "result": "parked",
+                "shutdown": "clean",
+                "handoff": "matched",
+                "reason": "observed",
+                "next": "none"
+            })
+        );
+    }
+    let mut human = Command::new(bin_path());
+    isolate_env(&mut human, &h.home);
+    let out = human.args(["daily", "parked"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let line = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(line.lines().count(), 1);
+    for secret in [
+        &h.instance,
+        &h.project_id,
+        &h.workspace_id,
+        &h.principal_id,
+        &h.credential_id,
+        "SENTINEL",
+    ] {
+        assert!(!line.contains(secret));
+    }
+    assert_eq!(dir_snapshot(&h.f), snap_f);
+    assert_eq!(dir_snapshot(&h.d), snap_d);
+    assert_eq!(dir_snapshot(&h.r), snap_r);
+    assert_eq!(dir_snapshot(&h.w), snap_w);
+
+    // Re-running `daily park --confirm` when handoff exists must fail with exit 3 handoff_exists,
+    // without overwriting `parked-v1.json`.
+    let again = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(again["result"], "attention");
+    assert_eq!(again["shutdown"], "not_sent");
+    assert_eq!(again["handoff"], "unknown");
+    assert_eq!(again["reason"], "handoff_exists");
+    assert_eq!(dir_snapshot(&h.f), snap_f);
+
+    // Compatibility: existing `start --checked --restart-after <A>` MUST still reject active
+    // workspace-config installation!
+    let mut checked = cli_command(
+        &h.d,
+        Some(&h.r),
+        None,
+        &[
+            "--credential-backend",
+            "file",
+            "start",
+            "--checked",
+            "--restart-after",
+            &h.instance,
+        ],
+    );
+    isolate_env(&mut checked, &h.home);
+    let checked_out = checked.output().unwrap();
+    assert!(
+        !checked_out.status.success(),
+        "checked start must continue to reject active workspace-config installation"
+    );
+    assert_eq!(dir_snapshot(&h.d), snap_d);
+}
+
+#[test]
+fn daily_park_preflight_rejects_env_os_keyring_permissions_and_delivery_drift_without_stopping() {
+    let mut h = SyntheticParkHarness::new("codex");
+    let orig_profile = fs::read_to_string(&h.profile).unwrap();
+
+    // 1. Environment token override -> exit 1 unavailable, zero stop.
+    let v = invoke_park_json(&h.home, PARK, Some("mnem_env_secret_SENTINEL"), 1);
+    assert_eq!(v["result"], "failed");
+    assert_eq!(v["shutdown"], "not_sent");
+    assert_eq!(v["reason"], "unavailable");
+    h.assert_daemon_still_running();
+
+    // 2. Saved profile with os_keyring -> exit 3 unsupported_backend, zero stop.
+    let os_profile = orig_profile.replace("\"backend\":\"file\"", "\"backend\":\"os_keyring\"");
+    fs::write(&h.profile, &os_profile).unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["result"], "attention");
+    assert_eq!(v["shutdown"], "not_sent");
+    assert_eq!(v["handoff"], "absent");
+    assert_eq!(v["reason"], "unsupported_backend");
+    h.assert_daemon_still_running();
+    fs::write(&h.profile, &orig_profile).unwrap();
+
+    // 3. Unexpected file in F -> exit 1 unavailable, zero stop.
+    let stray_f = h.f.join(".parked-stray.tmp");
+    write_private_file_atomic(&stray_f, b"{").unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 1);
+    assert_eq!(v["reason"], "unavailable");
+    fs::remove_file(&stray_f).unwrap();
+    h.assert_daemon_still_running();
+
+    // 4. Extra role binding in D -> exit 3 config_changed, zero stop.
+    let extra_role = h.d.join(format!("workspace-role-{}.json", "f".repeat(64)));
+    write_private_file_atomic(&extra_role, b"[]").unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "config_changed");
+    fs::remove_file(&extra_role).unwrap();
+    h.assert_daemon_still_running();
+
+    // 5. Unexpected file in D -> exit 1 unavailable, zero stop.
+    let stray_d = h.d.join("unexpected.bin");
+    write_private_file_atomic(&stray_d, b"x").unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 1);
+    assert_eq!(v["reason"], "unavailable");
+    fs::remove_file(&stray_d).unwrap();
+    h.assert_daemon_still_running();
+
+    // 6. Managed file replaced with identical content -> different object key -> config_changed!
+    let cfg_file = h.w.join(".codex/config.toml");
+    let cfg_bytes = fs::read(&cfg_file).unwrap();
+    let backup = h.w.join(".git/orig-config.toml");
+    fs::rename(&cfg_file, &backup).unwrap();
+    fs::write(&cfg_file, &cfg_bytes).unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "config_changed");
+    fs::remove_file(&cfg_file).unwrap();
+    fs::rename(&backup, &cfg_file).unwrap();
+    h.assert_daemon_still_running();
+
+    // 7. Git local exclude broken -> config_changed!
+    let exclude_path = h.w.join(".git/info/exclude");
+    let orig_exclude = fs::read(&exclude_path).unwrap();
+    fs::write(&exclude_path, b"").unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "config_changed");
+    fs::write(&exclude_path, &orig_exclude).unwrap();
+    h.assert_daemon_still_running();
+
+    // 8. Managed file tracked in Git -> config_changed!
+    let mut git_add = Command::new("git");
+    isolate_env(&mut git_add, &h.home);
+    assert!(
+        git_add
+            .current_dir(&h.w)
+            .args(["add", "-f", ".codex/config.toml"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "config_changed");
+    let mut git_rm = Command::new("git");
+    isolate_env(&mut git_rm, &h.home);
+    assert!(
+        git_rm
+            .current_dir(&h.w)
+            .args(["rm", "--cached", "-q", ".codex/config.toml"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    h.assert_daemon_still_running();
+
+    // 9. Wrong client in saved profile -> config_changed!
+    let wrong_client = orig_profile.replace("\"client\":\"codex\"", "\"client\":\"antigravity\"");
+    fs::write(&h.profile, &wrong_client).unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "config_changed");
+    fs::write(&h.profile, &orig_profile).unwrap();
+    h.assert_daemon_still_running();
+
+    // 10. Server-side grant escalated to write -> reader_not_ready, zero stop!
+    h.admin_run(&["identity", "grant", &h.principal_id, &h.project_id, "write"]);
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "reader_not_ready");
+    h.assert_daemon_still_running();
+    h.admin_run(&["identity", "grant", &h.principal_id, &h.project_id, "read"]);
+
+    // 11. Extra project grant -> reader_not_ready, zero stop!
+    let p2 = h.admin_run(&["identity", "create-project", "other-proj"])["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.admin_run(&["identity", "grant", &h.principal_id, &p2, "read"]);
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "reader_not_ready");
+    h.assert_daemon_still_running();
+    h.admin_run(&["identity", "remove-grant", &h.principal_id, &p2]);
+
+    // 12. Second active credential -> reader_not_ready, zero stop!
+    let cred2 = h.admin_run(&[
+        "identity",
+        "issue-credential",
+        &h.principal_id,
+        "--ttl-seconds",
+        "600",
+    ])["credential_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "reader_not_ready");
+    h.assert_daemon_still_running();
+    h.admin_run(&["identity", "revoke-credential", &cred2]);
+
+    // 13. Project write protection enabled with an active write permit -> reader_not_ready, zero stop!
+    h.admin_run(&[
+        "identity",
+        "enable-project-write-protection",
+        &h.project_id,
+        "--confirm",
+    ]);
+    h.admin_run(&["identity", "grant", &h.principal_id, &h.project_id, "write"]);
+    let permit_cred = h.admin_run(&[
+        "identity",
+        "issue-credential",
+        &h.principal_id,
+        "--ttl-seconds",
+        "600",
+    ])["credential_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prot_status = h.admin_run(&[
+        "identity",
+        "project-write-protection-status",
+        &h.project_id,
+        "--principal-id",
+        &h.principal_id,
+    ]);
+    let permit_req = serde_json::to_vec(&json!({
+        "project_id": h.project_id,
+        "principal_id": h.principal_id,
+        "credential_id": permit_cred,
+        "issue_request_id": Uuid::new_v4(),
+        "expected_auth_version": prot_status["grant"]["auth_version"],
+        "expected_write_generation": prot_status["write_generation"],
+        "ttl_ms": 60_000,
+        "run_deadline_ms": prot_status["last_accepted_ms"].as_i64().unwrap() + 60_000,
+        "max_writes": 2,
+        "max_bytes_per_write": 4096,
+        "max_total_bytes": 8192,
+        "operations": [{"operation": "memory_write", "max_writes": 2}],
+    }))
+    .unwrap();
+    let permit_id = h.admin_run_stdin(
+        &["identity", "issue-project-write-permit"],
+        Some(&permit_req),
+    )["permit_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "reader_not_ready");
+    h.assert_daemon_still_running();
+    h.admin_run(&[
+        "identity",
+        "revoke-project-write-permit",
+        &h.project_id,
+        &permit_id,
+    ]);
+    h.admin_run(&["identity", "revoke-credential", &permit_cred]);
+    h.admin_run(&["identity", "grant", &h.principal_id, &h.project_id, "read"]);
+
+    // 14. Instance mismatch in saved profile -> binding_changed (0 cred load, 0 network, 0 stop)!
+    let other_inst = orig_profile.replace(&h.instance, &Uuid::new_v4().to_string());
+    fs::write(&h.profile, &other_inst).unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["result"], "attention");
+    assert_eq!(v["shutdown"], "not_sent");
+    assert_eq!(v["reason"], "binding_changed");
+    fs::write(&h.profile, &orig_profile).unwrap();
+    h.assert_daemon_still_running();
+
+    // 15. Config lock held exclusively -> unavailable, zero stop!
+    let held_cfg = open_configuration_lock(&h.d).unwrap();
+    held_cfg.try_lock().unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 1);
+    assert_eq!(v["result"], "failed");
+    assert_eq!(v["shutdown"], "not_sent");
+    assert_eq!(v["reason"], "unavailable");
+    drop(held_cfg);
+    h.assert_daemon_still_running();
+
+    // 16. Loosened permissions on profile dir F -> unavailable, zero stop!
+    loosen_permissions_for_testing(&h.f, true).unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 1);
+    assert_eq!(v["reason"], "unavailable");
+    h.assert_daemon_still_running();
+
+    h.stop_cleanly_for_teardown();
+}
+
+#[test]
+fn daily_park_antigravity_slot_conflict_rejects_without_stopping() {
+    let mut h = SyntheticParkHarness::new("antigravity");
+    let conflict = h.w.join(".agents/plugins/other-slot");
+    fs::create_dir(&conflict).unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["result"], "attention");
+    assert_eq!(v["shutdown"], "not_sent");
+    assert_eq!(v["reason"], "config_changed");
+    h.assert_daemon_still_running();
+    fs::remove_dir(&conflict).unwrap();
+
+    let extra_mcp = h.w.join(".agents/mcp_config.json");
+    fs::write(&extra_mcp, b"{}").unwrap();
+    let v = invoke_park_json(&h.home, PARK, None, 3);
+    assert_eq!(v["reason"], "config_changed");
+    h.assert_daemon_still_running();
+    fs::remove_file(&extra_mcp).unwrap();
+
+    h.stop_cleanly_for_teardown();
+}
+
+#[test]
+fn daily_park_concurrent_double_park_allows_at_most_one_winner() {
+    let mut h = SyntheticParkHarness::new("codex");
+    let gate = std::sync::Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let home = &h.home;
+        let run_one = || {
+            gate.wait();
+            invoke_park_json(home, PARK, None, -1)
+        };
+        let a = scope.spawn(run_one);
+        let b = run_one();
+        [a.join().unwrap(), b]
+    });
+    let winners = results
+        .iter()
+        .filter(|v| v["result"] == "parked" && v["reason"] == "verified")
+        .count();
+    assert_eq!(
+        winners, 1,
+        "exactly one concurrent park may win: {results:?}"
+    );
+    for loser in results.iter().filter(|v| v["result"] != "parked") {
+        assert_eq!(
+            loser["shutdown"], "not_sent",
+            "loser must not dispatch: {loser}"
+        );
+        assert!(
+            loser["reason"] == "unavailable" || loser["reason"] == "handoff_exists",
+            "unexpected loser reason: {loser}"
+        );
+    }
+    let _ = h.daemon.0.take().unwrap().wait().unwrap();
+    let check = invoke_park_json(&h.home, PARKED, None, 0);
+    assert_eq!(check["reason"], "observed");
+}
+
+#[test]
+fn daily_parked_offline_fault_cases_preserve_scene_and_never_fabricate_handoff() {
+    let mut h = SyntheticParkHarness::new("codex");
+    // Park cleanly first to establish valid post-stop state + handoff.
+    invoke_park_json(&h.home, PARK, None, 0);
+    let _ = h.daemon.0.take().unwrap().wait().unwrap();
+    let orig_handoff = fs::read(&h.handoff).unwrap();
+    let inst_dir = h.runtime_instance_dir();
+
+    // 1. Missing handoff despite clean shutdown on disk (simulates lost ACK / manual stop)
+    //    -> exit 3 attention/not_confirmed, shutdown=clean, handoff=absent; NEVER creates handoff!
+    fs::remove_file(&h.handoff).unwrap();
+    let v = invoke_park_json(&h.home, PARKED, None, 3);
+    assert_eq!(
+        v,
+        json!({
+            "version": 1,
+            "action": "parked",
+            "result": "attention",
+            "shutdown": "clean",
+            "handoff": "absent",
+            "reason": "not_confirmed",
+            "next": "inspect"
+        })
+    );
+    assert!(!h.handoff.exists());
+    write_private_file_atomic(&h.handoff, &orig_handoff).unwrap();
+    // Note: replacing handoff creates a new object key, which is fine because parked-v1.json's own
+    // key isn't self-referenced; verify parked passes again!
+    assert_eq!(
+        invoke_park_json(&h.home, PARKED, None, 0)["reason"],
+        "observed"
+    );
+
+    // 2. Shutdown receipt with failures -> exit 1 failed/shutdown_failed!
+    // Keep the original receipt object alive across replacements so Unix cannot recycle its inode.
+    let receipt_path = inst_dir.join("shutdown.json");
+    let orig_receipt_key = managed_key(&receipt_path, false).unwrap();
+    let orig_receipt = fs::read(&receipt_path).unwrap();
+    let orig_receipt_alive = h.r.join("orig-shutdown-alive.json");
+    fs::rename(&receipt_path, &orig_receipt_alive).unwrap();
+    let mut failed_receipt: Value = serde_json::from_slice(&orig_receipt).unwrap();
+    failed_receipt["failures"] = json!(["wal_checkpoint"]);
+    write_private_file_atomic(&receipt_path, &serde_json::to_vec(&failed_receipt).unwrap())
+        .unwrap();
+    let v = invoke_park_json(&h.home, PARKED, None, 1);
+    assert_eq!(v["result"], "failed");
+    assert_eq!(v["shutdown"], "failed");
+    assert_eq!(v["reason"], "shutdown_failed");
+    // Restore original receipt bytes onto a distinct object key -> rejected as binding_changed!
+    write_private_file_atomic(&receipt_path, &orig_receipt).unwrap();
+    assert_ne!(managed_key(&receipt_path, false).unwrap(), orig_receipt_key);
+    let v = invoke_park_json(&h.home, PARKED, None, 3);
+    assert_eq!(v["result"], "attention");
+    assert_eq!(v["shutdown"], "clean");
+    assert_eq!(v["handoff"], "unknown");
+    assert_eq!(v["reason"], "binding_changed");
+    fs::remove_file(&orig_receipt_alive).unwrap();
+
+    // Re-sync handoff's shutdown_key to current receipt_path so we can test the remaining cases.
+    let mut synced: Value = serde_json::from_slice(&orig_handoff).unwrap();
+    synced["shutdown_key"] = json!(managed_key(&receipt_path, false).unwrap());
+    write_private_file_atomic(&h.handoff, &serde_json::to_vec(&synced).unwrap()).unwrap();
+    assert_eq!(
+        invoke_park_json(&h.home, PARKED, None, 0)["reason"],
+        "observed"
+    );
+
+    // 3. Residual endpoint.json -> exit 1 unavailable, endpoint NOT deleted!
+    let ep_path = inst_dir.join("endpoint.json");
+    write_private_file_atomic(&ep_path, b"{}").unwrap();
+    let v = invoke_park_json(&h.home, PARKED, None, 1);
+    assert_eq!(v["result"], "failed");
+    assert_eq!(v["reason"], "unavailable");
+    assert!(ep_path.exists());
+    fs::remove_file(&ep_path).unwrap();
+
+    // 4. Residual WAL after stop -> exit 1 unavailable, WAL NOT deleted!
+    let wal_path = h.d.join("mnemosyne.db-wal");
+    write_private_file_atomic(&wal_path, b"wal").unwrap();
+    let v = invoke_park_json(&h.home, PARKED, None, 1);
+    assert_eq!(v["result"], "failed");
+    assert_eq!(v["reason"], "unavailable");
+    assert!(wal_path.exists());
+    fs::remove_file(&wal_path).unwrap();
+
+    // 5. Original daemon.lock held busy by another process -> exit 1 unavailable!
+    let busy = mnemosyne_platform::lock::HeldExistingLock::try_lock_exclusive(
+        &h.d.join("daemon.lock"),
+        &managed_key(&h.d.join("daemon.lock"), false).unwrap(),
+    )
+    .unwrap();
+    let v = invoke_park_json(&h.home, PARKED, None, 1);
+    assert_eq!(v["result"], "failed");
+    assert_eq!(v["reason"], "unavailable");
+    drop(busy);
+
+    // 6. Managed config drift after stop -> exit 3 attention/config_changed!
+    let cfg_path = h.w.join(".codex/config.toml");
+    let orig_cfg = fs::read(&cfg_path).unwrap();
+    fs::write(&cfg_path, b"drifted = true\n").unwrap();
+    let v = invoke_park_json(&h.home, PARKED, None, 3);
+    assert_eq!(v["result"], "attention");
+    assert_eq!(v["shutdown"], "clean");
+    assert_eq!(v["reason"], "config_changed");
+    fs::write(&cfg_path, &orig_cfg).unwrap();
+    assert_eq!(
+        invoke_park_json(&h.home, PARKED, None, 0)["reason"],
+        "observed"
+    );
+
+    // 7. Database file replaced with identical content -> new object key K2 != K -> binding_changed!
+    let db_path = h.d.join("mnemosyne.db");
+    let db_bytes = fs::read(&db_path).unwrap();
+    let kept_old_db = h.r.join("kept-old-db");
+    fs::rename(&db_path, &kept_old_db).unwrap();
+    write_private_file_atomic(&db_path, &db_bytes).unwrap();
+    let v = invoke_park_json(&h.home, PARKED, None, 3);
+    assert_eq!(v["result"], "attention");
+    assert_eq!(v["shutdown"], "clean");
+    assert_eq!(v["handoff"], "unknown");
+    assert_eq!(v["reason"], "binding_changed");
+    fs::remove_file(&db_path).unwrap();
+    fs::rename(&kept_old_db, &db_path).unwrap();
+    assert_eq!(
+        invoke_park_json(&h.home, PARKED, None, 0)["reason"],
+        "observed"
+    );
+}
+
+#[test]
+fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_clean() {
+    use mnemosyne_platform::{
+        DataDirLock, endpoint::publish_endpoint_atomic, paths::observation_paths,
+        remove_endpoint_if_exists, write_shutdown_outcome,
+    };
+    use mnemosyne_protocol::{
+        CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
+        DaemonStatusPayload, ENDPOINT_SCHEMA_VERSION, EndpointMetadata, PhaseCapabilities,
+        ShutdownOutcome, StorageHealthSummary,
+        overview::{
+            OVERVIEW_VERSION, OverviewClockState, OverviewCountState, OverviewCredentials,
+            OverviewGrantState, OverviewOtherGrants, OverviewPermit, OverviewPermitState,
+            OverviewProjectState, OverviewProtectionState, OverviewResponse, OverviewSubjectState,
+            OverviewWorkspaceState, ServerFacts,
+        },
+    };
+    use std::{
+        io::{ErrorKind, Read as _, Write as _},
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
+    };
+
+    fn remaining_before(deadline: Instant, step: &str) -> Duration {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .unwrap_or_else(|| panic!("mock server timed out during {step}"))
+    }
+
+    fn accept_before(
+        listener: &TcpListener,
+        deadline: Instant,
+        step: usize,
+    ) -> std::net::TcpStream {
+        loop {
+            match listener.accept() {
+                Ok((sock, _)) => {
+                    sock.set_nonblocking(false).unwrap();
+                    let rem = remaining_before(deadline, "accept");
+                    sock.set_read_timeout(Some(rem)).unwrap();
+                    sock.set_write_timeout(Some(rem)).unwrap();
+                    return sock;
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let rem = remaining_before(deadline, &format!("accept request #{step}"));
+                    thread::sleep(Duration::from_millis(10).min(rem));
+                }
+                Err(err) => panic!("mock server accept failed on request #{step}: {err}"),
+            }
+        }
+    }
+
+    fn read_http_sync(stream: &mut std::net::TcpStream, deadline: Instant) -> (String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let rem = remaining_before(deadline, "read request headers");
+            stream.set_read_timeout(Some(rem)).unwrap();
+            stream.read_exact(&mut byte).unwrap();
+            buf.push(byte[0]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_end = pos + 4;
+                let headers = String::from_utf8(buf[..header_end].to_vec()).unwrap();
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                assert!(content_len <= 16_384, "unexpectedly large request body");
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let rem = remaining_before(deadline, "read request body");
+                    stream.set_read_timeout(Some(rem)).unwrap();
+                    stream.read_exact(&mut body).unwrap();
+                }
+                return (headers, body);
+            }
+        }
+    }
+
+    fn write_json_sync(
+        stream: &mut std::net::TcpStream,
+        status: u16,
+        body: &[u8],
+        deadline: Instant,
+    ) {
+        let rem = remaining_before(deadline, "write response");
+        stream.set_write_timeout(Some(rem)).unwrap();
+        let head = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+    }
+
+    let mut h = SyntheticParkHarness::new("codex");
+    h.stop_cleanly_for_teardown();
+
+    let paths = observation_paths(&h.d, &h.r).unwrap();
+    let instance_id = Uuid::parse_str(&h.instance).unwrap();
+
+    // Test both: (1) Lost ACK (socket dropped after POST /shutdown), and
+    //            (2) Malformed 200 ACK (JSON array form `["<id>","shutting_down"]`).
+    for malformed_ack in [false, true] {
+        let receipt_path = paths.runtime_dir.join("shutdown.json");
+        if receipt_path.exists() {
+            fs::remove_file(&receipt_path).unwrap();
+        }
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lock = DataDirLock::try_acquire(&paths.lock_file, instance_id).unwrap();
+        let ep = EndpointMetadata {
+            schema_version: ENDPOINT_SCHEMA_VERSION,
+            control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
+            instance_id,
+            data_dir_id: paths.data_dir_id.clone(),
+            pid: std::process::id(),
+            http_addr: addr,
+            mcp_path: DEFAULT_MCP_PATH.to_owned(),
+            control_path: DEFAULT_CONTROL_PATH.to_owned(),
+            started_at_unix_ms: 100,
+            credential_backend: CredentialBackendKind::ProtectedSecretFile,
+            credential_generation: 1,
+            credential_revoked: false,
+        };
+        let pub_guard = publish_endpoint_atomic(&paths, &ep).unwrap();
+        assert!(pub_guard.is_some());
+
+        let shutdown_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&shutdown_hits);
+        let paths_bg = paths.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let server_thread = thread::spawn(move || {
+            let mut lock_opt = Some(lock);
+            let mut pub_opt = pub_guard;
+            for step in 1..=3 {
+                let mut sock = accept_before(&listener, deadline, step);
+                let (head, body) = read_http_sync(&mut sock, deadline);
+                let first_line = head.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /control/v1/status ") {
+                    let payload = DaemonStatusPayload {
+                        control_protocol_version: CONTROL_PROTOCOL_VERSION.to_owned(),
+                        instance_id,
+                        http_addr: addr,
+                        credential_backend: CredentialBackendKind::ProtectedSecretFile,
+                        credential_generation: 1,
+                        recovered_stale_instance: None,
+                        rejected_connections: 0,
+                        storage: StorageHealthSummary {
+                            sqlite_version: "3.54.1".to_owned(),
+                            schema_version: 13,
+                            journal_mode: "wal".to_owned(),
+                            foreign_keys_enabled: true,
+                            integrity_ok: true,
+                        },
+                        capabilities: PhaseCapabilities {
+                            overview_v1: true,
+                            project_write_permits_v1: true,
+                            singleton_daemon: true,
+                            streamable_http_mcp: true,
+                            stdio_bridge: true,
+                            credential_rotation: true,
+                            project_memory_crud: false,
+                            memory_transactions: true,
+                            clock_recovery_write_generation: true,
+                        },
+                    };
+                    write_json_sync(
+                        &mut sock,
+                        200,
+                        &serde_json::to_vec(&payload).unwrap(),
+                        deadline,
+                    );
+                } else if first_line.starts_with("POST /control/v1/overview ") {
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let req_id = Uuid::parse_str(req["request_id"].as_str().unwrap()).unwrap();
+                    let resp = OverviewResponse {
+                        version: OVERVIEW_VERSION,
+                        request_id: req_id,
+                        instance_id,
+                        credential_generation: 1,
+                        facts: ServerFacts {
+                            project: OverviewProjectState::Registered,
+                            workspace: OverviewWorkspaceState::Matched,
+                            subject: OverviewSubjectState::Agent,
+                            grant: OverviewGrantState::Read,
+                            other_grants: OverviewOtherGrants::No,
+                            credentials: Some(OverviewCredentials {
+                                state: OverviewCountState::Known,
+                                active: Some(1),
+                                expired: Some(0),
+                                revoked: Some(0),
+                                undetermined: Some(0),
+                                pending: Some(0),
+                            }),
+                            protection: OverviewProtectionState::Disabled,
+                            clock: OverviewClockState::Available,
+                            permit: Some(OverviewPermit::state_only(
+                                OverviewPermitState::NotApplicable,
+                            )),
+                        },
+                    };
+                    write_json_sync(
+                        &mut sock,
+                        200,
+                        &serde_json::to_vec(&resp).unwrap(),
+                        deadline,
+                    );
+                } else if first_line.starts_with("POST /control/v1/shutdown ") {
+                    hits_clone.fetch_add(1, Ordering::AcqRel);
+                    if malformed_ack {
+                        let bad = format!(r#"["{instance_id}","shutting_down"]"#);
+                        write_json_sync(&mut sock, 200, bad.as_bytes(), deadline);
+                    }
+                    // Drop socket (lost ACK when !malformed_ack), then perform clean disk shutdown.
+                    drop(sock);
+                    pub_opt.take();
+                    remove_endpoint_if_exists(&paths_bg, instance_id).unwrap();
+                    write_shutdown_outcome(
+                        &paths_bg,
+                        &ShutdownOutcome {
+                            instance_id,
+                            data_dir_id: paths_bg.data_dir_id.clone(),
+                            failures: vec![],
+                        },
+                    )
+                    .unwrap();
+                    lock_opt.take();
+                    break;
+                } else {
+                    panic!("unexpected HTTP request: {first_line}");
+                }
+            }
+        });
+
+        let parked = invoke_park_json(&h.home, PARK, None, 1);
+        server_thread.join().unwrap();
+        assert_eq!(
+            parked,
+            json!({
+                "version": 1,
+                "action": "park",
+                "result": "unknown",
+                "shutdown": "unknown",
+                "handoff": "unknown",
+                "reason": "stop_unknown",
+                "next": "parked"
+            })
+        );
+        assert_eq!(shutdown_hits.load(Ordering::Acquire), 1);
+        assert!(
+            !h.handoff.exists(),
+            "lost or malformed ACK must NEVER publish parked-v1.json even when disk shutdown is clean"
+        );
+
+        // Subsequent `daily parked` must report clean + absent + not_confirmed and NOT fabricate handoff.
+        let check = invoke_park_json(&h.home, PARKED, None, 3);
+        assert_eq!(
+            check,
+            json!({
+                "version": 1,
+                "action": "parked",
+                "result": "attention",
+                "shutdown": "clean",
+                "handoff": "absent",
+                "reason": "not_confirmed",
+                "next": "inspect"
+            })
+        );
+        assert!(!h.handoff.exists());
+    }
+}
