@@ -358,6 +358,60 @@ pub struct StorageWorker {
     join_handle: Option<JoinHandle<Result<(), StorageError>>>,
 }
 
+fn open_resume_connection(
+    open_path: &Path,
+    previous: uuid::Uuid,
+    check: Box<dyn Fn() -> bool + Send>,
+    busy_timeout: Duration,
+    autocheckpoint: u32,
+) -> Result<(Connection, SqliteCapabilities), StorageError> {
+    use rusqlite::OpenFlags as Flags;
+    let invalid = || StorageError::Conflict("existing database required".into());
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = open_path.as_os_str().to_owned();
+        name.push(suffix);
+        if !std::fs::symlink_metadata(name).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(invalid());
+        }
+    }
+    if !check() {
+        return Err(invalid());
+    }
+    let conn = Connection::open_with_flags(
+        open_path,
+        Flags::SQLITE_OPEN_READ_WRITE | Flags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(StorageError::from_rusqlite)?;
+    if !check()
+        || conn
+            .is_readonly("main")
+            .map_err(StorageError::from_rusqlite)?
+        || crate::migration::application_id(&conn)? != crate::migration::DAEMON_APPLICATION_ID
+        || crate::migration::validate_migration_ledger(&conn, crate::DAEMON_BOOTSTRAP_MIGRATIONS)?
+            != 13
+    {
+        return Err(invalid());
+    }
+    crate::write_guard::overview::resume_head(&conn, previous)?;
+    let caps = crate::pragma::configure_existing(&conn, busy_timeout, autocheckpoint, true, true)?;
+    if conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+        .map_err(StorageError::from_rusqlite)?
+        != "ok"
+        || conn
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(StorageError::from_rusqlite)?
+            .exists([])
+            .map_err(StorageError::from_rusqlite)?
+        || !check()
+    {
+        return Err(invalid());
+    }
+
+    Ok((conn, caps))
+}
+type ResumeOpen = (uuid::Uuid, Box<dyn Fn() -> bool + Send>);
 impl StorageWorker {
     /// Opens the file-backed SQLite database on a dedicated named OS thread, configures WAL + FK,
     /// registers `progress_handler`, and returns the worker lifecycle owner.
@@ -378,6 +432,27 @@ impl StorageWorker {
         config: StorageConfig,
         lifetime_guard: impl Send + 'static,
         clock: impl crate::clock::ClockSource,
+    ) -> Result<(Self, SqliteCapabilities), StorageError> {
+        Self::open_mode(config, lifetime_guard, clock, None)
+    }
+    pub fn open_resume(
+        config: StorageConfig,
+        lifetime_guard: impl Send + 'static,
+        previous: uuid::Uuid,
+        check: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(Self, SqliteCapabilities), StorageError> {
+        Self::open_mode(
+            config,
+            lifetime_guard,
+            crate::clock::SystemClock::new(),
+            Some((previous, Box::new(check))),
+        )
+    }
+    fn open_mode(
+        config: StorageConfig,
+        lifetime_guard: impl Send + 'static,
+        clock: impl crate::clock::ClockSource,
+        resume: Option<ResumeOpen>,
     ) -> Result<(Self, SqliteCapabilities), StorageError> {
         if config.queue_capacity == 0 || config.queue_capacity > Semaphore::MAX_PERMITS {
             return Err(StorageError::InvalidArgument(
@@ -426,8 +501,13 @@ impl StorageWorker {
                 let _owned = ownership_guard;
                 let _exit = WorkerExit(worker_admission.clone());
                 let init_outcome = (|| -> Result<(Connection, Arc<ExecutionGate>, SqliteCapabilities), StorageError> {
-                    let mut conn = Connection::open(&open_path).map_err(StorageError::from_rusqlite)?;
-                    let caps = configure_connection_for_worker(&conn, busy_timeout, autocheckpoint, durable_wal)?;
+                    let (mut conn, caps) = if let Some((previous, check)) = resume {
+                        open_resume_connection(&open_path, previous, check, busy_timeout, autocheckpoint)?
+                    } else {
+                        let conn = Connection::open(&open_path).map_err(StorageError::from_rusqlite)?;
+                        let caps = configure_connection_for_worker(&conn, busy_timeout, autocheckpoint, durable_wal)?;
+                        (conn, caps)
+                    };
                     let gate = Arc::new(ExecutionGate::new());
                     let handler_gate = Arc::clone(&gate);
                     conn.progress_handler(
@@ -741,6 +821,7 @@ impl StorageHandle {
             options,
             move |conn| clock.observe(conn),
             move |tx, now, _| f(tx, now),
+            None,
             observer,
         )
         .await
@@ -773,7 +854,7 @@ impl StorageHandle {
             + 'static,
     {
         let clock = self.security_clock.clone();
-        self.write_tx_after_preflight(options, move |conn| clock.observe(conn), f, observer)
+        self.write_tx_after_preflight(options, move |conn| clock.observe(conn), f, None, observer)
             .await
     }
 
@@ -787,15 +868,22 @@ impl StorageHandle {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T, StorageError> + Send + 'static,
     {
-        self.write_tx_after_preflight(options, |_| Ok(()), move |tx, (), _| f(tx), after_commit)
-            .await
+        self.write_tx_after_preflight(
+            options,
+            |_| Ok(()),
+            move |tx, (), _| f(tx),
+            None,
+            after_commit,
+        )
+        .await
     }
 
-    async fn write_tx_after_preflight<T, F, P, C>(
+    pub(crate) async fn write_tx_after_preflight<T, F, P, C>(
         &self,
         options: RequestOptions,
         preflight: P,
         f: F,
+        resume_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         after_commit: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<T, StorageError>
     where
@@ -875,7 +963,11 @@ impl StorageHandle {
                 match f(&tx, preflight, &mut permit_deadline) {
                     Ok(val) => match gate.try_enter_commit(req_meta.execution_timeout, || {
                         permit_deadline
-                            .map_or(Ok(()), |deadline| clock.check_permit_deadline(deadline))
+                            .map_or(Ok(()), |deadline| clock.check_permit_deadline(deadline))?;
+                        if resume_check.as_ref().is_some_and(|check| !check()) {
+                            return Err(StorageError::Cancelled);
+                        }
+                        Ok(())
                     }) {
                         Ok(()) => {
                             let commit_res = tx.commit();
@@ -1163,5 +1255,61 @@ impl StorageHandle {
         let res = reply_rx.await.map_err(|_| StorageError::WorkerClosed)?;
         cancel_guard.disarm();
         res
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    #[tokio::test]
+    async fn resume_never_creates_upgrades_repairs_or_adopts() {
+        let dir = crate::IsolatedTempDir::new("resume-open").unwrap();
+        let path = dir.path().join("mnemosyne.db");
+        let a = uuid::Uuid::new_v4();
+        let open = || StorageWorker::open_resume(StorageConfig::new(&path), (), a, || true);
+        assert!(open().is_err());
+        assert!(!path.exists());
+        let (w, _) = StorageWorker::open(StorageConfig::new(&path)).unwrap();
+        let h = w.handle();
+        h.migrate(crate::DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
+        h.record_daemon_boot(
+            a.to_string(),
+            mnemosyne_protocol::CONTROL_PROTOCOL_VERSION,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        w.shutdown().await.unwrap();
+        assert!(open().is_err());
+        {
+            let db = Connection::open(&path).unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM identity_principals", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            db.execute("INSERT INTO identity_principals(principal_id,kind,created_at_ms) VALUES(?1,'admin',1)",[uuid::Uuid::new_v4().to_string()]).unwrap();
+        }
+        open().unwrap().0.shutdown().await.unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let side = dir.path().join(format!("mnemosyne.db{suffix}"));
+            std::fs::write(&side, b"synthetic").unwrap();
+            assert!(open().is_err());
+            assert_eq!(std::fs::read(&side).unwrap(), b"synthetic");
+            std::fs::remove_file(side).unwrap();
+        }
+        for sql in [
+            "PRAGMA user_version=12",
+            "PRAGMA user_version=14",
+            "PRAGMA user_version=13;UPDATE daemon_lifecycle_ledger SET control_protocol_version='1.3'",
+            "UPDATE daemon_lifecycle_ledger SET control_protocol_version='1.4';DELETE FROM schema_migrations WHERE version=2",
+        ] {
+            Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(open().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 }

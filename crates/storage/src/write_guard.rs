@@ -12,7 +12,7 @@ use crate::{
 };
 
 mod admin;
-mod overview;
+pub(crate) mod overview;
 
 const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 

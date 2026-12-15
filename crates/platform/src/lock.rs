@@ -44,6 +44,45 @@ pub enum LockObservation {
     Free,
 }
 
+pub struct ResumeLock(DataDirLock, String);
+impl ResumeLock {
+    pub fn acquire(path: &Path, key: &str, previous: Uuid) -> Result<Self, ExistingLockError> {
+        let mut file = open_private_lock(path, false).map_err(|_| ExistingLockError::Unsafe)?;
+        crate::fs_sec::verify_single_link(&file, path).map_err(|_| ExistingLockError::Unsafe)?;
+        file.try_lock().map_err(|_| ExistingLockError::Busy)?;
+        if !verify_handle_matches_path_key(&file, path, key)
+            || read_diagnostic_handle(&mut file, path, key)?.instance_id != previous
+        {
+            return Err(ExistingLockError::KeyMismatch);
+        }
+        Ok(Self(
+            DataDirLock {
+                file,
+                path: path.into(),
+            },
+            key.into(),
+        ))
+    }
+    pub fn verify(&self) -> bool {
+        verify_handle_matches_path_key(&self.0.file, &self.0.path, &self.1)
+    }
+    pub fn promote(
+        self,
+        id: Uuid,
+        check: impl FnOnce() -> bool,
+    ) -> Result<DataDirLock, ExistingLockError> {
+        if !self.verify() || !check() {
+            return Err(ExistingLockError::Unsafe);
+        }
+        let mut lock = self.0;
+        lock.persist_identity(id)
+            .map_err(|_| ExistingLockError::Unsafe)?;
+        if !verify_handle_matches_path_key(&lock.file, &lock.path, &self.1) {
+            return Err(ExistingLockError::KeyMismatch);
+        }
+        Ok(lock)
+    }
+}
 impl DataDirLock {
     /// Attempts a non-blocking exclusive OS lock on `lock_path`.
     /// Returns `Err(PlatformError::AlreadyLocked)` immediately if another live process holds it.
@@ -232,43 +271,49 @@ impl HeldExistingLock {
         if !self.verify_unchanged() {
             return Err(ExistingLockError::KeyMismatch);
         }
-        self.file
-            .seek(SeekFrom::Start(0))
-            .map_err(|_| ExistingLockError::Unsafe)?;
-        let mut bytes = Vec::new();
-        (&self.file)
-            .take(1025)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ExistingLockError::Unsafe)?;
-        if bytes.len() > 1024 {
-            return Err(ExistingLockError::Unsafe);
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| ExistingLockError::Unsafe)?;
-        if !text.trim_ascii_start().starts_with('{') {
-            return Err(ExistingLockError::Unsafe);
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct StrictLockDiagnostic {
-            pid: u32,
-            instance_id: String,
-            locked_at_unix_ms: u64,
-        }
-        let strict = serde_json::from_slice::<StrictLockDiagnostic>(&bytes)
-            .map_err(|_| ExistingLockError::Unsafe)?;
-        let instance_id = Uuid::parse_str(&strict.instance_id)
-            .ok()
-            .filter(|id| !id.is_nil() && id.to_string() == strict.instance_id)
-            .ok_or(ExistingLockError::Unsafe)?;
-        if !self.verify_unchanged() {
-            return Err(ExistingLockError::KeyMismatch);
-        }
-        Ok(LockDiagnosticMetadata {
-            pid: strict.pid,
-            instance_id,
-            locked_at_unix_ms: strict.locked_at_unix_ms,
-        })
+        read_diagnostic_handle(&mut self.file, &self.path, &self.expected_key)
     }
+}
+fn read_diagnostic_handle(
+    file: &mut File,
+    path: &Path,
+    key: &str,
+) -> Result<LockDiagnosticMetadata, ExistingLockError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| ExistingLockError::Unsafe)?;
+    let mut bytes = Vec::new();
+    (&*file)
+        .take(1025)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ExistingLockError::Unsafe)?;
+    if bytes.len() > 1024 {
+        return Err(ExistingLockError::Unsafe);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| ExistingLockError::Unsafe)?;
+    if !text.trim_ascii_start().starts_with('{') {
+        return Err(ExistingLockError::Unsafe);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictLockDiagnostic {
+        pid: u32,
+        instance_id: String,
+        locked_at_unix_ms: u64,
+    }
+    let strict = serde_json::from_slice::<StrictLockDiagnostic>(&bytes)
+        .map_err(|_| ExistingLockError::Unsafe)?;
+    let instance_id = Uuid::parse_str(&strict.instance_id)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == strict.instance_id)
+        .ok_or(ExistingLockError::Unsafe)?;
+    if !verify_handle_matches_path_key(file, path, key) {
+        return Err(ExistingLockError::KeyMismatch);
+    }
+    Ok(LockDiagnosticMetadata {
+        pid: strict.pid,
+        instance_id,
+        locked_at_unix_ms: strict.locked_at_unix_ms,
+    })
 }
 
 impl Drop for HeldExistingLock {
@@ -310,6 +355,30 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn resume_diagnostic_sync_never_returns_a_guard_on_failure() {
+        let root = std::env::temp_dir().join(format!("mnem-resume-lock-{}", Uuid::new_v4()));
+        ensure_private_dir(&root).unwrap();
+        let path = root.join("daemon.lock");
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        drop(DataDirLock::try_acquire(&path, a).unwrap());
+        let original = fs::read(&path).unwrap();
+        let key = crate::workspace::managed_key(&path, false).unwrap();
+        assert!(ResumeLock::acquire(&path, &key, b).is_err());
+        let lock = ResumeLock::acquire(&path, &key, a).unwrap();
+        assert!(ResumeLock::acquire(&path, &key, a).is_err());
+        assert!(lock.promote(b, || false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let lock = ResumeLock::acquire(&path, &key, a).unwrap();
+        FAILURE.set(Some(Step::Sync));
+        assert!(lock.promote(b, || true).is_err());
+        assert_eq!(DataDirLock::observe(&path).unwrap(), LockObservation::Free);
+        assert!(ResumeLock::acquire(&path, &key, a).is_err());
+        assert!(FAILURE.get().is_none());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn checked_identity_failure_stops_before_startup_and_invalidates_old_receipt() {
         struct Fixture(PathBuf);

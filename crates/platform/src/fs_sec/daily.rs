@@ -4,6 +4,28 @@ use crate::workspace::{managed_key, validate_local_path};
 use sha2::{Digest, Sha256};
 use std::{env, io::ErrorKind, path::PathBuf, time::Instant};
 
+/// Keep the previous private object until the replacement is synced. In
+/// particular, do not prepare or recreate a missing runtime directory.
+pub fn rotate_resume_admin(
+    paths: &crate::ResolvedPaths,
+    old_key: &str,
+    check: impl Fn() -> bool,
+) -> std::result::Result<crate::SecretToken, PlatformError> {
+    let invalid = || PlatformError::InvalidArgument("resume credential changed".into());
+    let token = crate::SecretToken::generate()?;
+    let path = &paths.secret_file;
+    if !check() {
+        return Err(invalid());
+    }
+    write_private_file_atomic_with(path, token.as_hex_str().as_bytes(), |_| {
+        if inspect_private_single_link_key(path).as_deref() != Ok(old_key) || !check() {
+            return Err(invalid());
+        }
+        Ok(())
+    })?;
+    Ok(token)
+}
+const PENDING: &str = "resume-pending-v1.json";
 const NAME: &str = "target-v1.json";
 const HANDOFF_NAME: &str = "parked-v1.json";
 const LIMIT: usize = 65536;
@@ -471,6 +493,7 @@ pub struct Store {
     dir_key: Option<String>,
     record: Option<Record>,
     handoff: Option<Record>,
+    pending: Option<Record>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,6 +517,7 @@ impl Store {
             dir_key: None,
             record: None,
             handoff: None,
+            pending: None,
         };
         if !missing(&s.dir)? {
             s.dir_key = Some(directory(&s.dir)?);
@@ -506,6 +530,135 @@ impl Store {
         Ok(s)
     }
 
+    pub fn load_resume(&mut self) -> Result<bool> {
+        self.verify()?;
+        if self.dir_key.is_none() {
+            return Ok(false);
+        }
+        for (name, slot) in [
+            (HANDOFF_NAME, &mut self.handoff),
+            (PENDING, &mut self.pending),
+        ] {
+            let path = self.dir.join(name);
+            *slot = if missing(&path)? {
+                None
+            } else {
+                Some(read_limited(&path, HANDOFF_LIMIT)?)
+            };
+        }
+        self.verify_resume()?;
+        Ok(self.pending.is_some())
+    }
+    pub fn pending(&self) -> Option<(&str, &[u8])> {
+        self.pending
+            .as_ref()
+            .map(|r| (r.id.as_str(), r.bytes.as_slice()))
+    }
+    pub fn verify_resume(&self) -> Result<()> {
+        self.audit_resume(None)
+    }
+    fn audit_resume(&self, temp: Option<&Path>) -> Result<()> {
+        self.verify()?;
+        if self.dir_key.is_none() {
+            return Ok(());
+        }
+        if self.record.is_none() && (self.handoff.is_some() || self.pending.is_some()) {
+            return Err(Invalid);
+        }
+        for item in fs::read_dir(&self.dir).map_err(|_| Invalid)? {
+            let path = item.map_err(|_| Invalid)?.path();
+            if Some(path.as_path()) != temp
+                && ![NAME, HANDOFF_NAME, PENDING]
+                    .iter()
+                    .any(|n| self.dir.join(n) == path)
+            {
+                return Err(Invalid);
+            }
+        }
+        for (name, r) in [(HANDOFF_NAME, &self.handoff), (PENDING, &self.pending)] {
+            let path = self.dir.join(name);
+            match r {
+                Some(expected) if read_limited(&path, HANDOFF_LIMIT)? == *expected => {}
+                None if missing(&path)? => {}
+                _ => return Err(Invalid),
+            }
+        }
+        Ok(())
+    }
+    pub fn commit_resume(
+        &mut self,
+        bytes: Vec<u8>,
+        switch: bool,
+        check: impl Fn() -> bool,
+    ) -> Result<()> {
+        self.verify_resume()?;
+        if self.handoff.is_none()
+            || self.pending.is_some() != switch
+            || bytes.is_empty()
+            || bytes.len() > if switch { LIMIT } else { HANDOFF_LIMIT }
+            || !check()
+        {
+            return Err(Invalid);
+        }
+        let dest = self.dir.join(if switch { NAME } else { PENDING });
+        let tmp = self.dir.join(format!(".resume-{}.tmp", Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(windows)]
+        win_acl::private_temp_file_options(&mut opts);
+        let mut file = opts.open(&tmp).map_err(|_| Invalid)?;
+        #[cfg(windows)]
+        win_acl::apply_user_only_file_dacl(&file, &tmp).map_err(|_| Invalid)?;
+        verify_open_object(&tmp, &file, false, true).map_err(|_| Invalid)?;
+        let id = handle_key(&file)?;
+        if key(&tmp, false)? != id {
+            return Err(Invalid);
+        }
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Invalid)?;
+        drop(file);
+        let pending = Record { id, bytes };
+
+        self.audit_resume(Some(&tmp))?;
+        if read(&tmp)? != pending || !check() {
+            return Err(Invalid);
+        }
+        if switch {
+            fs::rename(&tmp, &dest).map_err(|_| PublishUnknown)?;
+            self.record = Some(pending);
+        } else {
+            fs::hard_link(&tmp, &dest).map_err(|_| PublishUnknown)?;
+            if key(&tmp, false).as_ref() != Ok(&pending.id)
+                || key(&dest, false).as_ref() != Ok(&pending.id)
+                || !check()
+            {
+                return Err(PublishUnknown);
+            }
+            fs::remove_file(tmp).map_err(|_| PublishUnknown)?;
+            self.pending = Some(pending);
+        }
+        self.verify_resume().map_err(|_| PublishUnknown)
+    }
+    pub fn finish_resume_step(&mut self, check: impl FnOnce() -> bool) -> Result<()> {
+        self.verify_resume()?;
+        if self.pending.is_none() || !check() {
+            return Err(Invalid);
+        }
+        let (name, slot) = if self.handoff.is_some() {
+            (HANDOFF_NAME, &mut self.handoff)
+        } else {
+            (PENDING, &mut self.pending)
+        };
+        fs::remove_file(self.dir.join(name)).map_err(|_| PublishUnknown)?;
+        *slot = None;
+        self.verify_resume().map_err(|_| PublishUnknown)
+    }
     pub fn bytes(&self) -> Option<&[u8]> {
         self.record.as_ref().map(|r| r.bytes.as_slice())
     }
@@ -1216,6 +1369,55 @@ mod tests {
         reject(&s, targets, dirs[1].parent().unwrap(), Some(targets[0].1));
     }
 
+    #[test]
+    fn resume_rotation_rechecks_after_sync_and_preserves_old_object() {
+        let f = Fixture::new();
+        let paths =
+            crate::resolve_and_prepare_paths(Some(&f.0.join("data")), Some(&f.0.join("runtime")))
+                .unwrap();
+        write_private_file_atomic(&paths.secret_file, b"synthetic").unwrap();
+        let key = inspect_private_single_link_key(&paths.secret_file).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = rotate_resume_admin(&paths, &key, || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            inspect_private_single_link_key(&paths.secret_file).unwrap(),
+            key
+        );
+        assert_eq!(fs::read(&paths.secret_file).unwrap(), b"synthetic");
+    }
+    #[test]
+    fn resume_publication_preserves_each_unconfirmed_boundary() {
+        let f = Fixture::new();
+        let mut s = f.open();
+        s.prepare(end()).unwrap();
+        s.publish(b"A".to_vec(), end(), |_| true).unwrap();
+        s.publish_handoff(b"H".to_vec(), end(), |_| true).unwrap();
+        for switch in [false, true] {
+            let bytes = if switch { b"B" } else { b"P" };
+            assert!(s.commit_resume(bytes.to_vec(), switch, || false).is_err());
+            assert_eq!(s.bytes(), Some(b"A".as_slice()));
+            s.commit_resume(bytes.to_vec(), switch, || true).unwrap();
+            let mut seen = f.open();
+            assert!(seen.load_resume().unwrap());
+            assert_eq!(seen.pending(), s.pending());
+            assert_eq!(seen.handoff_bytes(), Some(b"H".as_slice()));
+            assert_eq!(seen.bytes(), s.bytes());
+        }
+        for remaining in [true, false] {
+            assert!(s.finish_resume_step(|| false).is_err());
+            s.verify_resume().unwrap();
+            s.finish_resume_step(|| true).unwrap();
+            let mut seen = f.open();
+            assert_eq!(seen.load_resume().unwrap(), remaining);
+            assert!(seen.handoff_bytes().is_none());
+            assert_eq!(seen.bytes(), Some(b"B".as_slice()));
+        }
+    }
     #[test]
     fn handoff_publish_handles_expiry_competition_ambiguity_and_single_link() {
         // 1. Sync then expiry -> Timeout, no parked-v1.json, temp cleaned up.

@@ -88,6 +88,14 @@ pub(super) fn launch(
     args: &[OsString],
     writer: PipeWriter,
 ) -> io::Result<BackgroundChild> {
+    launch_with_input(exe, args, writer, None)
+}
+pub(super) fn launch_with_input(
+    exe: &Path,
+    args: &[OsString],
+    writer: PipeWriter,
+    input: Option<std::io::PipeReader>,
+) -> io::Result<BackgroundChild> {
     if !exe.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -97,7 +105,10 @@ pub(super) fn launch(
         .read(true)
         .write(true)
         .open(OsStr::new("NUL"))?;
-    let handles = [writer.as_raw_handle(), sink.as_raw_handle()];
+    let mut handles = vec![writer.as_raw_handle(), sink.as_raw_handle()];
+    if let Some(reader) = &input {
+        handles.push(reader.as_raw_handle())
+    }
     let mut bytes = 0;
     // SAFETY: Windows documents the null first call as a size query.
     unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes) };
@@ -107,12 +118,12 @@ pub(super) fn launch(
     let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
     let ptr = storage.as_mut_ptr().cast();
     let mut info = PROCESS_INFORMATION::default();
-    // SAFETY: only the fresh pipe writer and null device become inheritable.
+    // SAFETY: only the fresh private pipe ends and null device become inheritable.
     // Neither the caller's stdio flags nor its Job membership are touched.
     // Buffers, list, handles and writable command line live through the
     // synchronous call. The explicit image is not resolved through a shell.
     unsafe {
-        for handle in handles {
+        for &handle in &handles {
             if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -126,7 +137,7 @@ pub(super) fn launch(
             0,
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
             handles.as_ptr().cast(),
-            size_of_val(&handles),
+            size_of_val(handles.as_slice()),
             null_mut(),
             null(),
         ) == 0
@@ -137,7 +148,7 @@ pub(super) fn launch(
             StartupInfo: STARTUPINFOW {
                 cb: size_of::<STARTUPINFOEXW>() as u32,
                 dwFlags: STARTF_USESTDHANDLES,
-                hStdInput: handles[1],
+                hStdInput: *handles.last().ok_or(io::ErrorKind::InvalidInput)?,
                 hStdOutput: handles[0],
                 hStdError: handles[1],
                 ..Default::default()

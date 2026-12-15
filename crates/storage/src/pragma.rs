@@ -110,11 +110,34 @@ pub(crate) fn configure_connection_for_worker(
     wal_autocheckpoint_pages: u32,
     durable_wal: bool,
 ) -> Result<SqliteCapabilities, StorageError> {
+    configure_existing(
+        conn,
+        busy_timeout,
+        wal_autocheckpoint_pages,
+        durable_wal,
+        false,
+    )
+}
+pub(crate) fn configure_existing(
+    conn: &Connection,
+    busy_timeout: Duration,
+    wal_autocheckpoint_pages: u32,
+    durable_wal: bool,
+    existing: bool,
+) -> Result<SqliteCapabilities, StorageError> {
     conn.busy_timeout(busy_timeout)
         .map_err(StorageError::from_rusqlite)?;
 
     let journal_mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+        .query_row(
+            if existing {
+                "PRAGMA journal_mode"
+            } else {
+                "PRAGMA journal_mode = WAL;"
+            },
+            [],
+            |row| row.get(0),
+        )
         .map_err(StorageError::from_rusqlite)?;
     if !journal_mode.eq_ignore_ascii_case("wal") {
         return Err(StorageError::IntegrityFailure(format!(

@@ -115,6 +115,7 @@ struct ActiveCredential {
 }
 
 pub(crate) struct SharedDaemonState {
+    prepared: std::sync::atomic::AtomicBool,
     publication: std::sync::Mutex<Option<std::fs::File>>,
     _data_dir_lock: Arc<DataDirLock>,
     instance_id: Uuid,
@@ -248,6 +249,16 @@ async fn security_guard(
     mut request: Request,
     next: Next,
 ) -> Response {
+    let prepared = state.prepared.load(Ordering::Acquire);
+    if prepared
+        && (request.uri().query().is_some()
+            || !matches!(
+                (request.method(), request.uri().path()),
+                (&Method::GET, "/control/v1/status") | (&Method::POST, OVERVIEW_CONTROL_PATH)
+            ))
+    {
+        return authentication_rejected(&state);
+    }
     if request.headers().contains_key(ORIGIN) {
         return json_error_response(
             StatusCode::FORBIDDEN,
@@ -295,6 +306,9 @@ async fn security_guard(
         return authentication_rejected(&state);
     };
     let generation = state.verify_bearer_header(supplied.as_bytes());
+    if prepared && (!has_instance_header || generation.is_none()) {
+        return authentication_rejected(&state);
+    }
     let verifier = if generation.is_none() {
         let Some(verifier) = SecretToken::agent_verifier_from_header(supplied.as_bytes()) else {
             return authentication_rejected(&state);
@@ -598,7 +612,106 @@ pub struct RunningDaemon {
     storage_worker: Option<StorageWorker>,
 }
 
+pub struct ResumeAdmission {
+    pub deadline: std::time::Instant,
+    pub previous: Uuid,
+    pub candidate: Uuid,
+    pub selector: Uuid,
+    pub project: Uuid,
+    pub workspace: Uuid,
+    pub principal: Uuid,
+    pub path: String,
+    pub key: String,
+    pub check: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub auth_key: String,
+}
+fn rejected() -> DaemonError {
+    DaemonError::InvalidConfig("resume admission failed".into())
+}
+impl ResumeAdmission {
+    fn guard(&self) -> Result<(), DaemonError> {
+        if !(self.check)() || std::time::Instant::now() >= self.deadline {
+            return Err(rejected());
+        }
+        Ok(())
+    }
+    async fn verify(
+        &self,
+        paths: &ResolvedPaths,
+        handle: &StorageHandle,
+        boot: Option<u64>,
+    ) -> Result<PrincipalId, DaemonError> {
+        self.guard()?;
+        let id = mnemosyne_protocol::identity::CredentialId(self.selector);
+        let token = CredentialManager::for_agent(paths, CredentialPolicy::ProtectedFileOnly, id)
+            .load_agent(id)?;
+        let reader = mnemosyne_storage::ResumeReader {
+            project: self.project,
+            workspace: self.workspace,
+            principal: self.principal,
+            path: self.path.clone(),
+            key: self.key.clone(),
+            selector: self.selector,
+            verifier: token.agent_verifier(),
+        };
+        let check = self.check.clone();
+        let deadline = self.deadline;
+        Ok(handle
+            .verify_resume(
+                reader,
+                if boot.is_some() {
+                    self.previous
+                } else {
+                    self.candidate
+                },
+                boot,
+                move || check() && std::time::Instant::now() < deadline,
+            )
+            .await?)
+    }
+}
 impl RunningDaemon {
+    pub async fn start_resume(
+        paths: ResolvedPaths,
+        lock: DataDirLock,
+        a: &ResumeAdmission,
+    ) -> Result<Self, DaemonError> {
+        if a.candidate.is_nil() || a.previous == a.candidate || lock.path() != paths.lock_file {
+            return Err(rejected());
+        }
+        Self::start_inner(
+            DaemonConfig {
+                credential_policy: CredentialPolicy::ProtectedFileOnly,
+                ..Default::default()
+            },
+            None,
+            Some((paths, lock, a)),
+        )
+        .await
+    }
+    pub async fn activate_resume(&self, a: &ResumeAdmission) -> Result<(), DaemonError> {
+        if self.endpoint.instance_id != a.candidate || !self.state.prepared.load(Ordering::Acquire)
+        {
+            return Err(rejected());
+        }
+        a.verify(&self.paths, &self.state.storage_handle, None)
+            .await?;
+        if !mnemosyne_platform::endpoint::publication_is_live(&self.paths, &self.endpoint)
+            || self.state.shutdown_token.is_cancelled()
+        {
+            return Err(rejected());
+        }
+        a.guard()?;
+        if self.state.shutdown_token.is_cancelled() || std::time::Instant::now() >= a.deadline {
+            return Err(rejected());
+        }
+        self.state
+            .prepared
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| rejected())?;
+        Ok(())
+    }
+
     /// Starts a single local Daemon instance for `config`:
     /// 1. Validates config and prepares private `data_dir` & `runtime_dir` (refusing overly broad permissions/ACLs).
     /// 2. Acquires the OS-kernel exclusive `DataDirLock` BEFORE touching SQLite or `endpoint.json`.
@@ -607,7 +720,7 @@ impl RunningDaemon {
     /// 5. Generates/stores the 256-bit Bearer credential via `CredentialManager`.
     /// 6. Binds `127.0.0.1:<port>`, publishes `endpoint.json` atomically (without secrets), and spawns the HTTP loop.
     pub async fn start(config: DaemonConfig) -> Result<Self, DaemonError> {
-        Self::start_inner(config, None).await
+        Self::start_inner(config, None, None).await
     }
 
     /// Explicit file-backed launch. Recheck the caller's layout before any
@@ -617,12 +730,13 @@ impl RunningDaemon {
         previous: Option<Uuid>,
         fingerprint: &str,
     ) -> Result<Self, DaemonError> {
-        Self::start_inner(config, Some((previous, fingerprint))).await
+        Self::start_inner(config, Some((previous, fingerprint)), None).await
     }
 
     async fn start_inner(
         config: DaemonConfig,
         checked: Option<(Option<Uuid>, &str)>,
+        resume: Option<(ResolvedPaths, DataDirLock, &ResumeAdmission)>,
     ) -> Result<Self, DaemonError> {
         if config.max_connections == 0
             || config.max_in_flight_requests == 0
@@ -642,10 +756,14 @@ impl RunningDaemon {
             ));
         }
 
-        let instance_id = Uuid::new_v4();
+        let admission = resume.as_ref().map(|v| v.2);
+        let instance_id = admission.map_or_else(Uuid::new_v4, |a| a.candidate);
         // Step 1: Acquire OS exclusive lock FIRST! Losers in a concurrent startup race exit here
         // without touching SQLite, credentials, or endpoint.json.
-        let (paths, lock) = if let Some((previous, key)) = checked {
+        let (paths, lock) = if let Some((paths, lock, a)) = resume {
+            a.guard()?;
+            (paths, lock)
+        } else if let Some((previous, key)) = checked {
             let (Some(data), Some(base), CredentialPolicy::ProtectedFileOnly) = (
                 config.data_dir.as_deref(),
                 config.runtime_dir.as_deref(),
@@ -682,7 +800,7 @@ impl RunningDaemon {
         }
 
         // Step 2: Detect stale endpoint discovery metadata left behind by a SIGKILL/crash.
-        let recovered_stale_instance = if checked.is_some() {
+        let recovered_stale_instance = if checked.is_some() || admission.is_some() {
             None
         } else {
             recover_endpoint_after_lock(&paths, &lock)?
@@ -693,30 +811,65 @@ impl RunningDaemon {
         storage_cfg.queue_capacity = config.storage_queue_capacity;
         storage_cfg.durable_wal = true;
         storage_cfg.instance_id = Some(instance_id);
-        let (storage_worker, sqlite_caps) =
-            StorageWorker::open_with_guard(storage_cfg, lock.clone())?;
+        let (storage_worker, sqlite_caps) = if let Some(a) = admission {
+            let check = a.check.clone();
+            StorageWorker::open_resume(storage_cfg, lock.clone(), a.previous, move || check())?
+        } else {
+            StorageWorker::open_with_guard(storage_cfg, lock.clone())?
+        };
         let storage_handle = storage_worker.handle();
-        storage_handle.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await?;
-        let admin_principal = storage_handle.initialize_admin_principal().await?;
 
         let started_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
-        storage_handle
-            .record_daemon_boot(
-                instance_id.to_string(),
-                CONTROL_PROTOCOL_VERSION,
-                recovered_stale_instance.map(|u| u.to_string()),
-                started_at_unix_ms,
-            )
-            .await?;
+        let admin_principal = if let Some(a) = admission {
+            a.verify(&paths, &storage_handle, Some(started_at_unix_ms))
+                .await?
+        } else {
+            storage_handle.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await?;
+            let admin = storage_handle.initialize_admin_principal().await?;
+            storage_handle
+                .record_daemon_boot(
+                    instance_id.to_string(),
+                    CONTROL_PROTOCOL_VERSION,
+                    recovered_stale_instance.map(|u| u.to_string()),
+                    started_at_unix_ms,
+                )
+                .await?;
+            admin
+        };
         storage_handle.health_check().await?;
 
         // Step 4: Initialize authentication credential in secure store BEFORE publishing endpoint.json.
         let credentials = CredentialManager::new(&paths, config.credential_policy);
-        let (initial_token, credential_backend) = credentials.initialize_or_rotate(false)?;
+        let auth_key = || {
+            mnemosyne_platform::fs_sec::daily::inspect_private_single_link_key(&paths.secret_file)
+                .map_err(|_| rejected())
+        };
+        if let Some(a) = admission {
+            if auth_key()? != a.auth_key {
+                return Err(rejected());
+            }
+            a.guard()?;
+        }
+        let (initial_token, credential_backend) = if let Some(a) = admission {
+            let token = mnemosyne_platform::fs_sec::daily::rotate_resume_admin(
+                &paths,
+                &a.auth_key,
+                || a.guard().is_ok(),
+            )?;
+            (token, CredentialBackendKind::ProtectedSecretFile)
+        } else {
+            credentials.initialize_or_rotate(false)?
+        };
+        if let Some(a) = admission
+            && (auth_key()? == a.auth_key
+                || credentials.load(Some(credential_backend))?.0 != initial_token)
+        {
+            return Err(rejected());
+        }
 
         // Step 5: Bind strictly to IPv4 loopback 127.0.0.1.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))
@@ -728,6 +881,7 @@ impl RunningDaemon {
 
         let shutdown_token = CancellationToken::new();
         let state = Arc::new(SharedDaemonState {
+            prepared: std::sync::atomic::AtomicBool::new(admission.is_some()),
             publication: std::sync::Mutex::new(None),
             _data_dir_lock: lock,
             instance_id,
@@ -808,7 +962,22 @@ impl RunningDaemon {
 
         // Step 6: Atomically publish endpoint discovery file (never containing secrets).
         let endpoint = state.build_endpoint_metadata(credential_backend, 1, false);
-        state.publish(&endpoint)?;
+        if let Some(a) = admission {
+            a.verify(&paths, &state.storage_handle, None).await?;
+            if !std::fs::symlink_metadata(&paths.endpoint_file)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(rejected());
+            }
+            a.guard()?;
+            let guard =
+                mnemosyne_platform::endpoint::publish_resume_endpoint(&paths, &endpoint, || {
+                    a.guard().is_ok()
+                })?;
+            *state.publication.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
+        } else {
+            state.publish(&endpoint)?;
+        }
 
         let header_timeout = config.header_read_timeout;
         let drain_timeout = config.drain_timeout;
@@ -1011,5 +1180,67 @@ async fn wait_for_os_shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = sigterm => {}
+    }
+}
+
+#[cfg(test)]
+mod resume_gate_tests {
+    use super::*;
+    use std::io::{BufRead, Write};
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_gate_rejects_business_before_normal_authentication() {
+        let root = mnemosyne_storage::IsolatedTempDir::new("resume-gate").unwrap();
+        let daemon = RunningDaemon::start(DaemonConfig {
+            data_dir: Some(root.path().join("data")),
+            runtime_dir: Some(root.path().join("runtime")),
+            credential_policy: CredentialPolicy::ProtectedFileOnly,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        daemon.state.prepared.store(true, Ordering::Release);
+        let ep = daemon.endpoint();
+        let admin = daemon
+            .state
+            .credentials
+            .load(Some(CredentialBackendKind::ProtectedSecretFile))
+            .unwrap()
+            .0;
+        let agent = SecretToken::generate_agent().unwrap();
+        let probe = |method: &str, path: &str, token: &SecretToken, bound: bool| {
+            let mut conn =
+                std::net::TcpStream::connect_timeout(&ep.http_addr, Duration::from_secs(2))
+                    .unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let instance = if bound {
+                format!("{DAEMON_INSTANCE_HEADER}: {}\r\n", ep.instance_id)
+            } else {
+                String::new()
+            };
+            write!(conn,"{method} {path} HTTP/1.1\r\nHost: {}\r\n{instance}Authorization: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",ep.http_addr,token.to_bearer_header_value()).unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(conn).read_line(&mut line).unwrap();
+            line.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        };
+        assert_eq!(probe("GET", "/control/v1/status", &admin, true), 200);
+        assert_eq!(probe("GET", "/control/v1/status", &admin, false), 401);
+        assert_eq!(probe("GET", "/control/v1/status?x=1", &admin, true), 401);
+        for token in [&admin, &agent] {
+            for path in [
+                DEFAULT_MCP_PATH,
+                "/control/v1/shutdown",
+                "/control/v1/token/rotate",
+                "/control/v1/identity",
+            ] {
+                assert_eq!(probe("POST", path, token, true), 401);
+            }
+        }
+        assert_eq!(probe("POST", OVERVIEW_CONTROL_PATH, &agent, true), 401);
+        assert!(!daemon.cancellation_token().is_cancelled());
+        daemon.shutdown().await.unwrap();
     }
 }

@@ -103,11 +103,23 @@ impl SecurityClock {
     /// Persist the observation in autocommit before checking credentials. A rejected
     /// or rolled back request must not undo an already observed expiration.
     pub(crate) fn observe(&self, conn: &Connection) -> Result<i64, StorageError> {
-        self.observe_inner(conn)
+        self.observe_checked(conn, || true)
+    }
+
+    pub(crate) fn observe_checked(
+        &self,
+        conn: &Connection,
+        before_update: impl FnOnce() -> bool,
+    ) -> Result<i64, StorageError> {
+        self.observe_inner(conn, before_update)
             .inspect_err(|_| self.latch_permit_fault())
     }
 
-    fn observe_inner(&self, conn: &Connection) -> Result<i64, StorageError> {
+    fn observe_inner(
+        &self,
+        conn: &Connection,
+        before_update: impl FnOnce() -> bool,
+    ) -> Result<i64, StorageError> {
         if !conn.is_autocommit() {
             return Err(StorageError::ClockUnavailable);
         }
@@ -119,6 +131,9 @@ impl SecurityClock {
         let (ms, monotonic, result) = self.inspect_sample(&mut state, floor)?;
         result.map_err(|_| StorageError::ClockUnavailable)?;
         if ms != floor {
+            if !before_update() {
+                return Err(StorageError::Cancelled);
+            }
             let changed = conn.execute(
                 "UPDATE security_clock SET last_accepted_ms = ?1 WHERE singleton = 1 AND last_accepted_ms = ?2",
                 [ms, floor],

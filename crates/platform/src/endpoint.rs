@@ -54,6 +54,32 @@ pub fn publish_endpoint_atomic(
     })
 }
 
+/// Resume publishes only a fresh, guarded file-backed generation. Revalidate
+/// after sync and acquisition of the publication guard, immediately before rename.
+pub fn publish_resume_endpoint(
+    paths: &ResolvedPaths,
+    metadata: &EndpointMetadata,
+    check: impl FnOnce() -> bool,
+) -> Result<fs::File, PlatformError> {
+    if metadata.credential_backend != mnemosyne_protocol::CredentialBackendKind::ProtectedSecretFile
+        || metadata.credential_revoked
+        || metadata.credential_generation != 1
+    {
+        return Err(ownership_error());
+    }
+    let json = encode_endpoint(paths, metadata)?;
+    crate::fs_sec::write_private_file_atomic_with(&paths.endpoint_file, &json, |file| {
+        let guard = publication::prepare(file, metadata)?.ok_or_else(ownership_error)?;
+        if !fs::symlink_metadata(&paths.endpoint_file)
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            || !check()
+        {
+            return Err(ownership_error());
+        }
+        Ok(guard)
+    })
+}
+
 fn encode_endpoint(
     paths: &ResolvedPaths,
     metadata: &EndpointMetadata,
@@ -260,7 +286,8 @@ mod tests {
     };
 
     #[test]
-    fn publish_endpoint_atomic_holds_guard_for_file_and_os_keyring_but_not_env_or_revoked() {
+    fn resume_and_publish_endpoint_atomic_hold_guard_for_file_and_os_keyring_but_not_env_or_revoked()
+     {
         let dir = std::env::temp_dir().join(format!("mnem-endpoint-publish-{}", Uuid::new_v4()));
         ensure_private_dir(&dir).unwrap();
         let paths =
@@ -280,6 +307,38 @@ mod tests {
             credential_generation: generation,
             credential_revoked: revoked,
         };
+
+        let resume = make(CredentialBackendKind::ProtectedSecretFile, 1, false);
+        let staged = || {
+            fs::read_dir(&paths.runtime_dir).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".endpoint.json.tmp-")
+            })
+        };
+        for (ms, cancelled, bound) in [
+            (15_000, false, true),
+            (15_001, false, true),
+            (14_999, true, true),
+            (14_999, false, false),
+        ] {
+            let mut checked = false;
+            assert!(
+                publish_resume_endpoint(&paths, &resume, || {
+                    assert!(staged());
+                    checked = true;
+                    ms < 15_000 && !cancelled && bound
+                })
+                .is_err()
+            );
+            assert!(checked && !staged() && !paths.endpoint_file.exists());
+        }
+        let guard = publish_resume_endpoint(&paths, &resume, || true).unwrap();
+        assert!(publication_is_live(&paths, &resume));
+        drop(guard);
+        assert!(publish_resume_endpoint(&paths, &resume, || true).is_err());
 
         for (gen_no, backend) in [
             (1, CredentialBackendKind::ProtectedSecretFile),
