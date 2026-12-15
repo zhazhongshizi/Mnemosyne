@@ -23,6 +23,7 @@ use mnemosyne_protocol::{CONTROL_PROTOCOL_VERSION, ControlAckResponse};
 use serde::Serialize;
 use uuid::Uuid;
 
+mod daily;
 mod identity_cli;
 mod overview;
 mod targeted;
@@ -274,6 +275,9 @@ async fn wait_for_shutdown(
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = daily::dispatch() {
+        return code;
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) if err.use_stderr() && overview::requested() => {
