@@ -1,11 +1,19 @@
 name: Native validation and audit
-on: [push, pull_request, workflow_dispatch]
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: native-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   probe:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +87,7 @@ jobs:
       - run: cargo run --release --locked -p mnemosyne-storage --example phase1a_bench
 
   audit:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
