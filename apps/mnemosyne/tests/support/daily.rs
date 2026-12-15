@@ -289,13 +289,24 @@ fn roundtrip(client: &str) {
             "{results:?}"
         );
         for item in &results {
-            assert!(
-                matches!(
-                    item["binding"].as_str(),
-                    Some("existing" | "created" | "conflict")
-                ) || item["reasons"] == json!(["profile_invalid"]),
-                "{item}"
-            );
+            assert_eq!(item["action"], "remember");
+            match (item["result"].as_str(), item["binding"].as_str()) {
+                (Some("observed"), Some("created" | "existing")) => {
+                    assert_eq!(item["client"], client);
+                    assert_eq!(item["reasons"], json!([]));
+                }
+                (Some("attention"), Some("conflict")) => {
+                    assert_eq!(item["reasons"], json!(["binding_changed"]))
+                }
+                // E.2 can reject a simultaneous management read with HTTP 409
+                // before either caller reaches the no-replace file operation.
+                (Some("unavailable"), Some("unknown")) => assert!(
+                    item["reasons"] == json!(["conflict"])
+                        || item["reasons"] == json!(["profile_invalid"]),
+                    "{item}"
+                ),
+                _ => panic!("unexpected concurrent remember result: {item}"),
+            }
         }
         results
             .into_iter()
