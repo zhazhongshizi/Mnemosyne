@@ -359,6 +359,7 @@ mod tests {
     fn resume_diagnostic_sync_never_returns_a_guard_on_failure() {
         let root = std::env::temp_dir().join(format!("mnem-resume-lock-{}", Uuid::new_v4()));
         ensure_private_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
         let path = root.join("daemon.lock");
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
