@@ -47,7 +47,9 @@ struct OverviewHopParams {
     workspace_proof: String,
 }
 
+use mnemosyne_platform::endpoint::PublicationPin;
 pub(super) struct OverviewTarget {
+    pin: Option<PublicationPin>,
     pub(super) raw_data_dir: PathBuf,
     pub(super) raw_runtime_base: PathBuf,
     pub(super) raw_workspace_root: PathBuf,
@@ -293,6 +295,7 @@ impl OverviewControl {
 
         let control = Self {
             inner: Arc::new(OverviewTarget {
+                pin: None,
                 raw_data_dir: data_dir.to_path_buf(),
                 raw_runtime_base: runtime_base.to_path_buf(),
                 raw_workspace_root: workspace_root.to_path_buf(),
@@ -404,6 +407,71 @@ impl OverviewControl {
     }
 
     /// Local comparison only. Never include these identities in an operator report.
+    pub fn bind_publication(&mut self, pin: PublicationPin) -> Result<(), OverviewFatalReason> {
+        let target = Arc::get_mut(&mut self.inner).ok_or(OverviewFatalReason::TargetChanged)?;
+        if target.pin.is_some() {
+            return Err(OverviewFatalReason::TargetChanged);
+        }
+        target.pin = Some(pin);
+        self.verify_unchanged()
+    }
+
+    /// Only a normal agent can supply this proof. The prepared gate rejects all MCP.
+    pub async fn confirm_active_reader(
+        &self,
+        selector: Uuid,
+        deadline: Instant,
+        slot_matches: impl Fn() -> bool,
+    ) -> Result<(), OverviewFatalReason> {
+        let t = &self.inner;
+        let bad = OverviewFatalReason::InvalidResponse;
+        if t.pin.is_none() || t.backend != OverviewBackend::File {
+            return Err(bad);
+        }
+        self.verify_unchanged_before(deadline).await?;
+        if !slot_matches() {
+            return Err(OverviewFatalReason::TargetChanged);
+        }
+        let id = mnemosyne_protocol::identity::CredentialId(selector);
+        let token = CredentialManager::for_agent(&t.paths, CredentialPolicy::ProtectedFileOnly, id)
+            .load_agent(id)
+            .map_err(|_| OverviewFatalReason::CredentialUnavailable)?;
+        self.verify_unchanged_before(deadline).await?;
+        if !slot_matches() {
+            return Err(OverviewFatalReason::TargetChanged);
+        }
+        let nonce = Uuid::new_v4();
+        let body = serde_json::json!({"id":nonce,"jsonrpc":"2.0","method":"tools/call","params":{"name":"daemon_health","arguments":{}}});
+        let rem = remaining_budget(deadline)?;
+        let reply = tokio::time::timeout_at(
+            deadline,
+            send_bound_loopback_http_once(
+                LoopbackRequest {
+                    addr: t.original.http_addr,
+                    method: Method::POST,
+                    path: DEFAULT_MCP_PATH,
+                    token: &token,
+                    mcp_protocol_version: Some("2025-11-25"),
+                    body: Some(Bytes::from(body.to_string())),
+                    connect_timeout: rem.min(MAX_CONNECT_TIMEOUT),
+                    request_timeout: rem,
+                },
+                Some(t.original.instance_id),
+            ),
+        )
+        .await
+        .map_err(|_| OverviewFatalReason::Timeout)?
+        .map_err(|_| bad)?;
+        self.verify_unchanged_before(deadline).await?;
+        if !slot_matches()
+            || reply.status != 200
+            || !active_reply(&reply.body, nonce, t.original.instance_id)
+        {
+            return Err(bad);
+        }
+        Ok(())
+    }
+
     pub fn pinned_objects(&self) -> [&str; 5] {
         let [data, base, runtime, lock] = self.inner.keys.each_ref().map(String::as_str);
         [data, base, runtime, lock, self.workspace_object_key()]
@@ -553,6 +621,7 @@ impl OverviewControl {
             Err(_) => return Err(OverviewFatalReason::Timeout),
         };
 
+        self.verify_unchanged_before(deadline).await?;
         if hop1.status != 200 {
             return Err(map_error_status(&hop1, false));
         }
@@ -607,6 +676,7 @@ impl OverviewControl {
             Err(_) => return Err(OverviewFatalReason::Timeout),
         };
 
+        self.verify_unchanged_before(deadline).await?;
         if hop2.status != 200 {
             return Err(map_error_status(&hop2, true));
         }
@@ -637,6 +707,58 @@ impl OverviewControl {
     }
 }
 
+fn active_reply(bytes: &[u8], nonce: Uuid, instance: Uuid) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Response {
+        jsonrpc: String,
+        id: String,
+        result: Tool,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Tool {
+        content: [Text; 1],
+        #[serde(default, rename = "isError")]
+        error: bool,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Text {
+        r#type: String,
+        text: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Health {
+        instance_id: String,
+        control_protocol_version: String,
+    }
+    if bytes.len() > 4096 || bytes.first() != Some(&b'{') {
+        return false;
+    }
+    // Serde also accepts positional arrays for structs. Require JSON objects
+    // and retain the typed pass to reject duplicate and unknown fields.
+    if !serde_json::from_slice::<serde_json::Value>(bytes)
+        .is_ok_and(|v| v["result"]["content"][0].is_object())
+    {
+        return false;
+    }
+    let Ok(r) = serde_json::from_slice::<Response>(bytes) else {
+        return false;
+    };
+    let item = &r.result.content[0];
+    r.jsonrpc == "2.0"
+        && r.id == nonce.to_string()
+        && !r.result.error
+        && item.r#type == "text"
+        && item.text.starts_with('{')
+        && serde_json::from_str::<Health>(&item.text).is_ok_and(|h| {
+            h.instance_id == instance.to_string()
+                && h.control_protocol_version == CONTROL_PROTOCOL_VERSION
+        })
+}
+
 pub(super) fn verify_target_unchanged(target: &OverviewTarget) -> Result<(), OverviewFatalReason> {
     if std::env::var_os(ENV_AUTH_TOKEN_VAR).is_some() {
         return Err(OverviewFatalReason::EnvironmentOverride);
@@ -657,6 +779,13 @@ pub(super) fn verify_target_unchanged(target: &OverviewTarget) -> Result<(), Ove
     let ws = verify_local_workspace_dir(&target.raw_workspace_root)
         .map_err(|_| OverviewFatalReason::TargetChanged)?;
     if ws.path != target.workspace_canonical_path || ws.object_key != target.workspace_object_key {
+        return Err(OverviewFatalReason::TargetChanged);
+    }
+    if target
+        .pin
+        .as_ref()
+        .is_some_and(|pin| !pin.matches(&target.paths, &target.original))
+    {
         return Err(OverviewFatalReason::TargetChanged);
     }
     verify_live_publication(&target.paths, &target.keys, &target.original)
@@ -889,6 +1018,152 @@ mod tests {
                 OverviewPermitState::NotApplicable,
             )),
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_rejects_identical_republication() {
+        let f = TransportFixture::new(OverviewBackend::File).await;
+        let mut ctrl = OverviewControl::open(
+            &f.data,
+            &f.runtime,
+            &f.workspace,
+            f.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        ctrl.bind_publication(PublicationPin::capture(&f.paths, &f.endpoint).unwrap())
+            .unwrap();
+        let _new = publish_endpoint_atomic(&f.paths, &f.endpoint)
+            .unwrap()
+            .unwrap();
+        assert!(publication_is_live(&f.paths, &f.endpoint));
+        assert!(ctrl.verify_unchanged().is_err());
+    }
+
+    #[test]
+    fn reconcile_health_is_bound_to_request_and_agent_shape() {
+        let id = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let health = serde_json::json!({"instance_id":b,"control_protocol_version":CONTROL_PROTOCOL_VERSION});
+        let mut r = serde_json::json!({"id":id,"jsonrpc":"2.0","result":{"content":[{"type":"text","text":health.to_string()}]}});
+        let ok = |r: &serde_json::Value| active_reply(r.to_string().as_bytes(), id, b);
+        assert!(ok(&r));
+        let mut array = r.clone();
+        array["result"]["content"][0] = serde_json::json!(["text", health.to_string()]);
+        assert!(!ok(&array));
+        assert!(!active_reply(r.to_string().as_bytes(), id, Uuid::new_v4()));
+        assert!(!active_reply(r.to_string().as_bytes(), Uuid::new_v4(), b));
+        r["result"]["isError"] = true.into();
+        assert!(!ok(&r));
+        r["result"]["isError"] = false.into();
+        r["result"]["content"][0]["text"]=serde_json::json!({"instance_id":b,"control_protocol_version":CONTROL_PROTOCOL_VERSION,"storage":{}}).to_string().into();
+        assert!(!ok(&r));
+    }
+
+    #[tokio::test]
+    async fn reconcile_health_and_commit_boundaries_reject_republication() {
+        for boundary in ["before_load", "timeout", "after_health", "between_steps"] {
+            let f = TransportFixture::new(OverviewBackend::File).await;
+            let mut ctrl = OverviewControl::open(
+                &f.data,
+                &f.runtime,
+                &f.workspace,
+                f.instance,
+                OverviewBackend::File,
+            )
+            .unwrap();
+            ctrl.bind_publication(PublicationPin::capture(&f.paths, &f.endpoint).unwrap())
+                .unwrap();
+            let token = SecretToken::generate_agent().unwrap();
+            let id = mnemosyne_platform::credentials::agent_credential_id(&token.agent_verifier());
+            let replace = || {
+                publish_endpoint_atomic(&f.paths, &f.endpoint)
+                    .unwrap()
+                    .unwrap()
+            };
+            let end = Instant::now() + Duration::from_secs(3);
+            if boundary == "before_load" {
+                let _new = replace();
+                // No agent slot exists. Target drift must win before loading it.
+                assert_eq!(
+                    ctrl.confirm_active_reader(id.0, end, || true).await,
+                    Err(OverviewFatalReason::TargetChanged)
+                );
+                continue;
+            }
+            CredentialManager::for_agent(&f.paths, CredentialPolicy::ProtectedFileOnly, id)
+                .store_agent(&token)
+                .unwrap();
+            let server = async {
+                let (mut sock, _) = f.listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                let body: serde_json::Value =
+                    serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["params"]["name"], "daemon_health");
+                if boundary == "timeout" {
+                    return Some(sock);
+                }
+                let health = serde_json::json!({"instance_id":f.instance,"control_protocol_version":CONTROL_PROTOCOL_VERSION});
+                let reply = serde_json::json!({"id":body["id"],"jsonrpc":"2.0","result":{"content":[{"type":"text","text":health.to_string()}]}});
+                write_http_reply(sock, 200, "", reply.to_string().as_bytes()).await;
+                None
+            };
+            let client = ctrl.confirm_active_reader(id.0, end, || true);
+            let (_held, result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(server, client)
+            })
+            .await
+            .unwrap();
+            if boundary == "timeout" {
+                assert!(result.is_err());
+                continue;
+            }
+            result.unwrap();
+            if boundary == "between_steps" {
+                ctrl.verify_unchanged().unwrap();
+            }
+            let _new = replace();
+            assert_eq!(
+                ctrl.verify_unchanged(),
+                Err(OverviewFatalReason::TargetChanged)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_same_bytes_between_hops_stops_dispatch() {
+        let mut f = TransportFixture::new(OverviewBackend::File).await;
+        let mut ctrl = OverviewControl::open(
+            &f.data,
+            &f.runtime,
+            &f.workspace,
+            f.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        ctrl.bind_publication(PublicationPin::capture(&f.paths, &f.endpoint).unwrap())
+            .unwrap();
+        let server = async {
+            let (mut socket, _) = f.listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            f.publication = publish_endpoint_atomic(&f.paths, &f.endpoint).unwrap();
+            write_http_reply(socket, 200, "", &status_payload(&f.endpoint, true)).await;
+        };
+        let client = ctrl.overview(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "a".repeat(64),
+            Instant::now() + Duration::from_secs(4),
+        );
+        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(OverviewFatalReason::TargetChanged));
+        assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

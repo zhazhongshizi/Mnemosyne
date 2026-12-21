@@ -7,6 +7,8 @@ use mnemosyne_platform::{
     lock::ResumeLock,
 };
 use std::io::{IsTerminal, Read};
+#[path = "reconcile.rs"]
+pub(in crate::daily) mod reconcile;
 type R<T> = Result<T, &'static str>;
 const BAD: &str = "binding_changed";
 const FAIL: &str = "unavailable";
@@ -302,12 +304,17 @@ impl Site {
         Ok(key)
     }
     async fn observe(&self, s: &Store, p: &Pending, end: Instant) -> R<OverviewControl> {
+        let pin = mnemosyne_platform::endpoint::PublicationPin::capture(
+            &self.paths,
+            &read_endpoint_checked(&self.paths).map_err(|_| BAD)?,
+        )
+        .ok_or(BAD)?;
         let auth = self.published(s, p)?;
         self.git(end).await?;
         let mut query = self.t.target.clone();
         query.expected_instance = p.candidate;
         let x = &self.t.pins;
-        let ctrl = OverviewControl::open_binding_before(
+        let mut ctrl = OverviewControl::open_binding_before(
             &query,
             Some([
                 &x.data,
@@ -320,13 +327,14 @@ impl Site {
         )
         .await
         .map_err(|_| FAIL)?;
+        ctrl.bind_publication(pin).map_err(|_| BAD)?;
         require(auth == self.published(s, p)?)?;
         let server = overview::observe_server(&query, &ctrl, end)
             .await
             .map_err(|_| FAIL)?;
         let report = OverviewCliReport::from_observations(server, Some(self.delivery()?.0.local))
             .map_err(|_| FAIL)?;
-        qualify(report, Some(self.t.client), "existing").map_err(|_| FAIL)?;
+        qualify(report, Some(self.t.client), "existing").map_err(|_| "reader_not_ready")?;
         ctrl.verify_unchanged().map_err(|_| BAD)?;
         require(auth == self.published(s, p)?)?;
         live(end)?;
@@ -466,6 +474,8 @@ fn open_offline(armed: bool) -> R<(Store, Site, ResumeLock)> {
             BAD
         }
     })?;
+    // A competing reconciler may have retired this attempt before we took the locks.
+    s.verify_resume().map_err(|_| BAD)?;
     Ok((s, site, lock))
 }
 async fn child(entry: Instant) -> R<()> {
@@ -681,22 +691,44 @@ async fn parent(entry: Instant, phase: &mut &'static str, cancelled: &AtomicBool
     require(
         child.try_wait().map_err(|_| FAIL)?.is_none() && site.published(&s, &p)? == auth && valid(),
     )?;
-    s.commit_resume(next(&s, b)?, true, valid)
-        .map_err(|_| FAIL)?;
-    require(Pending::parse(&s)? == p && site.published(&s, &p)? == auth && valid())?;
+    complete(&mut s, &site, &p, valid, phase)?;
+    Ok(())
+}
+fn complete(
+    s: &mut Store,
+    site: &Site,
+    p: &Pending,
+    valid: impl Fn() -> bool,
+    phase: &mut &'static str,
+) -> R<()> {
+    let verify = |s: &Store| -> R<()> {
+        require(Pending::parse(s)? == *p && site.published(s, p).is_ok() && valid())
+    };
+    let classify = |e| {
+        if e == Failure::PublishUnknown {
+            "outcome_unknown"
+        } else {
+            FAIL
+        }
+    };
+    verify(s)?;
+    if profile(s)?.target.expected_instance == p.previous {
+        s.commit_resume(next(s, p.candidate)?, true, &valid)
+            .map_err(classify)?;
+    }
     *phase = "cleanup_unknown";
-    for _ in 0..2 {
-        require(Pending::parse(&s)? == p && site.published(&s, &p)? == auth)?;
-        s.finish_resume_step(valid).map_err(|_| FAIL)?;
+    for _ in 0..if s.handoff_bytes().is_some() { 2 } else { 1 } {
+        verify(s)?;
+        require(profile(s)?.target.expected_instance == p.candidate)?;
+        s.finish_resume_step(&valid).map_err(classify)?;
     }
     require(
         s.pending().is_none()
             && s.handoff_bytes().is_none()
-            && profile(&s)?.target.expected_instance == b
-            && site.published(&s, &p)? == auth
+            && profile(s)?.target.expected_instance == p.candidate
+            && site.published(s, p).is_ok()
             && valid(),
-    )?;
-    Ok(())
+    )
 }
 fn finish(reason: &str, json: bool) -> ExitCode {
     let (code, result, binding, next) = match reason {

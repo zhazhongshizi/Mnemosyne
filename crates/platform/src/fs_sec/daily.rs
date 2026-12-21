@@ -613,21 +613,33 @@ impl Store {
         win_acl::private_temp_file_options(&mut opts);
         let mut file = opts.open(&tmp).map_err(|_| Invalid)?;
         #[cfg(windows)]
-        win_acl::apply_user_only_file_dacl(&file, &tmp).map_err(|_| Invalid)?;
-        verify_open_object(&tmp, &file, false, true).map_err(|_| Invalid)?;
-        let id = handle_key(&file)?;
-        if key(&tmp, false)? != id {
-            return Err(Invalid);
+        win_acl::apply_user_only_file_dacl(&file, &tmp).map_err(|_| PublishUnknown)?;
+        verify_open_object(&tmp, &file, false, true).map_err(|_| PublishUnknown)?;
+        let id = handle_key(&file).map_err(|_| PublishUnknown)?;
+        if key(&tmp, false).as_ref() != Ok(&id) {
+            return Err(PublishUnknown);
         }
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| Invalid)?;
+        let written = check()
+            && file.write_all(&bytes).is_ok()
+            && check()
+            && file.sync_all().is_ok()
+            && check();
         drop(file);
         let pending = Record { id, bytes };
-
-        self.audit_resume(Some(&tmp))?;
-        if read(&tmp)? != pending || !check() {
-            return Err(Invalid);
+        if !written
+            || self.audit_resume(Some(&tmp)).is_err()
+            || read(&tmp).as_ref() != Ok(&pending)
+            || !check()
+        {
+            // Never unlink a replacement or a second link, even on cancellation.
+            if self.audit_resume(Some(&tmp)).is_ok()
+                && inspect_private_single_link_key(&tmp).as_ref() == Ok(&pending.id)
+                && fs::remove_file(&tmp).is_ok()
+                && self.verify_resume().is_ok()
+            {
+                return Err(Invalid);
+            }
+            return Err(PublishUnknown);
         }
         if switch {
             fs::rename(&tmp, &dest).map_err(|_| PublishUnknown)?;
@@ -645,6 +657,17 @@ impl Store {
         }
         self.verify_resume().map_err(|_| PublishUnknown)
     }
+    /// Keep the original handoff. Caller owns both existing locks.
+    pub fn discard_unpromoted(&mut self, check: impl FnOnce() -> bool) -> Result<()> {
+        self.verify_resume()?;
+        if self.handoff.is_none() || self.pending.is_none() || !check() {
+            return Err(Invalid);
+        }
+        fs::remove_file(self.dir.join(PENDING)).map_err(|_| PublishUnknown)?;
+        self.pending = None;
+        self.verify_resume().map_err(|_| PublishUnknown)
+    }
+
     pub fn finish_resume_step(&mut self, check: impl FnOnce() -> bool) -> Result<()> {
         self.verify_resume()?;
         if self.pending.is_none() || !check() {
@@ -1389,6 +1412,125 @@ mod tests {
             key
         );
         assert_eq!(fs::read(&paths.secret_file).unwrap(), b"synthetic");
+    }
+    #[test]
+    fn reconcile_cancel_only_removes_its_own_temp() {
+        // Entry, create, write, sync, final pre-replace check.
+        for (stop, tamper) in [(2, 0), (3, 0), (4, 0), (5, 0), (5, 1), (5, 2)] {
+            let f = Fixture::new();
+            let mut s = f.open();
+            s.prepare(end()).unwrap();
+            s.publish(b"A".to_vec(), end(), |_| true).unwrap();
+            s.publish_handoff(b"H".to_vec(), end(), |_| true).unwrap();
+            s.commit_resume(b"P".to_vec(), false, || true).unwrap();
+            let dir = s.dir.clone();
+            let calls = std::cell::Cell::new(0);
+            let result = s.commit_resume(b"B".to_vec(), true, || {
+                calls.set(calls.get() + 1);
+                if calls.get() != stop {
+                    return true;
+                }
+                if tamper != 0 {
+                    let tmp = fs::read_dir(&dir)
+                        .unwrap()
+                        .flatten()
+                        .find(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+                        .unwrap()
+                        .path();
+                    if tamper == 1 {
+                        fs::hard_link(tmp, dir.join("extra")).unwrap();
+                    } else {
+                        fs::rename(&tmp, dir.join("extra")).unwrap();
+                        fs::write(tmp, b"replacement").unwrap();
+                    }
+                }
+                false
+            });
+            assert_eq!(calls.get(), stop);
+            if tamper != 0 {
+                assert_eq!(result, Err(PublishUnknown));
+                assert!(s.verify_resume().is_err());
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
+            } else {
+                assert_eq!(result, Err(Invalid));
+                s.verify_resume().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn reconcile_republication_stops_each_remaining_commit() {
+        use crate::endpoint::{PublicationPin, publish_endpoint_atomic};
+        use mnemosyne_protocol::{
+            CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH,
+            DEFAULT_MCP_PATH, ENDPOINT_SCHEMA_VERSION, EndpointMetadata,
+        };
+        for done in 0..=2 {
+            let f = Fixture::new();
+            let paths = crate::resolve_and_prepare_paths(
+                Some(&f.0.join("data")),
+                Some(&f.0.join("runtime")),
+            )
+            .unwrap();
+            let ep = EndpointMetadata {
+                schema_version: ENDPOINT_SCHEMA_VERSION,
+                control_protocol_version: CONTROL_PROTOCOL_VERSION.into(),
+                instance_id: Uuid::new_v4(),
+                data_dir_id: paths.data_dir_id.clone(),
+                pid: std::process::id(),
+                http_addr: "127.0.0.1:43111".parse().unwrap(),
+                mcp_path: DEFAULT_MCP_PATH.into(),
+                control_path: DEFAULT_CONTROL_PATH.into(),
+                started_at_unix_ms: 1,
+                credential_backend: CredentialBackendKind::ProtectedSecretFile,
+                credential_generation: 1,
+                credential_revoked: false,
+            };
+            let publish = || publish_endpoint_atomic(&paths, &ep).unwrap().unwrap();
+            let _first = publish();
+            let pin = PublicationPin::capture(&paths, &ep).unwrap();
+            let valid = || pin.matches(&paths, &ep);
+            let mut s = f.open();
+            s.prepare(end()).unwrap();
+            s.publish(b"A".to_vec(), end(), |_| true).unwrap();
+            s.publish_handoff(b"H".to_vec(), end(), |_| true).unwrap();
+            s.commit_resume(b"P".to_vec(), false, || true).unwrap();
+            let mut original = f.open();
+            assert!(original.load_resume().unwrap());
+            if done > 0 {
+                s.commit_resume(b"B".to_vec(), true, valid).unwrap();
+            }
+            if done > 1 {
+                s.finish_resume_step(valid).unwrap();
+            }
+            let _new = publish();
+            assert!(crate::endpoint::publication_is_live(&paths, &ep));
+            let result = if done == 0 {
+                s.commit_resume(b"B".to_vec(), true, valid)
+            } else {
+                s.finish_resume_step(valid)
+            };
+            assert_eq!(result, Err(Invalid));
+            s.verify_resume().unwrap();
+            assert_eq!(original.verify_resume().is_ok(), done == 0);
+            assert!(s.pending().is_some());
+            assert_eq!(s.handoff_bytes().is_some(), done < 2);
+        }
+    }
+    #[test]
+    fn reconcile_retires_snapshot_already_read_by_child() {
+        let f = Fixture::new();
+        let mut s = f.open();
+        s.prepare(end()).unwrap();
+        s.publish(b"A".to_vec(), end(), |_| true).unwrap();
+        s.publish_handoff(b"H".to_vec(), end(), |_| true).unwrap();
+        s.commit_resume(b"P".to_vec(), false, || true).unwrap();
+        let mut child = f.open();
+        assert!(child.load_resume().unwrap());
+        s.discard_unpromoted(|| true).unwrap();
+        assert!(child.verify_resume().is_err());
+        s.commit_resume(b"next".to_vec(), false, || true).unwrap();
+        assert!(child.verify_resume().is_err());
+        s.verify_resume().unwrap();
     }
     #[test]
     fn resume_publication_preserves_each_unconfirmed_boundary() {

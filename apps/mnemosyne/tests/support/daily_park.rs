@@ -262,6 +262,19 @@ fn daily_resume_preserves_blocked_and_pending_scenes() {
 // PREPARED for observation, then discard either the request or the final reply.
 #[test]
 fn daily_resume_pipe_loss_never_finishes_the_profile() {
+    pipe_cases(&["prepared", "lost"]);
+}
+const RECONCILE: &[&str] = &["--json", "daily", "reconcile", "--confirm"];
+#[test]
+fn daily_reconcile_prefixes_and_competing_owners() {
+    pipe_cases(&["switched", "last", "race", "offline", "stale", "revoked"]);
+}
+#[test]
+#[ignore = "Windows synthetic Node 24 acceptance"]
+fn daily_reconcile_content() {
+    pipe_cases(&["online-content", "offline-content"]);
+}
+fn pipe_cases(cases: &[&str]) {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     fn digest(bytes: &[u8]) -> String {
@@ -300,8 +313,27 @@ fn daily_resume_pipe_loss_never_finishes_the_profile() {
         writer.write_all(bytes.as_bytes()).unwrap();
         writer.flush().unwrap();
     }
-    for activate in [false, true] {
-        let mut h = SyntheticParkHarness::new("codex");
+    for &case in cases {
+        let activate = case != "prepared";
+        let content = case.ends_with("content");
+        let client = if case.starts_with("offline") {
+            "antigravity"
+        } else {
+            "codex"
+        };
+        let mut expected = Value::Null;
+        let mut h = SyntheticParkHarness::build(client, content.then_some(&mut expected));
+        let auth = h.runtime_instance_dir().join("auth.token");
+        let old = fs::read(&auth).unwrap();
+        let ws = dir_snapshot(&h.w);
+        let slots = dir_snapshot(&h.d.join("agent-credentials"));
+        let driver = |h: &SyntheticParkHarness, mode: &str, audit: Value| {
+            e3b_driver(
+                &h.home,
+                &h.w,
+                json!({"mode":mode,"audit":audit,"exe":bin_path(),"d":h.d,"r":h.r,"p":h.project_id,"w":h.w,"client":client,"expected":expected,"dir":h.f,"rt":h.runtime_instance_dir(),"reader":h.principal_id,"credential":h.credential_id,"ws":h.workspace_id,"instance":h.instance}),
+            )
+        };
         invoke_park_json(&h.home, PARK, None, 0);
         h.stop_cleanly_for_teardown();
         let mut cmd = Command::new(bin_path());
@@ -364,12 +396,79 @@ fn daily_resume_pipe_loss_never_finishes_the_profile() {
         let scene = dir_snapshot(&h.f);
         let pk = key(&pending);
         let hash = digest(data.as_bytes());
+        let audit = if content {
+            driver(&h, "audit", Value::Null)
+        } else {
+            Value::Null
+        };
+        let reconcile = |code| invoke_park_json(&h.home, RECONCILE, None, code);
+        let finish = || {
+            assert!(
+                ws == dir_snapshot(&h.w) && slots == dir_snapshot(&h.d.join("agent-credentials"))
+            );
+            let ep: EndpointMetadata = serde_json::from_slice(
+                &fs::read(h.runtime_instance_dir().join("endpoint.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status_with(&ep, &old), 401);
+            assert_eq!(reconcile(0)["reason"], "no_pending");
+            assert_eq!(driver(&h, "read", audit.clone())["cleanup"], true);
+        };
+        if case == "offline" {
+            let held = h.home.join("held-handoff");
+            fs::rename(&h.handoff, &held).unwrap();
+            assert_eq!(reconcile(1)["reason"], "record_invalid");
+            fs::rename(&held, &h.handoff).unwrap();
+            fs::rename(&pending, &held).unwrap();
+            write_private_file_atomic(&pending, b"{}").unwrap();
+            assert_eq!(reconcile(1)["reason"], "record_invalid");
+            fs::remove_file(&pending).unwrap();
+            fs::rename(&held, &pending).unwrap();
+            assert!(scene == dir_snapshot(&h.f));
+        }
+        if case.starts_with("offline") {
+            assert_eq!(reconcile(0)["result"], "parked");
+            assert_eq!(
+                key(&h.handoff),
+                scene.iter().find(|x| x.0 == h.handoff).unwrap().1
+            );
+            assert_eq!(
+                key(&h.profile),
+                scene.iter().find(|x| x.0 == h.profile).unwrap().1
+            );
+            assert_eq!(fs::read(&h.handoff).unwrap(), raw);
+            assert_eq!(reconcile(0)["reason"], "no_pending");
+            if !content {
+                write_private_file_atomic(
+                    &pending,
+                    data.replace(&attempt.to_string(), &Uuid::new_v4().to_string())
+                        .as_bytes(),
+                )
+                .unwrap();
+            }
+        }
         send(
             &mut writer,
             format!(
                 "{{\"Arm\":{{\"b\":\"{b}\",\"challenge\":\"{challenge}\",\"attempt\":\"{attempt}\",\"key\":\"{pk}\",\"hash\":\"{hash}\",\"millis\":14500}}}}"
             ),
         );
+        if case.starts_with("offline") {
+            drop(writer);
+            drop(reader);
+            assert!(await_daemon_exit(&mut child).is_some());
+            if !content {
+                assert_eq!(reconcile(0)["result"], "parked");
+            }
+            invoke_park_json(&h.home, PARKED, None, 0);
+            invoke_park_json(&h.home, RESUME, None, 0);
+            if content {
+                finish()
+            } else {
+                invoke_park_json(&h.home, PARK, None, 0);
+            }
+            continue;
+        }
         let (reader, prepared) = receive(reader);
         assert_eq!(prepared, json!({"Prepared":{"b":b,"attempt":attempt}}));
         let status = invoke_park_json(&h.home, &["--json", "daily", "status"], None, 3);
@@ -378,6 +477,10 @@ fn daily_resume_pipe_loss_never_finishes_the_profile() {
             invoke_park_json(&h.home, RESUME, None, 3)["reason"],
             "pending"
         );
+        if !activate {
+            assert_eq!(reconcile(1)["reason"], "activation_unverified");
+            assert!(scene == dir_snapshot(&h.f));
+        }
         if activate {
             let lock = open_configuration_lock(&h.d).unwrap();
             lock.try_lock().unwrap();
@@ -403,11 +506,79 @@ fn daily_resume_pipe_loss_never_finishes_the_profile() {
                 assert!(std::time::Instant::now() < end);
                 thread::sleep(Duration::from_millis(100));
             }
+            assert_eq!(reconcile(3)["reason"], "busy");
+
+            if matches!(case, "switched" | "last") {
+                write_private_file_atomic(&h.profile, next.as_bytes()).unwrap();
+            }
+            if case == "last" {
+                fs::remove_file(&h.handoff).unwrap();
+            }
+            let before = key(&h.profile);
             drop(lock);
+            if case == "revoked" {
+                let slot =
+                    h.d.join("agent-credentials")
+                        .join(format!("{}.token", h.credential_id));
+                let saved = fs::read(&slot).unwrap();
+                let held = h.home.join("held-slot");
+                fs::rename(&slot, &held).unwrap();
+                write_private_file_atomic(&slot, &saved).unwrap();
+                assert_ne!(reconcile(-1)["result"], "running");
+                assert!(scene == dir_snapshot(&h.f));
+                fs::remove_file(&slot).unwrap();
+                fs::rename(&held, &slot).unwrap();
+                fs::write(&slot, b"0".repeat(saved.len())).unwrap();
+                assert_eq!(reconcile(1)["reason"], "activation_unverified");
+                assert!(scene == dir_snapshot(&h.f));
+                fs::write(&slot, saved).unwrap();
+                let extra = h.admin_run(&["identity", "create-project", "another"])["project_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                h.admin_run(&["identity", "grant", &h.principal_id, &extra, "read"]);
+                assert_eq!(reconcile(3)["reason"], "reader_not_ready");
+                assert!(scene == dir_snapshot(&h.f));
+                h.admin_run(&["identity", "remove-grant", &h.principal_id, &extra]);
+                h.admin_run(&["identity", "remove-grant", &h.principal_id, &h.project_id]);
+                assert_eq!(reconcile(3)["reason"], "reader_not_ready");
+                assert!(scene == dir_snapshot(&h.f));
+            } else if !matches!(case, "lost" | "stale") {
+                if case == "race" {
+                    let start = std::sync::Barrier::new(2);
+                    let run = || {
+                        start.wait();
+                        reconcile(-1)
+                    };
+                    let (x, y) = thread::scope(|s| {
+                        let a = s.spawn(run);
+                        (run(), a.join().unwrap())
+                    });
+                    assert_eq!(
+                        [x, y].iter().filter(|v| v["result"] == "running").count(),
+                        1
+                    );
+                } else {
+                    assert_eq!(reconcile(0)["result"], "running");
+                }
+                if matches!(case, "switched" | "last") {
+                    assert_eq!(before, key(&h.profile));
+                }
+                assert_eq!(fs::read_to_string(&h.profile).unwrap(), next);
+                assert!(!pending.exists() && !h.handoff.exists());
+                if content {
+                    finish()
+                } else {
+                    invoke_park_json(&h.home, PARK, None, 0);
+                }
+                assert!(await_daemon_exit(&mut child).is_some());
+                continue;
+            }
             h.admin_run(&["stop", "--expect-instance", b]);
         }
         drop(writer);
         assert!(await_daemon_exit(&mut child).is_some());
+        assert_ne!(reconcile(-1)["result"], "parked");
         assert!(scene == dir_snapshot(&h.f));
         assert!(!h.runtime_instance_dir().join("endpoint.json").exists());
     }
@@ -459,7 +630,13 @@ fn invoke_park_json(
     assert_eq!(v["version"], 1);
     assert_eq!(
         v.as_object().unwrap().len(),
-        if args.contains(&"resume") { 6 } else { 7 },
+        if args.contains(&"reconcile") {
+            5
+        } else if args.contains(&"resume") {
+            6
+        } else {
+            7
+        },
         "fixed keys: {v}"
     );
     assert!(!v.to_string().contains("SENTINEL"));
@@ -531,6 +708,10 @@ struct SyntheticParkHarness {
 
 impl SyntheticParkHarness {
     fn new(client: &str) -> Self {
+        Self::build(client, None)
+    }
+
+    fn build(client: &str, seed: Option<&mut Value>) -> Self {
         #[cfg(windows)]
         let temp = {
             let path = PathBuf::from(env::var_os("USERPROFILE").unwrap())
@@ -610,6 +791,13 @@ impl SyntheticParkHarness {
             ],
             "workspace_id",
         );
+        if let Some(output) = seed {
+            *output = e3b_driver(
+                &home,
+                &w,
+                json!({"seed":true,"exe":bin_path(),"d":d,"r":r,"p":project_id,"w":w,"client":client}),
+            );
+        }
         let principal_id = id(&["identity", "create-agent"], "principal_id");
         let credential_id = id(
             &[
@@ -737,6 +925,37 @@ impl SyntheticParkHarness {
     }
 }
 
+#[test]
+fn daily_reconcile_rejects_overrides_and_orphans() {
+    let mut h = SyntheticParkHarness::new("codex");
+    let run = |args: &[&str], code| invoke_park_json(&h.home, args, None, code);
+    assert_eq!(run(RECONCILE, 0)["reason"], "no_pending");
+    for args in [
+        &["--json", "daily", "reconcile"][..],
+        &["--json", "daily", "reconcile", "--confirm", "--confirm"],
+        &["--json", "daily", "reconcile", "--confirm", "--force"],
+        &[
+            "--json",
+            "--runtime-dir",
+            "SENTINEL",
+            "daily",
+            "reconcile",
+            "--confirm",
+        ],
+    ] {
+        assert_eq!(run(args, 2)["reason"], "invalid_input");
+    }
+    invoke_park_json(&h.home, RECONCILE, Some("SENTINEL"), 2);
+    let tmp = h.f.join(".resume-orphan.tmp");
+    write_private_file_atomic(&tmp, b"SENTINEL").unwrap();
+    assert_eq!(run(RECONCILE, 1)["reason"], "record_invalid");
+    assert_eq!(fs::read(&tmp).unwrap(), b"SENTINEL");
+    fs::remove_file(tmp).unwrap();
+    fs::rename(&h.profile, h.home.join("held-profile")).unwrap();
+    assert_eq!(run(RECONCILE, 1)["reason"], "profile_missing");
+    assert!(!h.profile.exists());
+    h.stop_cleanly_for_teardown();
+}
 #[test]
 fn daily_park_cli_validation_rejects_invalid_and_never_creates_base() {
     let tmp = TempDirGuard::new("park-invalid");
@@ -1670,4 +1889,28 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
         );
         assert!(!h.handoff.exists());
     }
+}
+
+fn e3b_driver(home: &Path, w: &Path, args: Value) -> Value {
+    let mut cmd = Command::new("node");
+    isolate_env(&mut cmd, home);
+    let mut c = cmd
+        .arg("--no-warnings")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/e3b.mjs"
+        ))
+        .current_dir(w)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(args.to_string().as_bytes())
+        .unwrap();
+    let out = c.wait_with_output().unwrap();
+    assert!(out.status.success(), "isolated acceptance driver");
+    serde_json::from_slice(&out.stdout).unwrap()
 }

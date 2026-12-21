@@ -880,6 +880,15 @@ mod tests {
 
     #[tokio::test]
     async fn resume_reader_requires_exact_live_slot_and_one_clean_boot() {
+        check_resume_reader(false).await;
+    }
+
+    #[tokio::test]
+    async fn resume_reader_expires_between_boot_and_activation() {
+        check_resume_reader(true).await;
+    }
+
+    async fn check_resume_reader(expire_at_activation: bool) {
         let dir = IsolatedTempDir::new("resume-reader").unwrap();
         let clock = ControlledClock::new();
         let start = clock.wall();
@@ -1025,6 +1034,24 @@ mod tests {
             admin
         );
         assert_eq!(changes().await.unwrap(), initial_changes + 1);
+        if expire_at_activation {
+            s.verify_resume(reader(), b, None, || true).await.unwrap();
+            let elapsed = Duration::from_secs(60);
+            clock.set(start + elapsed, elapsed);
+            assert!(s.verify_resume(reader(), b, None, || true).await.is_err());
+            let boots: i64 = s
+                .read(|conn| {
+                    conn.query_row("SELECT count(*) FROM daemon_lifecycle_ledger", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(db)
+                })
+                .await
+                .unwrap();
+            assert_eq!(boots, 2);
+            worker.shutdown().await.unwrap();
+            return;
+        }
         assert!(
             s.verify_resume(reader(), a, Some(3), || true)
                 .await
