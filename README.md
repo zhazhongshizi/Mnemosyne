@@ -21,5 +21,5 @@ C 批在 Windows 三款官方客户端的限定合成验收通过：Codex CLI �
 - [Phase 1B 守护进程与安全通信验收报告](docs/phase-1b.md) · [Phase 1A 存储与检索验证报告](docs/phase-1a.md)
 - [Phase 0 验收报告](docs/phase-0.md) · [交叉审查报告](docs/phase-0-review.md) · [Phase 0 收尾报告](docs/phase-0-final.md)
 - [平台与客户端兼容性](docs/compatibility.md)
-- [架构决策记录](docs/adr/README.md) · [威胁模型](docs/security.md) · 许可证：[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)
+- [架构决策记录](docs/adr/README.md) · [威胁模型](docs/security.md) · 许可证：[MIT + NO CLAUDE (MITNC-1.0)](LICENSE)。本版本仅按此协议授权，排除 Anthropic 及协议列明的关联方。此前已发布的版本沿用各自的许可。
 - [架构基线](PLAN.md) · [开发规范](AGENTS.md)

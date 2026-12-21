@@ -10,7 +10,7 @@
 | [004 身份、修订与删除](004-identity.md) | **accepted** | 服务端生成 7 类身份/版本标识、显式工作区与 Git Worktree 映射、带作用域/TTL/内容冲突检测的幂等键、单事务修订 CAS、来源与验证分离、不可信记忆边界、归档/删除/管理级彻底清除及跨项目独立授权 |
 | [005 客户端能力](005-adapters.md) | **accepted** | MCP/Plugin/Hooks/ACP 独立职责、外围适配器严禁入核或直连 DB、实测版本能力矩阵、未验证能力保持 `unknown`、Hook 缺失时降级 Skill/手动 MCP/CLI、程序化调度留待 Phase 4 |
 | [006 通信与凭据安全](006-security.md) | **accepted** | 本地受认证 HTTP + `mnemosyne mcp` `stdio` 薄桥、OS 安全凭据存储与无桌面 Linux `0700`/`0600` 分级安全回退（禁静默明文降级）、WSL2 Interop 跨边界策略 |
-| [007 工程规范与治理](007-release.md) | **accepted** | `MIT OR Apache-2.0` 双许可、Rust Edition 2024 / `1.96.0`、MSRV 实测原则、`cargo-audit` + `cargo-deny` 审计、GitHub Actions 全量 40 位 Commit SHA 锁定 |
+| [007 工程规范与治理](007-release.md) | **accepted** | `MITNC-1.0` 单一许可、Rust Edition 2024 / `1.96.0`、MSRV 实测原则、`cargo-audit` + `cargo-deny` 审计、GitHub Actions 全量 40 位 Commit SHA 锁定 |
 
 Phase 1E 候选：[ADR-008 受限离线封存与恢复](008-offline-recovery.md) 和[ADR-009 项目写入保护与短期许可证](009-project-write-permits.md)，状态均为 **Proposed**。写入许可证已在合成范围合并，见[阶段记录](../phase-1e.md#写入许可证与测试就绪判定)。
 

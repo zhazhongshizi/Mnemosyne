@@ -23,6 +23,11 @@ allow = [
 ]
 exceptions = []
 
+# Workspace crates are unpublished and use the custom root LICENSE.
+# Keep the SPDX allowlist above for published dependencies.
+[licenses.private]
+ignore = true
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
