@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use super::targeted::{target_keys, verify_live_publication};
 use crate::http_client::{
-    LoopbackHttpResponse, LoopbackRequest, UpstreamCallError, send_bound_loopback_http_once,
+    LoopbackHttpResponse, LoopbackRequest, UpstreamCallError, send_checked_loopback_http_once,
 };
 
 pub(super) const MAX_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -416,6 +416,13 @@ impl OverviewControl {
         self.verify_unchanged()
     }
 
+    fn publication_current(&self, deadline: Instant) -> bool {
+        let target = &self.inner;
+        target.pin.as_ref().is_none_or(|pin| {
+            pin.matches(&target.paths, &target.original) && Instant::now() < deadline
+        })
+    }
+
     /// Only a normal agent can supply this proof. The prepared gate rejects all MCP.
     pub async fn confirm_active_reader(
         &self,
@@ -445,7 +452,7 @@ impl OverviewControl {
         let rem = remaining_budget(deadline)?;
         let reply = tokio::time::timeout_at(
             deadline,
-            send_bound_loopback_http_once(
+            send_checked_loopback_http_once(
                 LoopbackRequest {
                     addr: t.original.http_addr,
                     method: Method::POST,
@@ -457,6 +464,8 @@ impl OverviewControl {
                     request_timeout: rem,
                 },
                 Some(t.original.instance_id),
+                None,
+                || slot_matches() && self.publication_current(deadline),
             ),
         )
         .await
@@ -593,6 +602,11 @@ impl OverviewControl {
             Err(_) => return Err(OverviewFatalReason::Timeout),
         };
 
+        // The caller can resume long after the blocking loader's final check.
+        if self.inner.pin.is_some() {
+            self.verify_unchanged()?;
+        }
+
         // Step 2: Hop 1 — `GET /control/v1/status` (bounded by remaining total deadline; 0 retries).
         let rem1 = remaining_budget(deadline)?;
         let status_path = format!("{}/status", self.inner.original.control_path);
@@ -601,7 +615,7 @@ impl OverviewControl {
             .connects
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let hop1_call = send_bound_loopback_http_once(
+        let hop1_call = send_checked_loopback_http_once(
             LoopbackRequest {
                 addr: self.inner.original.http_addr,
                 method: Method::GET,
@@ -613,6 +627,8 @@ impl OverviewControl {
                 request_timeout: rem1,
             },
             Some(self.inner.original.instance_id),
+            None,
+            || self.publication_current(deadline),
         );
 
         let hop1 = match tokio::time::timeout_at(deadline, hop1_call).await {
@@ -656,7 +672,7 @@ impl OverviewControl {
             .connects
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let hop2_call = send_bound_loopback_http_once(
+        let hop2_call = send_checked_loopback_http_once(
             LoopbackRequest {
                 addr: self.inner.original.http_addr,
                 method: Method::POST,
@@ -668,6 +684,8 @@ impl OverviewControl {
                 request_timeout: rem2,
             },
             Some(self.inner.original.instance_id),
+            None,
+            || self.publication_current(deadline),
         );
 
         let hop2 = match tokio::time::timeout_at(deadline, hop2_call).await {
@@ -1062,7 +1080,13 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_health_and_commit_boundaries_reject_republication() {
-        for boundary in ["before_load", "timeout", "after_health", "between_steps"] {
+        for boundary in [
+            "before_load",
+            "slot_before_send",
+            "timeout",
+            "after_health",
+            "between_steps",
+        ] {
             let f = TransportFixture::new(OverviewBackend::File).await;
             let mut ctrl = OverviewControl::open(
                 &f.data,
@@ -1094,6 +1118,25 @@ mod tests {
             CredentialManager::for_agent(&f.paths, CredentialPolicy::ProtectedFileOnly, id)
                 .store_agent(&token)
                 .unwrap();
+            if boundary == "slot_before_send" {
+                use tokio::io::AsyncReadExt;
+                let checks = std::cell::Cell::new(0);
+                let client = ctrl.confirm_active_reader(id.0, end, || {
+                    checks.set(checks.get() + 1);
+                    checks.get() <= 2 // valid around loading, changed during connect
+                });
+                let peer = async {
+                    let (mut socket, _) = f.listener.accept().await.unwrap();
+                    socket.read(&mut [0; 1]).await.unwrap()
+                };
+                let (result, bytes) =
+                    tokio::time::timeout_at(end, async { tokio::join!(client, peer) })
+                        .await
+                        .unwrap();
+                assert!(result.is_err());
+                assert_eq!(bytes, 0);
+                continue;
+            }
             let server = async {
                 let (mut sock, _) = f.listener.accept().await.unwrap();
                 let req = read_http_request(&mut sock).await;
@@ -1166,6 +1209,108 @@ mod tests {
         assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 1);
     }
 
+    #[tokio::test]
+    async fn replaced_publication_after_handshake_sends_no_http_bytes() {
+        use tokio::io::AsyncReadExt;
+        let f = TransportFixture::new(OverviewBackend::File).await;
+        let mut ctrl = OverviewControl::open(
+            &f.data,
+            &f.runtime,
+            &f.workspace,
+            f.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        ctrl.bind_publication(PublicationPin::capture(&f.paths, &f.endpoint).unwrap())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let request = send_checked_loopback_http_once(
+            LoopbackRequest {
+                addr: f.endpoint.http_addr,
+                method: Method::GET,
+                path: "/control/v1/status",
+                token: &f.token,
+                mcp_protocol_version: None,
+                body: None,
+                connect_timeout: MAX_CONNECT_TIMEOUT,
+                request_timeout: Duration::from_secs(1),
+            },
+            Some(f.instance),
+            None,
+            || {
+                assert!(ctrl.publication_current(deadline));
+                let _replacement = publish_endpoint_atomic(&f.paths, &f.endpoint)
+                    .unwrap()
+                    .unwrap();
+                ctrl.publication_current(deadline)
+            },
+        );
+        let peer = async {
+            let (mut socket, _) = f.listener.accept().await.unwrap();
+            socket.read(&mut [0; 1]).await.unwrap()
+        };
+        let (result, bytes) =
+            tokio::time::timeout_at(deadline, async { tokio::join!(request, peer) })
+                .await
+                .unwrap();
+        assert_eq!(bytes, 0);
+        assert!(matches!(result, Err(UpstreamCallError::PreConnect(_))));
+    }
+    #[tokio::test]
+    async fn publication_changed_after_loader_wakes_never_dispatches_status() {
+        use std::task::{Context, Wake, Waker};
+        struct Loaded(std::sync::mpsc::Sender<()>);
+        impl Wake for Loaded {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let f = TransportFixture::new(OverviewBackend::File).await;
+        let mut ctrl = OverviewControl::open(
+            &f.data,
+            &f.runtime,
+            &f.workspace,
+            f.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        ctrl.bind_publication(PublicationPin::capture(&f.paths, &f.endpoint).unwrap())
+            .unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (signal, loaded) = std::sync::mpsc::channel();
+        let token = f.token.clone();
+        let mut request = Box::pin(ctrl.overview_with_loader(
+            OverviewHopParams {
+                request_id: Uuid::new_v4(),
+                project_id: Uuid::new_v4(),
+                workspace_id: Uuid::new_v4(),
+                principal_id: Uuid::new_v4(),
+                workspace_proof: "d".repeat(64),
+            },
+            Instant::now() + Duration::from_secs(5),
+            move |_, _, kind| {
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok((token, kind))
+            },
+        ));
+        // Pause the caller until the blocking task has finished its post-load check.
+        let waker = Waker::from(Arc::new(Loaded(signal)));
+        assert!(
+            request
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        release.send(()).unwrap();
+        loaded.recv_timeout(Duration::from_secs(3)).unwrap();
+        let _replacement = publish_endpoint_atomic(&f.paths, &f.endpoint)
+            .unwrap()
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), request).await;
+        assert_eq!(ctrl.inner.connects.load(Ordering::Relaxed), 0);
+        assert_eq!(result.unwrap(), Err(OverviewFatalReason::TargetChanged));
+    }
     #[tokio::test]
     async fn rotation_after_dispatch_discards_an_otherwise_valid_snapshot() {
         let mut f = TransportFixture::new(OverviewBackend::File).await;

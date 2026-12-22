@@ -266,6 +266,11 @@ fn daily_resume_pipe_loss_never_finishes_the_profile() {
 }
 const RECONCILE: &[&str] = &["--json", "daily", "reconcile", "--confirm"];
 #[test]
+fn daily_reconcile_preserves_exited_candidate_at_each_commit_boundary() {
+    pipe_cases(&["exited", "exited-switched", "exited-last"]);
+}
+
+#[test]
 fn daily_reconcile_prefixes_and_competing_owners() {
     pipe_cases(&["switched", "last", "race", "offline", "stale", "revoked"]);
 }
@@ -508,6 +513,33 @@ fn pipe_cases(cases: &[&str]) {
             }
             assert_eq!(reconcile(3)["reason"], "busy");
 
+            // A direct stop of B cannot establish a park handoff for B.
+            if case.starts_with("exited") {
+                if case != "exited" {
+                    write_private_file_atomic(&h.profile, next.as_bytes()).unwrap();
+                }
+                if case == "exited-last" {
+                    fs::remove_file(&h.handoff).unwrap();
+                }
+                drop(lock);
+                h.admin_run(&["stop", "--expect-instance", b]);
+                drop(writer);
+                assert!(await_daemon_exit(&mut child).is_some());
+                let stopped = dir_snapshot(&h.f);
+                for _ in 0..2 {
+                    let result = reconcile(3);
+                    assert_eq!(result["reason"], "offline_progressed");
+                    assert_eq!(result["next"], "inspect");
+                    assert!(stopped == dir_snapshot(&h.f));
+                }
+                assert_eq!(
+                    invoke_park_json(&h.home, RESUME, None, 3)["reason"],
+                    "pending"
+                );
+                assert!(stopped == dir_snapshot(&h.f));
+                assert!(!h.runtime_instance_dir().join("endpoint.json").exists());
+                continue;
+            }
             if matches!(case, "switched" | "last") {
                 write_private_file_atomic(&h.profile, next.as_bytes()).unwrap();
             }
@@ -1913,4 +1945,21 @@ fn e3b_driver(home: &Path, w: &Path, args: Value) -> Value {
     let out = c.wait_with_output().unwrap();
     assert!(out.status.success(), "isolated acceptance driver");
     serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+#[ignore = "local E.3b synthetic acceptance with Node 24"]
+fn e3b_content_loop() {
+    for client in ["codex", "antigravity"] {
+        let mut expected = Value::Null;
+        let mut h = SyntheticParkHarness::build(client, Some(&mut expected));
+        let result = e3b_driver(
+            &h.home,
+            &h.w,
+            json!({"mode":"normal","exe":bin_path(),"d":h.d,"r":h.r,"p":h.project_id,"w":h.w,"client":client,"expected":expected,"dir":h.f,"rt":h.runtime_instance_dir(),"reader":h.principal_id,"credential":h.credential_id,"ws":h.workspace_id,"instance":h.instance}),
+        );
+        assert!(h.daemon.0.take().unwrap().wait().unwrap().success());
+        assert_eq!(result["cleanup"], true);
+        eprintln!("{client} {result}");
+    }
 }

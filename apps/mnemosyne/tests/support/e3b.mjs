@@ -89,8 +89,14 @@ function offline(n,final){
 const ids=[];let prior,authz,baseline;
 async function main(){
  if(f.seed)return seed();
- ids.push(f.instance);if(f.mode==='audit'){offline(1,false);return {prior,authz}}
- ({prior,authz}=f.audit)
+ // Reconciliation parks A in Rust. The normal loop starts with A still running.
+ const normal=f.mode==='normal';
+ if(!normal){
+  ids.push(f.instance);
+  if(f.mode==='audit'){offline(1,false);return {prior,authz}}
+  check(f.mode==='read','driver mode');
+  ({prior,authz}=f.audit);
+ }
  const {q,a,content,fields,m,k}=f.expected;
  const profile=()=>read(join(f.dir,'target-v1.json'));
  const before=profile();
@@ -99,7 +105,7 @@ async function main(){
  const snap=()=>paths.map(x=>sha(readFileSync(x))).join();
  const original=snap(),key=()=>statSync(join(d,'mnemosyne.db'),{bigint:true}).ino;
  const dbkey=key();let prev;
- for(let n=2;n<=3;n++){
+ for(let n=normal?1:2;n<=3;n++){
   const current=profile(),instance=current.target.expected_instance;
   const ep=read(join(f.rt,'endpoint.json'));
   check(instance===ep.instance_id&&!ids.includes(instance)&&(n>1||instance===f.instance),'instance');
