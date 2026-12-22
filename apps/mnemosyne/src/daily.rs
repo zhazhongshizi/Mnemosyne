@@ -211,6 +211,7 @@ pub(super) fn dispatch() -> Option<ExitCode> {
     let action = match args.get(i + 1).copied() {
         Some(b"status") => "status",
         Some(b"remember") => "remember",
+        Some(b"reconcile") => return Some(park::resume::reconcile::dispatch(&args, json, entry)),
         Some(b"resume") => return Some(park::resume::dispatch(&args, json, entry, false)),
         Some(b"park") => return Some(park::dispatch(&args, "park", json, entry)),
         Some(b"parked") => return Some(park::dispatch(&args, "parked", json, entry)),

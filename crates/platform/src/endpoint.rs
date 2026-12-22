@@ -17,7 +17,7 @@ use crate::{
 const MAX_ENDPOINT_FILE_BYTES: usize = 8 * 1024;
 
 mod publication;
-pub use publication::{hold_publication, publication_is_live};
+pub use publication::{PublicationPin, hold_publication, publication_is_live};
 
 /// Atomically writes validated `EndpointMetadata` into `<runtime_dir>/endpoint.json`.
 ///

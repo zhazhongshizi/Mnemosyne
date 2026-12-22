@@ -9,6 +9,33 @@ use std::{
     io::{self, Read},
 };
 
+/// One observed publication, held open to prevent file ID reuse across samples.
+pub struct PublicationPin(File, String, EndpointMetadata);
+impl PublicationPin {
+    pub fn capture(paths: &ResolvedPaths, expected: &EndpointMetadata) -> Option<Self> {
+        let file = checked_file(paths, expected)?;
+        let key =
+            crate::fs_sec::daily::inspect_private_single_link_key(&paths.endpoint_file).ok()?;
+        let pin = Self(file, key, expected.clone());
+        pin.matches(paths, expected).then_some(pin)
+    }
+    pub fn matches(&self, paths: &ResolvedPaths, expected: &EndpointMetadata) -> bool {
+        self.2 == *expected
+            && crate::fs_sec::daily::verify_handle_matches_path_key(
+                &self.0,
+                &paths.endpoint_file,
+                &self.1,
+            )
+            && matches!(try_region(&self.0, false), Ok(false))
+            && publication_is_live(paths, expected)
+            && crate::fs_sec::daily::verify_handle_matches_path_key(
+                &self.0,
+                &paths.endpoint_file,
+                &self.1,
+            )
+    }
+}
+
 fn checked_file(paths: &ResolvedPaths, expected: &EndpointMetadata) -> Option<File> {
     checked_contents(private_reader(&paths.endpoint_file).ok()?, expected)
 }

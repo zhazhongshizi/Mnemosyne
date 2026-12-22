@@ -1,0 +1,142 @@
+{
+  "date": "2026-12-15",
+  "sha": "dc9e941e2bcedb7f23bff58b3b5caeb33c864c7f",
+  "tree": "d3e729d708a59e7d73f2b89c2db31acd232e6f74",
+  "inputs": [
+    "100644 blob b9bd1b2c342985caf545cad0001e944304bbba63\tCargo.lock",
+    "100644 blob 2321f5cdeaa7a51aa01f4c71f8d2af134737481a\tCargo.toml",
+    "040000 tree e7e251d94b7720232e18d65d615a3188f2c40e7d\tapps",
+    "040000 tree f2f1b720c38145ab95ed136e4f7ce5c809f4f891\tcrates",
+    "040000 tree 010a630e7783e5ff6de664cf77d0348dfa290cc8\tplugins",
+    "100644 blob c2294d8fb5bac0db761c2d5016932a38ab5060bc\trust-toolchain.toml",
+    "040000 tree e2bb08aa3c88ddeb03fe3bd87507f44181b8e344\ttests"
+  ],
+  "patch_sha256": "2BCCA8B1CEE36489AD0DC31CA933073254B6D252883DF532D66762391036D82D",
+  "exe_sha256": "631E239EFD0AB9772FAA6F049ABBE262EBE63EFB23598BF4D55FB15EA8F2371B",
+  "platform": "Windows x86_64 26200 NTFS",
+  "rust": "1.96.0",
+  "node": "24.22.2",
+  "codex_cli": "0.173.0",
+  "agy": "1.5.25",
+  "runs": [
+    {
+      "label": "daily",
+      "passed": 15,
+      "summary": "test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 55 filtered out; finished in 57.10s",
+      "lines": [
+        "test daily::daily_codex ... ok",
+        "test daily::daily_antigravity ... ok",
+        "test daily::daily_routes_before_stdin_fallback_and_never_creates_base ... ok",
+        "test daily_park::daily_park_and_parked_antigravity_full_roundtrip_and_checked_compat ... ok",
+        "test daily_park::daily_park_and_parked_codex_full_roundtrip_and_checked_compat ... ok",
+        "test daily_park::daily_park_cli_validation_rejects_invalid_and_never_creates_base ... ok",
+        "test daily_park::daily_park_antigravity_slot_conflict_rejects_without_stopping ... ok",
+        "test daily_park::daily_park_concurrent_double_park_allows_at_most_one_winner ... ok",
+        "test daily_park::daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_clean ... ok",
+        "test daily_park::daily_park_preflight_rejects_env_os_keyring_permissions_and_delivery_drift_without_stopping ... ok",
+        "test daily_park::daily_parked_offline_fault_cases_preserve_scene_and_never_fabricate_handoff ... ok",
+        "test daily_park::daily_resume_preserves_blocked_and_pending_scenes ... ok",
+        "test daily_park::daily_resume_pipe_loss_never_finishes_the_profile ... ok",
+        "test daily_park::daily_resume_race_has_one_owner ... ok",
+        "test daily_park::daily_resume_two_generations ... ok"
+      ]
+    },
+    {
+      "label": "pal",
+      "passed": 4,
+      "summary": "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.40s",
+      "lines": [
+        "test lock::tests::resume_diagnostic_sync_never_returns_a_guard_on_failure ... ok",
+        "test fs_sec::daily::tests::resume_rotation_rechecks_after_sync_and_preserves_old_object ... ok",
+        "test endpoint::tests::resume_and_publish_endpoint_atomic_hold_guard_for_file_and_os_keyring_but_not_env_or_revoked ... ok",
+        "test fs_sec::daily::tests::resume_publication_preserves_each_unconfirmed_boundary ... ok"
+      ]
+    },
+    {
+      "label": "storage2",
+      "passed": 3,
+      "summary": "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.34s",
+      "lines": [
+        "test write_guard::overview::tests::resume_reader_expires_between_boot_and_activation ... ok",
+        "test write_guard::overview::tests::resume_reader_requires_exact_live_slot_and_one_clean_boot ... ok",
+        "test worker::resume_tests::resume_never_creates_upgrades_repairs_or_adopts ... ok"
+      ]
+    },
+    {
+      "label": "daemon",
+      "passed": 1,
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.19s",
+      "lines": [
+        "test resume_gate_tests::prepared_gate_rejects_business_before_normal_authentication ... ok"
+      ]
+    },
+    {
+      "label": "frames",
+      "passed": 7,
+      "summary": "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s",
+      "lines": [
+        "test daily::park::tests::phase_interruption_preserves_unknown_ambiguity_priority ... ok",
+        "test daily::tests::terminal_priority ... ok",
+        "test daily::park::resume::tests::private_channel_rejects_partial_frame_and_bad_length ... ok",
+        "test daily::tests::complete_is_insufficient_and_partial_preserves_only_e2_reasons ... ok",
+        "test daily::park::resume::tests::queued_arm_and_activation_share_hello_cutoff ... ok",
+        "test daily::park::tests::strict_shutdown_receipt_rejects_arrays_unknown_fields_and_non_canonical_uuid ... ok",
+        "test daily::park::tests::handoff_strict_parse_rejects_unknown_duplicate_oversized_and_bad_hex ... ok"
+      ]
+    },
+    {
+      "label": "bridge",
+      "passed": 6,
+      "summary": "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.67s",
+      "lines": [
+        "test control::park::tests::rejects_os_keyring_before_credential_load_or_connect ... ok",
+        "test control::park::tests::publication_drop_before_dispatch_aborts_with_zero_connects ... ok",
+        "test control::park::tests::pre_dispatch_cancel_and_expired_deadline_send_zero_requests ... ok",
+        "test control::park::tests::malformed_200_ack_variants_never_confirm_shutdown ... ok",
+        "test control::park::tests::controlled_401_409_403_and_lost_ack_classify_strictly_with_zero_retry ... ok",
+        "test control::park::tests::slow_handshake_past_deadline_or_cancel_never_sends_and_reports_not_sent ... ok"
+      ]
+    },
+    {
+      "label": "codex2",
+      "passed": 1,
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 14.98s",
+      "lines": [
+        "codex generation 1 configuration argv, discovery, checkpoint, memory, FTS, scope PASS",
+        "Codex discovery 1 tools 6",
+        "official Codex App Server project configuration + 4 reads PASS 1",
+        "codex cycle 1 park, parked, ledger, business rows, resume PASS",
+        "codex generation 2 configuration argv, discovery, checkpoint, memory, FTS, scope PASS",
+        "Codex discovery 1 tools 6",
+        "official Codex App Server project configuration + 4 reads PASS 2",
+        "codex cycle 2 park, parked, ledger, business rows, resume PASS",
+        "codex generation 3 configuration argv, discovery, checkpoint, memory, FTS, scope PASS",
+        "codex {\"cleanup\":true,\"cycles\":2,\"generations\":3,\"negative\":3,\"records\":2}",
+        "test daily_park::e3b_content_loop ... ok"
+      ]
+    },
+    {
+      "label": "agyfinal",
+      "passed": 1,
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 16.02s",
+      "lines": [
+        "antigravity generation 1 configuration argv, discovery, checkpoint, memory, FTS, scope PASS",
+        "official agy strict plugin PASS 1",
+        "antigravity cycle 1 park, parked, ledger, business rows, resume PASS",
+        "antigravity generation 2 configuration argv, discovery, checkpoint, memory, FTS, scope PASS",
+        "official agy strict plugin PASS 2",
+        "antigravity cycle 2 park, parked, ledger, business rows, resume PASS",
+        "antigravity generation 3 configuration argv, discovery, checkpoint, memory, FTS, scope PASS",
+        "antigravity {\"cleanup\":true,\"cycles\":2,\"generations\":3,\"negative\":3,\"records\":2}",
+        "test daily_park::e3b_content_loop ... ok"
+      ]
+    }
+  ],
+  "test_invocations_passed": 38.0,
+  "fixture_files": 0,
+  "candidate_processes": 0,
+  "desktop_ui": "NOT RUN",
+  "real_data": "NOT RUN",
+  "remote_ci": "NOT RUN",
+  "merge_comparison": "PENDING"
+}

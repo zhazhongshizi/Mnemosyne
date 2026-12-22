@@ -72,6 +72,15 @@ pub(crate) async fn send_gated_loopback_http_once(
     instance: Option<Uuid>,
     gate: Option<&DispatchGate>,
 ) -> Result<LoopbackHttpResponse, UpstreamCallError> {
+    send_checked_loopback_http_once(spec, instance, gate, || true).await
+}
+
+pub(crate) async fn send_checked_loopback_http_once(
+    spec: LoopbackRequest<'_>,
+    instance: Option<Uuid>,
+    gate: Option<&DispatchGate>,
+    before_send: impl FnOnce() -> bool,
+) -> Result<LoopbackHttpResponse, UpstreamCallError> {
     let LoopbackRequest {
         addr,
         method,
@@ -136,6 +145,11 @@ pub(crate) async fn send_gated_loopback_http_once(
     let req = builder
         .body(Full::new(payload))
         .map_err(|e| UpstreamCallError::PreConnect(format!("build HTTP request failed: {e}")))?;
+
+    // Connect and handshake both yielded. Recheck before handing any bytes to hyper.
+    if !before_send() {
+        return Err(UpstreamCallError::PreConnect("dispatch refused".to_owned()));
+    }
 
     // Once `send_request` begins, bytes may have reached the Daemon; any error or timeout from
     // here onward MUST be classified as `PostSend` so mutating calls are never auto-replayed.

@@ -66,7 +66,8 @@ impl From<CredentialBackendArg> for CredentialPolicy {
 #[derive(Debug, Parser)]
 #[command(
     name = "mnemosyne",
-    about = "Mnemosyne local daemon, CLI, and MCP thin bridge"
+    about = "Mnemosyne local daemon, CLI, and MCP thin bridge",
+    after_help = "Pending synthetic resume: mnemosyne [--json] daily reconcile --confirm (never starts or stops a daemon)"
 )]
 struct Cli {
     /// Override data directory (defaults to OS user-local app data directory).
