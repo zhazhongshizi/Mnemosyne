@@ -1264,7 +1264,8 @@ mod resume_tests {
     #[tokio::test]
     async fn resume_never_creates_upgrades_repairs_or_adopts() {
         let dir = crate::IsolatedTempDir::new("resume-open").unwrap();
-        let path = dir.path().join("mnemosyne.db");
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("mnemosyne.db");
         let a = uuid::Uuid::new_v4();
         let open = || StorageWorker::open_resume(StorageConfig::new(&path), (), a, || true);
         assert!(open().is_err());
@@ -1294,7 +1295,7 @@ mod resume_tests {
         }
         open().unwrap().0.shutdown().await.unwrap();
         for suffix in ["-wal", "-shm", "-journal"] {
-            let side = dir.path().join(format!("mnemosyne.db{suffix}"));
+            let side = root.join(format!("mnemosyne.db{suffix}"));
             std::fs::write(&side, b"synthetic").unwrap();
             assert!(open().is_err());
             assert_eq!(std::fs::read(&side).unwrap(), b"synthetic");
