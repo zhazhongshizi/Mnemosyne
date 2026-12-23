@@ -242,6 +242,8 @@ async fn protected_http_and_stdio_share_receipts_and_budget() {
     assert!(await_daemon_exit(&mut daemon).unwrap().success());
 }
 
+// Historical CI `--exact` entry point: verifies the fixed v12 baseline binary rejects
+// the latest schema produced by the current Daemon (both clean shutdown and WAL).
 #[test]
 #[ignore = "requires the real v12 binary built from the fixed baseline"]
 fn real_v12_binary_rejects_v13_database_and_v13_wal() {
@@ -338,10 +340,11 @@ fn real_v12_binary_rejects_v13_database_and_v13_wal() {
             &mut stderr,
         )
         .unwrap();
-        assert!(
-            stderr.contains("database schema version 13 exceeds maximum supported version 12"),
-            "{stderr}"
+        let expected_err = format!(
+            "database schema version {} exceeds maximum supported version 12",
+            mnemosyne_protocol::overview::OVERVIEW_SCHEMA_VERSION
         );
+        assert!(stderr.contains(&expected_err), "{stderr}");
         assert_ne!(run_cli_args(&dir, Some(&runtime), None, &["status"]).0, 0);
 
         let mut latest = foreground_daemon(&dir, Some(&runtime));
