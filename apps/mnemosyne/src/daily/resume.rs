@@ -1372,7 +1372,8 @@ async fn run_offline_upgrade_step(end: Instant, cancelled: &AtomicBool) -> R<boo
     let exe = env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|_| FAIL)?;
-    let (child, input, mut output) =
+    #[cfg_attr(windows, allow(unused_mut))]
+    let (mut child, input, mut output) =
         mnemosyne_platform::process::spawn_resume(&exe).map_err(|_| FAIL)?;
     let (input, Frame::Hello { b, challenge }) = recv_frame(input, end).await? else {
         return Err(FAIL);
@@ -1430,8 +1431,8 @@ async fn parent(
         .map_err(|_| FAIL)?;
     live(pre)?;
     require(allowed())?;
-    #[allow(unused_mut)]
-    let (child, input, mut output) =
+    #[cfg_attr(windows, allow(unused_mut))]
+    let (mut child, input, mut output) =
         mnemosyne_platform::process::spawn_resume(&exe).map_err(|_| FAIL)?;
     let (input, Frame::Hello { b, challenge }) = recv_frame(input, end).await? else {
         return Err(FAIL);

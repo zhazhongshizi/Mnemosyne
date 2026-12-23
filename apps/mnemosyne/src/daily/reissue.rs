@@ -871,7 +871,8 @@ pub(super) async fn run_offline_reissue_step(
     let exe = env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|_| "unavailable")?;
-    let (child, input, mut output) =
+    #[cfg_attr(windows, allow(unused_mut))]
+    let (mut child, input, mut output) =
         mnemosyne_platform::process::spawn_resume(&exe).map_err(|_| "unavailable")?;
     let (input, Frame::Hello { b, challenge }) = resume::recv_frame(input, end).await? else {
         return Err("unavailable");
@@ -1661,7 +1662,8 @@ async fn run_offline_reconcile_child(
     cleanup_uncommitted: bool,
     end: Instant,
 ) -> Result<OfflineReconcileStatus, &'static str> {
-    let (child, input, mut output) =
+    #[cfg_attr(windows, allow(unused_mut))]
+    let (mut child, input, mut output) =
         mnemosyne_platform::process::spawn_resume(exe).map_err(|_| "outcome_unknown")?;
     let (input, Frame::Hello { b, challenge }) = resume::recv_frame(input, end).await? else {
         return Err("outcome_unknown");
