@@ -54,7 +54,7 @@ fn integrity(message: &'static str) -> StorageError {
     StorageError::IntegrityFailure(message.to_owned())
 }
 
-fn sha256_lower_hex(input: &[u8]) -> [u8; 64] {
+pub(crate) fn sha256_lower_hex(input: &[u8]) -> [u8; 64] {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(input);
     let mut out = [0_u8; 64];
@@ -329,6 +329,7 @@ fn read_overview_snapshot(
     })
 }
 
+#[derive(Clone)]
 pub struct ResumeReader {
     pub project: Uuid,
     pub workspace: Uuid,
@@ -337,12 +338,25 @@ pub struct ResumeReader {
     pub key: String,
     pub selector: Uuid,
     pub verifier: [u8; 32],
+    pub delivery_binding: String,
 }
-pub(crate) fn resume_head(conn: &Connection, expected: Uuid) -> Result<PrincipalId, StorageError> {
-    let valid:bool=conn.query_row(
-        "SELECT instance_id=?1 AND control_protocol_version=?2 AND recovered_stale_instance IS NULL
-           FROM daemon_lifecycle_ledger ORDER BY boot_seq DESC LIMIT 1",
-        params![expected.to_string(),mnemosyne_protocol::CONTROL_PROTOCOL_VERSION],|r|r.get(0)).map_err(db)?;
+pub(crate) fn resume_head(
+    conn: &Connection,
+    expected: Uuid,
+    allow_previous_control: bool,
+) -> Result<(PrincipalId, String), StorageError> {
+    let (instance_id, control_version, recovered): (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT instance_id, control_protocol_version, recovered_stale_instance
+               FROM daemon_lifecycle_ledger ORDER BY boot_seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(db)?;
+    let version_ok = control_version == mnemosyne_protocol::CONTROL_PROTOCOL_VERSION
+        || (allow_previous_control
+            && control_version == mnemosyne_protocol::PREVIOUS_CONTROL_PROTOCOL_VERSION);
+    let valid = instance_id == expected.to_string() && version_ok && recovered.is_none();
     let admin: String = conn
         .query_row(
             "SELECT min(principal_id) FROM identity_principals
@@ -355,7 +369,7 @@ pub(crate) fn resume_head(conn: &Connection, expected: Uuid) -> Result<Principal
     if !valid || id.is_nil() || id.to_string() != admin {
         return Err(integrity("resume head"));
     }
-    Ok(PrincipalId(id))
+    Ok((PrincipalId(id), control_version))
 }
 impl StorageHandle {
     pub async fn verify_resume(
@@ -363,6 +377,18 @@ impl StorageHandle {
         reader: ResumeReader,
         expected: Uuid,
         boot: Option<u64>,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<PrincipalId, StorageError> {
+        self.verify_resume_with_options(reader, expected, boot, false, check)
+            .await
+    }
+
+    pub async fn verify_resume_with_options(
+        &self,
+        reader: ResumeReader,
+        expected: Uuid,
+        boot: Option<u64>,
+        allow_previous_control: bool,
         check: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<PrincipalId, StorageError> {
         let clock = self.security_clock.clone();
@@ -380,7 +406,17 @@ impl StorageHandle {
                 pre.observe_checked(conn, &*before)
             },
             move |tx, now, _| {
-                verify_reader_snapshot(tx, &clock, instance, reader, expected, now, boot, &*check)
+                verify_reader_snapshot(
+                    tx,
+                    &clock,
+                    instance,
+                    reader,
+                    expected,
+                    now,
+                    boot,
+                    allow_previous_control,
+                    &*check,
+                )
             },
             Some(commit),
             None,
@@ -398,97 +434,37 @@ fn verify_reader_snapshot(
     expected: Uuid,
     now: i64,
     boot: Option<u64>,
+    allow_previous_control: bool,
     check: &dyn Fn() -> bool,
 ) -> Result<PrincipalId, StorageError> {
-    let admin = resume_head(tx, expected)?;
+    let (admin, _) = resume_head(tx, expected, allow_previous_control)?;
     let q = reader;
-    let request = Uuid::new_v4();
-    let proof = encode_workspace_proof_input(request, q.project, q.workspace, &q.path, &q.key)
-        .ok_or_else(|| integrity("workspace"))?;
-    let hash = sha256_lower_hex(&proof);
-    let facts = read_overview_snapshot(
-        tx,
-        clock,
-        instance,
-        request,
-        ProjectId(q.project),
-        WorkspaceId(q.workspace),
-        PrincipalId(q.principal),
-        std::str::from_utf8(&hash).map_err(|_| integrity("proof"))?,
-    )?;
-    facts.validate().map_err(integrity)?;
-    if facts.project != OverviewProjectState::Registered
-        || facts.workspace != OverviewWorkspaceState::Matched
-        || facts.subject != OverviewSubjectState::Agent
-        || facts.grant != OverviewGrantState::Read
-        || facts.other_grants != OverviewOtherGrants::No
-        || facts.clock != OverviewClockState::Available
-        || !facts.credentials.is_some_and(|c| {
-            c.state == OverviewCountState::Known
-                && c.active == Some(1)
-                && c.pending == Some(0)
-                && c.undetermined == Some(0)
-        })
-        || !matches!(
-            (facts.protection, facts.permit.map(|p| p.state)),
-            (
-                OverviewProtectionState::Disabled,
-                Some(OverviewPermitState::NotApplicable)
-            ) | (
-                OverviewProtectionState::Enabled,
-                Some(OverviewPermitState::NoneVisible)
-            )
-        )
-    {
-        return Err(integrity("reader scope"));
-    }
     let sample = clock
         .disclosure_time(now)
         .ok_or(StorageError::ClockUnavailable)?;
-    // The overview is per principal. Additionally rule out other usable
-    // credentials globally, including ambiguous expiry, in this same snapshot.
-    let mut stmt=tx.prepare(
-    "SELECT credential_id,principal_id,backend,verifier,issued_at_ms,expires_at_ms,revoked_at_ms
-       FROM identity_agent_credentials LIMIT 33").map_err(db)?;
-    let mut rows = stmt.query([]).map_err(db)?;
-    let mut found = false;
-    let mut count = 0;
-    while let Some(r) = rows.next().map_err(db)? {
-        count += 1;
-        let expires: i64 = r.get(5).map_err(db)?;
-        let issued: i64 = r.get(4).map_err(db)?;
-        if count > 32 || expires <= issued {
-            return Err(integrity("credential bounds"));
-        }
-        if r.get::<_, Option<i64>>(6).map_err(db)?.is_some() || expires <= sample.wall_ms {
-            continue;
-        }
-        if found
-            || issued > now
-            || expires <= sample.upper_wall_ms
-            || r.get::<_, String>(0).map_err(db)? != q.selector.to_string()
-            || r.get::<_, String>(1).map_err(db)? != q.principal.to_string()
-            || r.get::<_, String>(2).map_err(db)? != "protected_file"
-            || !bool::from(
-                q.verifier
-                    .as_slice()
-                    .ct_eq(&r.get::<_, Vec<u8>>(3).map_err(db)?),
-            )
-        {
-            return Err(integrity("reader mismatch"));
-        }
-        found = true;
-    }
-    let clear: bool = tx
-        .query_row(
-            "SELECT count(*)<=32 AND count(CASE WHEN state IN ('incomplete','cleanup_pending')
-             OR credential_id=?1 THEN 1 END)=0
-           FROM (SELECT credential_id,state FROM identity_agent_issuances LIMIT 33)",
-            [q.selector.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(db)?;
-    if !found || !clear || !check() {
+    let target = super::reader::ReaderTarget {
+        project_id: ProjectId(q.project),
+        workspace_id: WorkspaceId(q.workspace),
+        principal_id: PrincipalId(q.principal),
+        credential_id: mnemosyne_protocol::identity::CredentialId(q.selector),
+        delivery_binding: q.delivery_binding,
+    };
+    let eval = super::reader::evaluate_reader_snapshot(
+        tx,
+        clock,
+        instance,
+        &target,
+        super::reader::WorkspaceCheck::Direct {
+            canonical_path: &q.path,
+            object_key: &q.key,
+        },
+        Some(q.verifier),
+        None,
+        Some(sample),
+        Some(now),
+    )?;
+    if eval.facts.status != mnemosyne_protocol::daily_reader::DailyReaderStatus::Active || !check()
+    {
         return Err(integrity("reader unavailable"));
     }
     if let Some(start) = boot {
@@ -585,7 +561,7 @@ fn read_credentials_summary(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_permit_summary(
+pub(crate) fn read_permit_summary(
     conn: &Connection,
     clock: &SecurityClock,
     instance: Uuid,
@@ -941,6 +917,7 @@ mod tests {
             key: "1a:100".into(),
             selector: cred.0,
             verifier: [1; 32],
+            delivery_binding: "a".repeat(64),
         };
         s.set_project_grant(admin, agent, project, Some(Scope::Write))
             .await
@@ -1080,7 +1057,8 @@ mod tests {
         let initial_changes = changes().await.unwrap();
         s.verify_resume(reader(), b, None, || true).await.unwrap();
         assert_eq!(changes().await.unwrap(), initial_changes);
-        // The global cap includes revoked credentials from other principals.
+        // The global history can exceed 32 revoked/expired credentials from other
+        // principals; exact reader admission stays valid via the v14 partial index.
         for n in 4..=32 {
             let id = CredentialId(Uuid::new_v4());
             s.record_agent_credential(admin, other, id, [n; 32], backend, 60)
@@ -1100,11 +1078,31 @@ mod tests {
         s.record_agent_credential(admin, agent, replacement, [33; 32], backend, 600)
             .await
             .unwrap();
+        // Expired old credential (row 1) is still rejected even when row 33 is active.
         assert!(s.verify_resume(reader(), b, None, || true).await.is_err());
+        // The unique active replacement (row 33) now succeeds despite 32 historical rows!
         let mut fresh = reader();
         fresh.selector = replacement.0;
         fresh.verifier = [33; 32];
-        assert!(s.verify_resume(fresh, b, None, || true).await.is_err());
+        assert!(
+            s.verify_resume(fresh.clone(), b, None, || true)
+                .await
+                .is_ok()
+        );
+        // Adding a hidden second open candidate (row 34) MUST reject!
+        let hidden_second = CredentialId(Uuid::new_v4());
+        s.record_agent_credential(admin, other, hidden_second, [34; 32], backend, 600)
+            .await
+            .unwrap();
+        assert!(
+            s.verify_resume(fresh.clone(), b, None, || true)
+                .await
+                .is_err()
+        );
+        s.revoke_agent_credential(admin, hidden_second)
+            .await
+            .unwrap();
+        assert!(s.verify_resume(fresh, b, None, || true).await.is_ok());
         // Advance the sample so preflight must update the persistent floor.
         // A fault after sampling must leave even the autocommit write untouched.
         let floor = || {

@@ -20,7 +20,7 @@ fn summary_and_stop_require_the_original_live_publication() {
     assert_eq!(code, 0, "{result}");
     assert_eq!(result["instance_id"], a);
     assert_eq!(result["state"], "running");
-    assert_eq!(result["schema_version"], 13);
+    assert_eq!(result["schema_version"], 14);
     assert!(!result.to_string().contains("127.0.0.1"));
     assert_eq!(run(&["token", "rotate"]).0, 0);
     assert_eq!(run(&summary).0, 0);

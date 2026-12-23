@@ -22,8 +22,8 @@ mod write_guard;
 pub use backup::BackupStats;
 pub use error::StorageError;
 pub use migration::{
-    DAEMON_BOOTSTRAP_MIGRATIONS, Migration, MigrationReport, VALIDATION_MIGRATIONS,
-    apply_migrations,
+    CURRENT_DAEMON_SCHEMA_VERSION, DAEMON_BOOTSTRAP_MIGRATIONS, Migration, MigrationReport,
+    PREVIOUS_DAEMON_SCHEMA_VERSION, VALIDATION_MIGRATIONS, apply_migrations,
 };
 pub use pragma::{
     HealthReport, SqliteCapabilities, WalCheckpointStats, configure_connection, inspect_health,
@@ -36,3 +36,7 @@ mod agent_issuance;
 pub mod identity;
 pub use agent_issuance::AgentIssuancePlan;
 pub use write_guard::overview::ResumeReader;
+pub use write_guard::reader::{
+    CommitReaderReissue, CommittedReissueInfo, OfflinePrecheckOutcome, PreparedReissueInfo,
+    ReaderTarget, ReissueStatusInfo, precheck_offline_resume_readonly, workspace_proof_hex,
+};

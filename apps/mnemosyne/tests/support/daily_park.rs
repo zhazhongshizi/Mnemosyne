@@ -67,6 +67,7 @@ fn daily_resume_two_generations() {
             invoke_park_json(&h.home, &["--json", "daily", "status"], None, 0);
         }
         invoke_park_json(&h.home, PARK, None, 0);
+        h.stop_cleanly_for_teardown();
     }
 }
 fn status_with(ep: &EndpointMetadata, secret: &[u8]) -> u16 {
@@ -226,17 +227,53 @@ fn daily_resume_preserves_blocked_and_pending_scenes() {
     fs::remove_file(&db).unwrap();
     fs::rename(saved, &db).unwrap();
     assert!(before == dir_snapshot(&h.f));
-    assert_eq!(diag, fs::read(l).unwrap());
+    assert_eq!(diag, fs::read(&l).unwrap());
     let slot =
         h.d.join("agent-credentials")
             .join(format!("{}.token", h.credential_id));
-    fs::write(slot, b"unavailable").unwrap();
-    let v = invoke_park_json(&h.home, RESUME, None, 1);
-    assert!(matches!(
-        v["reason"].as_str(),
-        Some("start_failed" | "start_unknown")
-    ));
+    let saved_slot = fs::read(&slot).unwrap();
+    fs::write(&slot, b"unavailable").unwrap();
+    // E.3c pre-promotion read-only precheck rejects a damaged reader slot BEFORE
+    // promoting `daemon.lock`, discarding unpromoted pending and preserving `parked-v1.json`.
+    let v = invoke_park_json(&h.home, RESUME, None, 3);
+    assert_eq!(v["reason"], "reader_not_ready");
+    assert!(before == dir_snapshot(&h.f));
+    assert_eq!(diag, fs::read(&l).unwrap());
+    assert!(!h.d.join("mnemosyne.db-wal").exists() && !h.d.join("mnemosyne.db-shm").exists());
+    fs::write(&slot, saved_slot).unwrap();
+
+    // Preserve the pending-scene blocking assertions using an explicit valid v1 pending record.
     let pending = h.f.join("resume-pending-v1.json");
+    let raw_handoff = fs::read(&h.handoff).unwrap();
+    let handoff_val: Value = serde_json::from_slice(&raw_handoff).unwrap();
+    let original_profile = fs::read_to_string(&h.profile).unwrap();
+    let cand = Uuid::new_v4().to_string();
+    let next_profile = original_profile.replacen(&h.instance, &cand, 1);
+    let sha_hex = |data: &[u8]| -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(64);
+        for b in Sha256::digest(data) {
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+    let pending_json = format!(
+        "{{\"version\":1,\"attempt\":\"{}\",\"previous\":\"{}\",\"candidate\":\"{cand}\",\"profile_key\":\"{}\",\"profile_sha256\":\"{}\",\"next_profile_sha256\":\"{}\",\"handoff_key\":\"{}\",\"handoff_sha256\":\"{}\",\"database_key\":\"{}\",\"config_lock_key\":\"{}\",\"delivery_sha256\":\"{}\",\"old_auth_key\":\"{}\",\"agent_slot_key\":\"{}\"}}",
+        Uuid::new_v4(),
+        h.instance,
+        managed_key(&h.profile, false).unwrap(),
+        sha_hex(original_profile.as_bytes()),
+        sha_hex(next_profile.as_bytes()),
+        managed_key(&h.handoff, false).unwrap(),
+        sha_hex(&raw_handoff),
+        managed_key(&h.d.join("mnemosyne.db"), false).unwrap(),
+        managed_key(&h.d.join("workspace-config.lock"), false).unwrap(),
+        handoff_val["delivery_sha256"].as_str().unwrap(),
+        managed_key(&h.runtime_instance_dir().join("auth.token"), false).unwrap(),
+        managed_key(&slot, false).unwrap(),
+    );
+    write_private_file_atomic(&pending, pending_json.as_bytes()).unwrap();
     let bytes = fs::read_to_string(&pending).unwrap();
     assert!(
         bytes.len() <= 4096 && !bytes.contains(&h.credential_id) && !bytes.contains("SENTINEL")
@@ -617,7 +654,7 @@ fn pipe_cases(cases: &[&str]) {
 }
 const PARKED: &[&str] = &["--json", "daily", "parked"];
 
-fn isolate_env(cmd: &mut Command, home: &Path) {
+pub(super) fn isolate_env(cmd: &mut Command, home: &Path) {
     let u = home.join("Library").join("Application Support");
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
@@ -627,7 +664,7 @@ fn isolate_env(cmd: &mut Command, home: &Path) {
         .env_remove(mnemosyne_platform::ENV_AUTH_TOKEN_VAR);
 }
 
-fn invoke_park_json(
+pub(super) fn invoke_park_json(
     home: &Path,
     args: &[&str],
     env_token: Option<&str>,
@@ -666,6 +703,8 @@ fn invoke_park_json(
             5
         } else if args.contains(&"resume") {
             6
+        } else if args.contains(&"status") && v.get("reader").is_some() {
+            8
         } else {
             7
         },
@@ -692,7 +731,7 @@ fn invoke_remember_json(home: &Path, bytes: &[u8], expected_code: i32) -> Value 
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-fn dir_snapshot(root: &Path) -> Vec<(PathBuf, String, Vec<u8>)> {
+pub(super) fn dir_snapshot(root: &Path) -> Vec<(PathBuf, String, Vec<u8>)> {
     let mut out = Vec::new();
     for entry in fs::read_dir(root).unwrap() {
         let p = entry.unwrap().path();
@@ -720,30 +759,34 @@ fn dir_snapshot(root: &Path) -> Vec<(PathBuf, String, Vec<u8>)> {
     out
 }
 
-struct SyntheticParkHarness {
-    _temp: TempDirGuard,
-    _ws_temp: TempDirGuard,
-    home: PathBuf,
-    f: PathBuf,
-    profile: PathBuf,
-    handoff: PathBuf,
-    d: PathBuf,
-    r: PathBuf,
-    w: PathBuf,
-    daemon: StdChildGuard,
-    instance: String,
-    project_id: String,
-    workspace_id: String,
-    principal_id: String,
-    credential_id: String,
+pub(super) struct SyntheticParkHarness {
+    pub(super) _temp: TempDirGuard,
+    pub(super) _ws_temp: TempDirGuard,
+    pub(super) home: PathBuf,
+    pub(super) f: PathBuf,
+    pub(super) profile: PathBuf,
+    pub(super) handoff: PathBuf,
+    pub(super) d: PathBuf,
+    pub(super) r: PathBuf,
+    pub(super) w: PathBuf,
+    pub(super) daemon: StdChildGuard,
+    pub(super) instance: String,
+    pub(super) project_id: String,
+    pub(super) workspace_id: String,
+    pub(super) principal_id: String,
+    pub(super) credential_id: String,
 }
 
 impl SyntheticParkHarness {
-    fn new(client: &str) -> Self {
+    pub(super) fn new(client: &str) -> Self {
         Self::build(client, None)
     }
 
-    fn build(client: &str, seed: Option<&mut Value>) -> Self {
+    pub(super) fn build(client: &str, seed: Option<&mut Value>) -> Self {
+        Self::build_with_ttl(client, 600, seed)
+    }
+
+    pub(super) fn build_with_ttl(client: &str, ttl_seconds: u32, seed: Option<&mut Value>) -> Self {
         #[cfg(windows)]
         let temp = {
             let path = PathBuf::from(env::var_os("USERPROFILE").unwrap())
@@ -831,13 +874,14 @@ impl SyntheticParkHarness {
             );
         }
         let principal_id = id(&["identity", "create-agent"], "principal_id");
+        let ttl_str = ttl_seconds.to_string();
         let credential_id = id(
             &[
                 "identity",
                 "issue-credential",
                 &principal_id,
                 "--ttl-seconds",
-                "600",
+                &ttl_str,
             ],
             "credential_id",
         );
@@ -898,7 +942,7 @@ impl SyntheticParkHarness {
         }
     }
 
-    fn admin_run(&self, args: &[&str]) -> Value {
+    pub(super) fn admin_run(&self, args: &[&str]) -> Value {
         self.admin_run_stdin(args, None)
     }
 
@@ -926,7 +970,7 @@ impl SyntheticParkHarness {
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
-    fn runtime_instance_dir(&self) -> PathBuf {
+    pub(super) fn runtime_instance_dir(&self) -> PathBuf {
         mnemosyne_platform::paths::observation_paths(&self.d, &self.r)
             .unwrap()
             .runtime_dir
@@ -940,8 +984,10 @@ impl SyntheticParkHarness {
         );
     }
 
-    fn stop_cleanly_for_teardown(&mut self) {
+    pub(super) fn stop_cleanly_for_teardown(&mut self) {
+        let mut tracked_pid: Option<u32> = None;
         if let Some(mut child) = self.daemon.0.take() {
+            tracked_pid = Some(child.id());
             if child.try_wait().unwrap().is_none() {
                 let mut c = cli_command(
                     &self.d,
@@ -950,11 +996,222 @@ impl SyntheticParkHarness {
                     &["stop", "--expect-instance", &self.instance],
                 );
                 isolate_env(&mut c, &self.home);
-                let _ = c.output();
+                let out = c.output().unwrap();
+                if child.try_wait().unwrap().is_none() {
+                    assert!(
+                        out.status.success(),
+                        "stop --expect-instance {} failed: {}",
+                        self.instance,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
             }
-            let _ = child.wait();
+            let mut guard = StdChildGuard(Some(child));
+            assert!(
+                await_daemon_exit(&mut guard).is_some(),
+                "original daemon child (pid={:?}) did not exit cleanly",
+                tracked_pid
+            );
+        } else if let Some(ep) = self.read_live_endpoint() {
+            tracked_pid = Some(ep.pid);
+            let instance_str = ep.instance_id.to_string();
+            self.instance = instance_str.clone();
+            let mut c = cli_command(
+                &self.d,
+                Some(&self.r),
+                None,
+                &["stop", "--expect-instance", &instance_str],
+            );
+            isolate_env(&mut c, &self.home);
+            let out = c.output().unwrap();
+            assert!(
+                out.status.success(),
+                "stop --expect-instance {} (resumed pid={}) failed: stdout={} stderr={}",
+                instance_str,
+                ep.pid,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        self.wait_stopped_and_lock_free(tracked_pid, Duration::from_secs(10));
+    }
+
+    pub(super) fn stop_resumed_instance_strict(&mut self) -> (String, u32) {
+        assert!(
+            self.daemon.0.is_none(),
+            "expected detached resumed daemon, not original child handle"
+        );
+        let profile: Value = serde_json::from_slice(&fs::read(&self.profile).unwrap()).unwrap();
+        let expected_instance = profile["target"]["expected_instance"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        self.instance = expected_instance.clone();
+
+        let ep = self
+            .read_live_endpoint()
+            .expect("expected live endpoint.json for resumed daemon before teardown");
+        assert_eq!(
+            ep.instance_id.to_string(),
+            expected_instance,
+            "live endpoint instance must match resumed profile expected_instance"
+        );
+        assert_ne!(ep.pid, 0, "resumed daemon endpoint pid must be non-zero");
+        assert!(
+            is_exact_pid_running(ep.pid),
+            "resumed daemon pid={} should be running before stop",
+            ep.pid
+        );
+
+        let mut c = cli_command(
+            &self.d,
+            Some(&self.r),
+            None,
+            &["stop", "--expect-instance", &expected_instance],
+        );
+        isolate_env(&mut c, &self.home);
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "stop --expect-instance {} (pid={}) failed: stdout={} stderr={}",
+            expected_instance,
+            ep.pid,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.wait_stopped_and_lock_free(Some(ep.pid), Duration::from_secs(10));
+        (expected_instance, ep.pid)
+    }
+
+    pub(super) fn read_live_endpoint(&self) -> Option<EndpointMetadata> {
+        let ep_path = mnemosyne_platform::paths::observation_paths(&self.d, &self.r)
+            .ok()?
+            .endpoint_file;
+        let bytes = fs::read(&ep_path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn wait_stopped_and_lock_free(&self, mut tracked_pid: Option<u32>, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let ep_path = mnemosyne_platform::paths::observation_paths(&self.d, &self.r)
+            .ok()
+            .map(|p| p.endpoint_file);
+        let lock_path = self.d.join("daemon.lock");
+
+        loop {
+            let ep_gone = ep_path.as_ref().is_none_or(|p| !p.exists());
+            let lock_free = if !lock_path.exists() {
+                true
+            } else {
+                match fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                {
+                    Ok(mut f) => match f.try_lock() {
+                        Ok(()) => {
+                            if tracked_pid.is_none() {
+                                use std::io::Read as _;
+                                let mut raw = String::new();
+                                if f.read_to_string(&mut raw).is_ok()
+                                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                                    && let Some(p) = v["pid"].as_u64()
+                                    && p > 0
+                                {
+                                    tracked_pid = Some(p as u32);
+                                }
+                            }
+                            let _ = f.unlock();
+                            true
+                        }
+                        Err(_) => false,
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            };
+            let pid_gone = tracked_pid.is_none_or(|pid| !is_exact_pid_running(pid));
+            if ep_gone && lock_free && pid_gone {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "daemon teardown timed out: ep_gone={ep_gone} lock_free={lock_free} pid_gone={pid_gone} tracked_pid={tracked_pid:?} instance={}",
+                self.instance
+            );
+            thread::sleep(Duration::from_millis(25));
         }
     }
+}
+
+impl Drop for SyntheticParkHarness {
+    fn drop(&mut self) {
+        // Safety net (runs strictly BEFORE `_temp` and `_ws_temp` drop) so even a panicking
+        // test never leaves a detached resumed daemon behind holding the fixture directory.
+        if self.daemon.0.is_none()
+            && let Some(ep) = self.read_live_endpoint()
+        {
+            let id = ep.instance_id.to_string();
+            let mut c = cli_command(
+                &self.d,
+                Some(&self.r),
+                None,
+                &["stop", "--expect-instance", &id],
+            );
+            isolate_env(&mut c, &self.home);
+            let _ = c.output();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let lock_path = self.d.join("daemon.lock");
+            while std::time::Instant::now() < deadline {
+                let lock_free = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .ok()
+                    .and_then(|f| {
+                        f.try_lock().ok().map(|()| {
+                            let _ = f.unlock();
+                        })
+                    })
+                    .is_some();
+                if lock_free && !is_exact_pid_running(ep.pid) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+pub(super) fn is_exact_pid_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // `kill -0 <pid>` exits 0 if alive (or owned by another user -> EPERM); non-zero on ESRCH.
+        if let Ok(out) = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            return out.status.success();
+        }
+    }
+    let out = Command::new("node")
+        .args([
+            "-e",
+            "try { process.kill(Number(process.argv[1]), 0); process.exit(0); } catch (e) { process.exit(e.code === 'EPERM' ? 0 : 1); }",
+            &pid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .expect("node exact-pid liveness check");
+    out.status.success()
 }
 
 #[test]
@@ -1800,12 +2057,14 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
                         rejected_connections: 0,
                         storage: StorageHealthSummary {
                             sqlite_version: "3.54.1".to_owned(),
-                            schema_version: 13,
+                            schema_version: 14,
                             journal_mode: "wal".to_owned(),
                             foreign_keys_enabled: true,
                             integrity_ok: true,
                         },
                         capabilities: PhaseCapabilities {
+                            daily_reader_v1: true,
+                            daily_reissue_v1: true,
                             overview_v1: true,
                             project_write_permits_v1: true,
                             singleton_daemon: true,
@@ -1821,6 +2080,29 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
                         &mut sock,
                         200,
                         &serde_json::to_vec(&payload).unwrap(),
+                        deadline,
+                    );
+                } else if first_line.starts_with("POST /control/v1/daily-reader ") {
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let req_id = Uuid::parse_str(req["request_id"].as_str().unwrap()).unwrap();
+                    let resp = mnemosyne_protocol::daily_reader::DailyReaderResponse {
+                        version: mnemosyne_protocol::daily_reader::DAILY_READER_VERSION,
+                        request_id: req_id,
+                        instance_id,
+                        credential_generation: 1,
+                        facts: mnemosyne_protocol::daily_reader::DailyReaderFacts {
+                            status: mnemosyne_protocol::daily_reader::DailyReaderStatus::Active,
+                            credential_kind:
+                                mnemosyne_protocol::daily_reader::DailyReaderCredentialKind::Legacy,
+                            reissue_eligible: true,
+                            remaining_ms_at_sample: Some(60_000),
+                            reasons: vec![],
+                        },
+                    };
+                    write_json_sync(
+                        &mut sock,
+                        200,
+                        &serde_json::to_vec(&resp).unwrap(),
                         deadline,
                     );
                 } else if first_line.starts_with("POST /control/v1/overview ") {
@@ -1923,7 +2205,7 @@ fn daily_park_lost_ack_and_malformed_ack_never_publish_handoff_even_when_disk_cl
     }
 }
 
-fn e3b_driver(home: &Path, w: &Path, args: Value) -> Value {
+pub(super) fn e3b_driver(home: &Path, w: &Path, args: Value) -> Value {
     let mut cmd = Command::new("node");
     isolate_env(&mut cmd, home);
     let mut c = cmd

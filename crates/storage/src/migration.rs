@@ -7,6 +7,8 @@ use crate::error::StorageError;
 
 pub(crate) const DAEMON_APPLICATION_ID: i32 = 0x4d4e454d; // MNEM
 pub(crate) const VALIDATION_APPLICATION_ID: i32 = 0x4d4e4554; // MNET
+pub const CURRENT_DAEMON_SCHEMA_VERSION: u32 = 14;
+pub const PREVIOUS_DAEMON_SCHEMA_VERSION: u32 = 13;
 
 /// Versioned SQLite migration step executed atomically inside an explicit write transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +100,11 @@ pub const DAEMON_BOOTSTRAP_MIGRATIONS: &[Migration] = &[
         version: 13,
         name: "add_project_write_permits",
         sql: include_str!("write_guard_v13.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "add_readonly_credential_lifecycle",
+        sql: include_str!("reader_lifecycle_v14.sql"),
     },
 ];
 

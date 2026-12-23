@@ -390,7 +390,7 @@ async fn enable_timeout_reconciles_by_project_without_sending_enable_again() {
     let status = json!({"instance_id":id,"control_protocol_version":CONTROL_PROTOCOL_VERSION,
         "http_addr":addr,"credential_backend":backend,"credential_generation":1,"rejected_connections":0,
         "storage":{"sqlite_version":"fixture","journal_mode":"wal","foreign_keys_enabled":true,
-            "integrity_ok":true,"schema_version":13},
+            "integrity_ok":true,"schema_version":14},
         "capabilities":{"singleton_daemon":true,"streamable_http_mcp":true,"stdio_bridge":true,
             "credential_rotation":true,"project_memory_crud":true,"project_write_permits_v1":true}
     });

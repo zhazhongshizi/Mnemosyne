@@ -447,8 +447,8 @@ pub(crate) fn render_human(report: &OverviewCliReport) -> String {
     };
     let _ = writeln!(
         out,
-        "实例匹配 (control=1.4, backend={backend_tag}) · 存储检查通过 v{} | {project_desc} · {workspace_desc}",
-        server.storage.schema
+        "实例匹配 (control={}, backend={backend_tag}) · 存储检查通过 v{} | {project_desc} · {workspace_desc}",
+        server.control, server.storage.schema
     );
 
     match (server.facts.subject, server.facts.project) {
@@ -655,7 +655,7 @@ mod tests {
                 backend: OverviewBackend::OsKeyring,
                 storage: OverviewStorageSection {
                     state: OverviewStorageState::Healthy,
-                    schema: 13,
+                    schema: mnemosyne_protocol::overview::OVERVIEW_SCHEMA_VERSION,
                     integrity: true,
                     foreign_keys: true,
                     wal: true,

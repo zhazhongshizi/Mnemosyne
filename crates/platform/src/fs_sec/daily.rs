@@ -26,10 +26,13 @@ pub fn rotate_resume_admin(
     Ok(token)
 }
 const PENDING: &str = "resume-pending-v1.json";
+const REISSUE_PENDING: &str = "reissue-pending-v1.json";
 const NAME: &str = "target-v1.json";
 const HANDOFF_NAME: &str = "parked-v1.json";
+const UPGRADE_HANDOFF_NAME: &str = "parked-upgrade-v1.json";
 const LIMIT: usize = 65536;
 pub const HANDOFF_LIMIT: usize = 4096;
+pub const REISSUE_PENDING_LIMIT: usize = 8192;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -493,7 +496,9 @@ pub struct Store {
     dir_key: Option<String>,
     record: Option<Record>,
     handoff: Option<Record>,
+    upgrade_handoff: Option<Record>,
     pending: Option<Record>,
+    reissue_pending: Option<Record>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,7 +522,9 @@ impl Store {
             dir_key: None,
             record: None,
             handoff: None,
+            upgrade_handoff: None,
             pending: None,
+            reissue_pending: None,
         };
         if !missing(&s.dir)? {
             s.dir_key = Some(directory(&s.dir)?);
@@ -528,6 +535,458 @@ impl Store {
         }
         s.verify()?;
         Ok(s)
+    }
+
+    pub fn load_daily_state(&mut self) -> Result<()> {
+        self.verify()?;
+        if self.dir_key.is_none() {
+            return Ok(());
+        }
+        for (name, limit, slot) in [
+            (HANDOFF_NAME, HANDOFF_LIMIT, &mut self.handoff),
+            (
+                UPGRADE_HANDOFF_NAME,
+                HANDOFF_LIMIT,
+                &mut self.upgrade_handoff,
+            ),
+            (PENDING, HANDOFF_LIMIT, &mut self.pending),
+            (
+                REISSUE_PENDING,
+                REISSUE_PENDING_LIMIT,
+                &mut self.reissue_pending,
+            ),
+        ] {
+            let path = self.dir.join(name);
+            *slot = if missing(&path)? {
+                None
+            } else {
+                Some(read_limited(&path, limit)?)
+            };
+        }
+        self.verify_daily_state()?;
+        Ok(())
+    }
+
+    pub fn has_conflicting_state(&self) -> bool {
+        (self.pending.is_some() && self.reissue_pending.is_some())
+            || (self.handoff.is_some() && self.upgrade_handoff.is_some())
+    }
+
+    pub fn reissue_pending(&self) -> Option<(&str, &[u8])> {
+        self.reissue_pending
+            .as_ref()
+            .map(|r| (r.id.as_str(), r.bytes.as_slice()))
+    }
+
+    pub fn upgrade_handoff_bytes(&self) -> Option<&[u8]> {
+        self.upgrade_handoff.as_ref().map(|r| r.bytes.as_slice())
+    }
+
+    pub fn upgrade_handoff_key(&self) -> Option<&str> {
+        self.upgrade_handoff.as_ref().map(|r| r.id.as_str())
+    }
+
+    pub fn verify_daily_state(&self) -> Result<()> {
+        self.audit_daily_state(None)
+    }
+
+    fn audit_daily_state(&self, temp: Option<&Path>) -> Result<()> {
+        self.verify()?;
+        if self.dir_key.is_none() {
+            return Ok(());
+        }
+        if self.record.is_none()
+            && (self.handoff.is_some()
+                || self.upgrade_handoff.is_some()
+                || self.pending.is_some()
+                || self.reissue_pending.is_some())
+        {
+            return Err(Invalid);
+        }
+        for item in fs::read_dir(&self.dir).map_err(|_| Invalid)? {
+            let path = item.map_err(|_| Invalid)?.path();
+            if Some(path.as_path()) != temp
+                && ![
+                    NAME,
+                    HANDOFF_NAME,
+                    UPGRADE_HANDOFF_NAME,
+                    PENDING,
+                    REISSUE_PENDING,
+                ]
+                .iter()
+                .any(|n| self.dir.join(n) == path)
+            {
+                return Err(Invalid);
+            }
+        }
+        for (name, limit, r) in [
+            (HANDOFF_NAME, HANDOFF_LIMIT, &self.handoff),
+            (UPGRADE_HANDOFF_NAME, HANDOFF_LIMIT, &self.upgrade_handoff),
+            (PENDING, HANDOFF_LIMIT, &self.pending),
+            (
+                REISSUE_PENDING,
+                REISSUE_PENDING_LIMIT,
+                &self.reissue_pending,
+            ),
+        ] {
+            let path = self.dir.join(name);
+            match r {
+                Some(expected) if read_limited(&path, limit)? == *expected => {}
+                None if missing(&path)? => {}
+                _ => return Err(Invalid),
+            }
+        }
+        Ok(())
+    }
+
+    /// Publishes `reissue-pending-v1.json` without overwriting, mutually exclusive with `resume-pending-v1.json`.
+    pub fn commit_reissue_pending(
+        &mut self,
+        bytes: Vec<u8>,
+        check: impl Fn() -> bool,
+    ) -> Result<()> {
+        self.verify_daily_state()?;
+        if self.record.is_none()
+            || self.pending.is_some()
+            || self.reissue_pending.is_some()
+            || self.has_conflicting_state()
+            || bytes.is_empty()
+            || bytes.len() > REISSUE_PENDING_LIMIT
+            || !check()
+        {
+            return Err(Invalid);
+        }
+        let dest = self.dir.join(REISSUE_PENDING);
+        let tmp = self.dir.join(format!(".reissue-{}.tmp", Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(windows)]
+        win_acl::private_temp_file_options(&mut opts);
+        let mut file = opts.open(&tmp).map_err(|_| Invalid)?;
+        #[cfg(windows)]
+        win_acl::apply_user_only_file_dacl(&file, &tmp).map_err(|_| PublishUnknown)?;
+        verify_open_object(&tmp, &file, false, true).map_err(|_| PublishUnknown)?;
+        let id = handle_key(&file).map_err(|_| PublishUnknown)?;
+        if key(&tmp, false).as_ref() != Ok(&id) {
+            return Err(PublishUnknown);
+        }
+        let written = check()
+            && file.write_all(&bytes).is_ok()
+            && check()
+            && file.sync_all().is_ok()
+            && check();
+        drop(file);
+        let pending = Record { id, bytes };
+        if !written
+            || self.audit_daily_state(Some(&tmp)).is_err()
+            || read_limited(&tmp, REISSUE_PENDING_LIMIT).as_ref() != Ok(&pending)
+            || !check()
+        {
+            if self.audit_daily_state(Some(&tmp)).is_ok()
+                && inspect_private_single_link_key(&tmp).as_ref() == Ok(&pending.id)
+                && fs::remove_file(&tmp).is_ok()
+                && self.verify_daily_state().is_ok()
+            {
+                return Err(Invalid);
+            }
+            return Err(PublishUnknown);
+        }
+        fs::hard_link(&tmp, &dest).map_err(|_| PublishUnknown)?;
+        if key(&tmp, false).as_ref() != Ok(&pending.id)
+            || key(&dest, false).as_ref() != Ok(&pending.id)
+            || !check()
+        {
+            return Err(PublishUnknown);
+        }
+        fs::remove_file(tmp).map_err(|_| PublishUnknown)?;
+        self.reissue_pending = Some(pending);
+        self.verify_daily_state().map_err(|_| PublishUnknown)
+    }
+
+    pub fn clear_reissue_pending(&mut self, check: impl FnOnce() -> bool) -> Result<()> {
+        self.verify_daily_state()?;
+        if self.reissue_pending.is_none() || !check() {
+            return Err(Invalid);
+        }
+        fs::remove_file(self.dir.join(REISSUE_PENDING)).map_err(|_| PublishUnknown)?;
+        self.reissue_pending = None;
+        self.verify_daily_state().map_err(|_| PublishUnknown)
+    }
+
+    /// Conditionally replaces `parked-v1.json` (or `parked-upgrade-v1.json` when `upgrade == true`)
+    /// with updated delivery digest during offline reissue completion.
+    pub fn replace_handoff_bytes(
+        &mut self,
+        upgrade: bool,
+        bytes: Vec<u8>,
+        check: impl Fn() -> bool,
+    ) -> Result<()> {
+        self.verify_daily_state()?;
+        let has_target = if upgrade {
+            self.upgrade_handoff.is_some()
+        } else {
+            self.handoff.is_some()
+        };
+        if !has_target
+            || self.reissue_pending.is_none()
+            || self.has_conflicting_state()
+            || bytes.is_empty()
+            || bytes.len() > HANDOFF_LIMIT
+            || !check()
+        {
+            return Err(Invalid);
+        }
+        let dest = self.dir.join(if upgrade {
+            UPGRADE_HANDOFF_NAME
+        } else {
+            HANDOFF_NAME
+        });
+        let tmp = self.dir.join(format!(".handoff-{}.tmp", Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(windows)]
+        win_acl::private_temp_file_options(&mut opts);
+        let mut file = opts.open(&tmp).map_err(|_| Invalid)?;
+        #[cfg(windows)]
+        win_acl::apply_user_only_file_dacl(&file, &tmp).map_err(|_| PublishUnknown)?;
+        verify_open_object(&tmp, &file, false, true).map_err(|_| PublishUnknown)?;
+        let id = handle_key(&file).map_err(|_| PublishUnknown)?;
+        if key(&tmp, false).as_ref() != Ok(&id) {
+            return Err(PublishUnknown);
+        }
+        let written = check()
+            && file.write_all(&bytes).is_ok()
+            && check()
+            && file.sync_all().is_ok()
+            && check();
+        drop(file);
+        let updated = Record { id, bytes };
+        if !written
+            || self.audit_daily_state(Some(&tmp)).is_err()
+            || read_limited(&tmp, HANDOFF_LIMIT).as_ref() != Ok(&updated)
+            || !check()
+        {
+            if self.audit_daily_state(Some(&tmp)).is_ok()
+                && inspect_private_single_link_key(&tmp).as_ref() == Ok(&updated.id)
+                && fs::remove_file(&tmp).is_ok()
+                && self.verify_daily_state().is_ok()
+            {
+                return Err(Invalid);
+            }
+            return Err(PublishUnknown);
+        }
+        fs::rename(&tmp, &dest).map_err(|_| PublishUnknown)?;
+        if upgrade {
+            self.upgrade_handoff = Some(updated);
+        } else {
+            self.handoff = Some(updated);
+        }
+        self.verify_daily_state().map_err(|_| PublishUnknown)
+    }
+
+    /// Publishes `parked-upgrade-v1.json` without overwriting, mutually exclusive with `parked-v1.json`.
+    pub fn publish_upgrade_handoff(
+        &mut self,
+        bytes: Vec<u8>,
+        deadline: Instant,
+        mut check: impl FnMut(&Self) -> bool,
+    ) -> Result<()> {
+        if self.record.is_none()
+            || self.dir_key.is_none()
+            || self.handoff.is_some()
+            || self.upgrade_handoff.is_some()
+            || self.pending.is_some()
+            || self.reissue_pending.is_some()
+            || bytes.is_empty()
+            || bytes.len() > HANDOFF_LIMIT
+        {
+            return Err(Invalid);
+        }
+        if self.inspect_strict_dir_entries()? == HandoffPresence::Present {
+            return Err(Conflict);
+        }
+        let dest = self.dir.join(UPGRADE_HANDOFF_NAME);
+        let tmp_name_str = format!(".parked-upgrade-{}.tmp", Uuid::new_v4());
+        let tmp = self.dir.join(&tmp_name_str);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(windows)]
+        win_acl::private_temp_file_options(&mut opts);
+        let mut file = opts.open(&tmp).map_err(|_| Invalid)?;
+        #[cfg(windows)]
+        win_acl::apply_user_only_file_dacl(&file, &tmp).map_err(|_| Invalid)?;
+        verify_open_object(&tmp, &file, false, true).map_err(|_| Invalid)?;
+        let id = handle_key(&file)?;
+        if key(&tmp, false)? != id {
+            return Err(Invalid);
+        }
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Invalid)?;
+        drop(file);
+        let pending = Record { id, bytes };
+        let result = (|| {
+            if !check(self) {
+                return Err(Invalid);
+            }
+            self.audit_daily_state(Some(&tmp))?;
+            if read_limited(&tmp, HANDOFF_LIMIT)? != pending {
+                return Err(Invalid);
+            }
+            if !missing(&dest)? {
+                return Err(Conflict);
+            }
+            if Instant::now() >= deadline {
+                return Err(Timeout);
+            }
+            match fs::hard_link(&tmp, &dest) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(Conflict),
+                Err(_) => Err(PublishUnknown),
+            }
+        })();
+        if let Err(e) = result {
+            if e != PublishUnknown
+                && self.verify_dirs().is_ok()
+                && read_limited(&tmp, HANDOFF_LIMIT).is_ok_and(|r| r == pending)
+            {
+                let _ = fs::remove_file(&tmp);
+            }
+            return Err(e);
+        }
+        if self.verify().is_err()
+            || key(&tmp, false).as_ref() != Ok(&pending.id)
+            || key(&dest, false).as_ref() != Ok(&pending.id)
+            || fs::remove_file(&tmp).is_err()
+        {
+            return Err(PublishUnknown);
+        }
+        self.upgrade_handoff = Some(pending);
+        if !check(self) || self.verify_daily_state().is_err() || Instant::now() >= deadline {
+            return Err(PublishUnknown);
+        }
+        Ok(())
+    }
+
+    /// Commits a resume pending record or target switch when working from `parked-upgrade-v1.json`.
+    pub fn commit_upgrade_resume(
+        &mut self,
+        bytes: Vec<u8>,
+        switch: bool,
+        check: impl Fn() -> bool,
+    ) -> Result<()> {
+        self.verify_daily_state()?;
+        if self.upgrade_handoff.is_none()
+            || self.handoff.is_some()
+            || self.reissue_pending.is_some()
+            || self.pending.is_some() != switch
+            || bytes.is_empty()
+            || bytes.len() > if switch { LIMIT } else { HANDOFF_LIMIT }
+            || !check()
+        {
+            return Err(Invalid);
+        }
+        let dest = self.dir.join(if switch { NAME } else { PENDING });
+        let tmp = self.dir.join(format!(".resume-{}.tmp", Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(windows)]
+        win_acl::private_temp_file_options(&mut opts);
+        let mut file = opts.open(&tmp).map_err(|_| Invalid)?;
+        #[cfg(windows)]
+        win_acl::apply_user_only_file_dacl(&file, &tmp).map_err(|_| PublishUnknown)?;
+        verify_open_object(&tmp, &file, false, true).map_err(|_| PublishUnknown)?;
+        let id = handle_key(&file).map_err(|_| PublishUnknown)?;
+        if key(&tmp, false).as_ref() != Ok(&id) {
+            return Err(PublishUnknown);
+        }
+        let written = check()
+            && file.write_all(&bytes).is_ok()
+            && check()
+            && file.sync_all().is_ok()
+            && check();
+        drop(file);
+        let pending = Record { id, bytes };
+        if !written
+            || self.audit_daily_state(Some(&tmp)).is_err()
+            || read(&tmp).as_ref() != Ok(&pending)
+            || !check()
+        {
+            if self.audit_daily_state(Some(&tmp)).is_ok()
+                && inspect_private_single_link_key(&tmp).as_ref() == Ok(&pending.id)
+                && fs::remove_file(&tmp).is_ok()
+                && self.verify_daily_state().is_ok()
+            {
+                return Err(Invalid);
+            }
+            return Err(PublishUnknown);
+        }
+        if switch {
+            fs::rename(&tmp, &dest).map_err(|_| PublishUnknown)?;
+            self.record = Some(pending);
+        } else {
+            fs::hard_link(&tmp, &dest).map_err(|_| PublishUnknown)?;
+            if key(&tmp, false).as_ref() != Ok(&pending.id)
+                || key(&dest, false).as_ref() != Ok(&pending.id)
+                || !check()
+            {
+                return Err(PublishUnknown);
+            }
+            fs::remove_file(tmp).map_err(|_| PublishUnknown)?;
+            self.pending = Some(pending);
+        }
+        self.verify_daily_state().map_err(|_| PublishUnknown)
+    }
+
+    pub fn finish_upgrade_resume_step(&mut self, check: impl FnOnce() -> bool) -> Result<()> {
+        self.verify_daily_state()?;
+        if self.pending.is_none() || self.reissue_pending.is_some() || !check() {
+            return Err(Invalid);
+        }
+        let (name, slot) = if self.upgrade_handoff.is_some() {
+            (UPGRADE_HANDOFF_NAME, &mut self.upgrade_handoff)
+        } else if self.handoff.is_some() {
+            (HANDOFF_NAME, &mut self.handoff)
+        } else {
+            (PENDING, &mut self.pending)
+        };
+        fs::remove_file(self.dir.join(name)).map_err(|_| PublishUnknown)?;
+        *slot = None;
+        self.verify_daily_state().map_err(|_| PublishUnknown)
+    }
+
+    pub fn discard_unpromoted_any(&mut self, check: impl FnOnce() -> bool) -> Result<()> {
+        self.verify_daily_state()?;
+        if (self.handoff.is_none() && self.upgrade_handoff.is_none())
+            || self.pending.is_none()
+            || self.reissue_pending.is_some()
+            || !check()
+        {
+            return Err(Invalid);
+        }
+        fs::remove_file(self.dir.join(PENDING)).map_err(|_| PublishUnknown)?;
+        self.pending = None;
+        self.verify_daily_state().map_err(|_| PublishUnknown)
     }
 
     pub fn load_resume(&mut self) -> Result<bool> {

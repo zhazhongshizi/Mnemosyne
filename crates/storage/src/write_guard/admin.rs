@@ -397,6 +397,7 @@ impl StorageHandle {
                 "SELECT g.auth_version,t.write_generation,c.issued_at_ms,c.expires_at_ms
                  FROM identity_agent_credentials c JOIN identity_project_grants g USING(principal_id)
                  CROSS JOIN security_clock t WHERE c.credential_id=?1 AND c.principal_id=?2
+                   AND c.credential_kind='legacy'
                    AND g.project_id=?3 AND g.scope='write' AND c.revoked_at_ms IS NULL AND c.expires_at_ms>?4",
                 params![credential,principal,project,now],
                 |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)),

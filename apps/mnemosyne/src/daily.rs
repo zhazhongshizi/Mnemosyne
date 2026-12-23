@@ -117,11 +117,19 @@ impl Profile {
     }
 }
 
+#[derive(Serialize)]
+pub(super) struct ReaderSummary {
+    pub(super) remaining_ms: Option<u64>,
+    pub(super) reissue_eligible: bool,
+    pub(super) next: &'static str,
+}
+
 pub(super) struct Outcome {
     pub(super) code: u8,
     pub(super) binding: &'static str,
     pub(super) reasons: Vec<String>,
     pub(super) client: Option<Client>,
+    pub(super) reader: Option<ReaderSummary>,
 }
 impl Outcome {
     fn error(code: u8, binding: &'static str, reason: &'static str) -> Self {
@@ -130,6 +138,7 @@ impl Outcome {
             binding,
             reasons: vec![reason.into()],
             client: None,
+            reader: None,
         }
     }
     fn fatal(reason: Fatal) -> Self {
@@ -146,16 +155,55 @@ impl Outcome {
             _ => "unavailable",
         };
         let line = if json {
-            serde_json::json!({"version":1,"action":action,"result":result,"binding":self.binding,"client":self.client,"reasons":self.reasons,"unobserved":OverviewUnobservedSection::unknown()}).to_string()
+            let mut obj = serde_json::json!({"version":1,"action":action,"result":result,"binding":self.binding,"client":self.client,"reasons":self.reasons,"unobserved":OverviewUnobservedSection::unknown()});
+            if action == "status"
+                && let Some(reader) = &self.reader
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("reader".into(), serde_json::json!(reader));
+            }
+            obj.to_string()
         } else {
             let message = match (self.code, self.reasons.first().map(String::as_str)) {
-                (0, _) => "目标与读方登记相符，使用前仍须核对客户端和审批。",
+                (0, _) => {
+                    if action == "status"
+                        && let Some(reader) = &self.reader
+                    {
+                        let rem = reader
+                            .remaining_ms
+                            .map(|ms| format!("{}s", ms / 1000))
+                            .unwrap_or_else(|| "unknown".into());
+                        let can = if reader.reissue_eligible {
+                            "是"
+                        } else {
+                            "否"
+                        };
+                        return if writeln!(
+                            io::stdout().lock(),
+                            "{result}  目标与读方登记相符（采样剩余 {rem}，可换证：{can}，下一步：{}），使用前仍须核对客户端和审批。",
+                            reader.next
+                        )
+                        .is_err()
+                        {
+                            ExitCode::FAILURE
+                        } else {
+                            ExitCode::from(self.code)
+                        };
+                    }
+                    "目标与读方登记相符，使用前仍须核对客户端和审批。"
+                }
                 (2, _) => "参数或输入无效，请核对命令与 v1 输入。",
                 (_, Some("profile_publish_unknown")) => {
                     "保存结果未确认，只用 daily status 对账，不要重发或删除档案。"
                 }
                 (_, Some("profile_missing")) => "未保存目标，请由受信管理端核对后首次保存。",
                 (_, Some("binding_changed")) => "绑定冲突，请核对启动记录和已有档案，未自动切换。",
+                (_, Some("reader_expired")) => {
+                    "只读凭据已过期（可换证），请退出旧桥并执行 daily reissue --confirm。"
+                }
+                (_, Some("reissue_pending")) => {
+                    "存在未决换证意图，请执行 daily reconcile --confirm 收尾，禁止重发。"
+                }
                 (3, _) => "读方条件不满足，请核对授权、凭据与交付记录。",
                 _ => "无法确认目标，请核对本地档案和服务状态。",
             };
@@ -211,6 +259,7 @@ pub(super) fn dispatch() -> Option<ExitCode> {
     let action = match args.get(i + 1).copied() {
         Some(b"status") => "status",
         Some(b"remember") => "remember",
+        Some(b"reissue") => return Some(park::reissue::dispatch(&args, json, entry)),
         Some(b"reconcile") => return Some(park::resume::reconcile::dispatch(&args, json, entry)),
         Some(b"resume") => return Some(park::resume::dispatch(&args, json, entry, false)),
         Some(b"park") => return Some(park::dispatch(&args, "park", json, entry)),
@@ -282,11 +331,22 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
         None
     };
     let mut store = Store::open()?;
-    match store.load_resume() {
-        Ok(true) if !remember => return Ok(park::resume::pending_status(&store, deadline).await),
-        Ok(true) => return Err(Outcome::error(3, "unknown", "pending")),
-        Err(_) => return Err(Outcome::error(1, "unknown", "resume_record_invalid")),
-        Ok(false) => {}
+    if store.load_daily_state().is_err() || store.has_conflicting_state() {
+        return Err(Outcome::error(1, "unknown", "resume_record_invalid"));
+    }
+    if store.reissue_pending().is_some() {
+        return if !remember {
+            Ok(park::reissue::pending_status(&store, deadline).await)
+        } else {
+            Err(Outcome::error(3, "unknown", "pending"))
+        };
+    }
+    if store.pending().is_some() {
+        return if !remember {
+            Ok(park::resume::pending_status(&store, deadline).await)
+        } else {
+            Err(Outcome::error(3, "unknown", "pending"))
+        };
     }
     let saved = store.bytes().map(Profile::parse).transpose()?;
     check_time(deadline)?;
@@ -297,7 +357,7 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
         && (explicit.as_ref().is_some_and(|q| q != query)
             || store.identities() != Some((&p.pins.app_base, &p.pins.profile_dir)))
     {
-        store.verify_resume()?;
+        store.verify_daily_state()?;
         check_time(deadline)?;
         return Err(Failure::Conflict.into());
     }
@@ -312,7 +372,7 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
         ]
     });
     let opened = OverviewControl::open_binding_before(query, expected, deadline).await;
-    store.verify_resume()?;
+    store.verify_daily_state()?;
     check_time(deadline)?;
     let ctrl = opened.map_err(|reason| {
         if reason == Fatal::TargetChanged {
@@ -323,31 +383,178 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
     })?;
     let paths = ctrl.paths();
     let [data, runtime, _, _, workspace] = ctrl.pinned_objects();
+    let runtime_base = paths.runtime_dir.parent().ok_or(Failure::Invalid)?;
     let targets = [
         (paths.data_dir.as_path(), data),
-        (paths.runtime_dir.parent().ok_or(Failure::Invalid)?, runtime),
+        (runtime_base, runtime),
         (ctrl.workspace_root(), workspace),
     ];
     store.separated(targets)?;
-    store.verify_resume()?;
-    check_time(deadline)?;
-    let report = overview::observe(query, &ctrl, deadline).await;
-    store.verify_resume()?;
+    store.verify_daily_state()?;
     check_time(deadline)?;
     let binding = if saved.is_some() {
         "existing"
     } else {
         "absent"
     };
-    if matches!(
-        report.result,
-        OverviewResultKind::Complete | OverviewResultKind::Partial
-    ) {
-        ctrl.verify_unchanged().map_err(Outcome::fatal)?;
-        store.separated(targets)?;
+
+    // On control 1.5 / v14, prefer the exact `daily-reader/v1` projection so >32
+    // credential history never causes false rejections and exact selector matching is enforced.
+    let mut reader_summary: Option<ReaderSummary> = None;
+    let client = if ctrl.control_protocol_version() == mnemosyne_protocol::CONTROL_PROTOCOL_VERSION
+    {
+        let local_data = paths.data_dir.clone();
+        let local_ws = ctrl.workspace_root().to_path_buf();
+        let local_ws_key = ctrl.workspace_object_key().to_owned();
+        let p_id = query.project_id;
+        let w_id = query.workspace_id;
+        let s_id = query.principal_id;
+        let local = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                crate::workspace_config::observe::observe_local(
+                    &local_data,
+                    &local_ws,
+                    &local_ws_key,
+                    p_id,
+                    w_id,
+                    s_id,
+                )
+            }),
+        )
+        .await
+        .map_err(|_| Outcome::fatal(Fatal::Timeout))?
+        .map_err(|_| Outcome::fatal(Fatal::RuntimeUnavailable))?;
+
+        let local_ready = local.receipt == OverviewReceiptState::Matched
+            && local.role == OverviewRoleKind::Read
+            && local.files == OverviewFilesState::Matched
+            && local.client != Client::Unknown
+            && saved
+                .as_ref()
+                .map(|p| p.client)
+                .is_none_or(|c| c == local.client);
+
+        let installed_selector = if local_ready {
+            crate::workspace_config::installed_reader(
+                ctrl.workspace_root(),
+                &paths.data_dir,
+                runtime_base,
+                local.client,
+            )
+        } else {
+            None
+        };
+
+        if let Some(selector) = installed_selector {
+            let delivery_binding = crate::workspace_config::compute_reader_delivery_binding(
+                query.project_id,
+                query.workspace_id,
+                query.principal_id,
+                ctrl.workspace_object_key(),
+            )
+            .ok_or_else(|| Outcome::fatal(Fatal::UnsafeTarget))?;
+            let req_id = uuid::Uuid::new_v4();
+            let proof_in = encode_workspace_proof_input(
+                req_id,
+                query.project_id,
+                query.workspace_id,
+                ctrl.workspace_canonical_path(),
+                ctrl.workspace_object_key(),
+            )
+            .ok_or_else(|| Outcome::fatal(Fatal::UnsafeTarget))?;
+            let mut proof_hex = String::with_capacity(64);
+            for b in <sha2::Sha256 as sha2::Digest>::digest(&proof_in) {
+                use std::fmt::Write as _;
+                let _ = write!(&mut proof_hex, "{b:02x}");
+            }
+            let facts = ctrl
+                .daily_reader(
+                    req_id,
+                    query.project_id,
+                    query.workspace_id,
+                    query.principal_id,
+                    selector,
+                    proof_hex,
+                    delivery_binding,
+                    deadline,
+                )
+                .await
+                .map_err(Outcome::fatal)?;
+            store.verify_daily_state()?;
+            ctrl.verify_unchanged().map_err(Outcome::fatal)?;
+            store.separated(targets)?;
+            check_time(deadline)?;
+            match facts.status {
+                mnemosyne_protocol::daily_reader::DailyReaderStatus::Active => {
+                    reader_summary = Some(ReaderSummary {
+                        remaining_ms: facts.remaining_ms_at_sample,
+                        reissue_eligible: facts.reissue_eligible,
+                        next: "none",
+                    });
+                    local.client
+                }
+                mnemosyne_protocol::daily_reader::DailyReaderStatus::Expired => {
+                    return Err(Outcome {
+                        code: 3,
+                        binding,
+                        reasons: vec!["reader_expired".into()],
+                        client: None,
+                        reader: Some(ReaderSummary {
+                            remaining_ms: Some(0),
+                            reissue_eligible: facts.reissue_eligible,
+                            next: if facts.reissue_eligible {
+                                "reissue"
+                            } else {
+                                "inspect"
+                            },
+                        }),
+                    });
+                }
+                mnemosyne_protocol::daily_reader::DailyReaderStatus::Blocked => {
+                    return Err(Outcome {
+                        code: 3,
+                        binding,
+                        reasons: facts.reasons,
+                        client: None,
+                        reader: Some(ReaderSummary {
+                            remaining_ms: facts.remaining_ms_at_sample,
+                            reissue_eligible: facts.reissue_eligible,
+                            next: "inspect",
+                        }),
+                    });
+                }
+            }
+        } else {
+            // Delivery not ready yet: fall back to E.2 overview to report exact missing/scope/clock/delivery reasons.
+            let report = overview::observe(query, &ctrl, deadline).await;
+            store.verify_daily_state()?;
+            check_time(deadline)?;
+            if matches!(
+                report.result,
+                OverviewResultKind::Complete | OverviewResultKind::Partial
+            ) {
+                ctrl.verify_unchanged().map_err(Outcome::fatal)?;
+                store.separated(targets)?;
+                check_time(deadline)?;
+            }
+            qualify(report, saved.as_ref().map(|p| p.client), binding)?
+        }
+    } else {
+        // Explicit 1.4/v13 compatibility observation path.
+        let report = overview::observe(query, &ctrl, deadline).await;
+        store.verify_daily_state()?;
         check_time(deadline)?;
-    }
-    let client = qualify(report, saved.as_ref().map(|p| p.client), binding)?;
+        if matches!(
+            report.result,
+            OverviewResultKind::Complete | OverviewResultKind::Partial
+        ) {
+            ctrl.verify_unchanged().map_err(Outcome::fatal)?;
+            store.separated(targets)?;
+            check_time(deadline)?;
+        }
+        qualify(report, saved.as_ref().map(|p| p.client), binding)?
+    };
     if saved.is_none() {
         store
             .prepare(deadline.into_std())
@@ -377,6 +584,7 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
         },
         reasons: vec![],
         client: Some(client),
+        reader: reader_summary,
     })
 }
 
@@ -400,6 +608,7 @@ pub(super) fn qualify(
                 binding,
                 reasons: report.reasons,
                 client: None,
+                reader: None,
             });
         }
         OverviewResultKind::Complete => {}
@@ -409,6 +618,7 @@ pub(super) fn qualify(
                 binding: "unknown",
                 reasons: report.reasons,
                 client: None,
+                reader: None,
             });
         }
     }
@@ -465,6 +675,7 @@ pub(super) fn qualify(
         binding,
         reasons,
         client: None,
+        reader: None,
     })
 }
 
@@ -512,7 +723,7 @@ mod tests {
                 backend: OverviewBackend::File,
                 storage: OverviewStorageSection {
                     state: OverviewStorageState::Healthy,
-                    schema: 13,
+                    schema: OVERVIEW_SCHEMA_VERSION,
                     integrity: true,
                     foreign_keys: true,
                     wal: true,

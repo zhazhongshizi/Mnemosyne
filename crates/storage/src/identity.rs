@@ -93,11 +93,109 @@ pub(crate) fn insert_agent_credential(
     issued: i64,
     expires: i64,
 ) -> Result<(), StorageError> {
+    insert_agent_credential_with_kind(
+        tx, principal, credential, verifier, backend, issued, expires, "legacy",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_agent_credential_with_kind(
+    tx: &Transaction<'_>,
+    principal: PrincipalId,
+    credential: CredentialId,
+    verifier: [u8; 32],
+    backend: &str,
+    issued: i64,
+    expires: i64,
+    credential_kind: &str,
+) -> Result<(), StorageError> {
     require_record(tx.execute(
-        "INSERT INTO identity_agent_credentials(credential_id, principal_id, verifier, backend, issued_at_ms, expires_at_ms)
-         SELECT ?1, principal_id, ?3, ?4, ?5, ?6 FROM identity_agents WHERE principal_id = ?2",
-        params![credential.0.to_string(), principal.0.to_string(), verifier.as_slice(), backend, issued, expires],
+        "INSERT INTO identity_agent_credentials(credential_id, principal_id, verifier, backend, issued_at_ms, expires_at_ms, credential_kind)
+         SELECT ?1, principal_id, ?3, ?4, ?5, ?6, ?7 FROM identity_agents WHERE principal_id = ?2",
+        params![credential.0.to_string(), principal.0.to_string(), verifier.as_slice(), backend, issued, expires, credential_kind],
     ).map_err(db)?)
+}
+
+/// Validates that a `scoped_reader` credential has a complete, intact binding matching
+/// the exact project, native workspace, single read grant at its bound auth_version,
+/// and optional absolute auth deadline. Never falls back to legacy authorization.
+pub(crate) fn scoped_reader_bound_project(
+    conn: &Connection,
+    credential_id: &str,
+    principal_id: &str,
+    now: i64,
+) -> Result<Option<(String, String, i64)>, StorageError> {
+    let binding = conn
+        .query_row(
+            "SELECT b.project_id, b.workspace_id, b.auth_version, b.auth_deadline_ms
+             FROM identity_reader_bindings b
+             WHERE b.credential_id = ?1 AND b.principal_id = ?2",
+            params![credential_id, principal_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db)?;
+    let Some((project_id, workspace_id, auth_version, auth_deadline_ms)) = binding else {
+        return Ok(None);
+    };
+    if auth_deadline_ms.is_some_and(|deadline| now >= deadline) {
+        return Ok(None);
+    }
+    let valid: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM identity_workspaces w
+                 WHERE w.workspace_id = ?1 AND w.project_id = ?2 AND w.environment = 'native'
+             ) AND EXISTS(
+                 SELECT 1 FROM identity_project_grants g
+                 WHERE g.principal_id = ?3 AND g.project_id = ?2
+                   AND g.scope = 'read' AND g.auth_version = ?4
+             ) AND NOT EXISTS(
+                 SELECT 1 FROM identity_project_grants g2
+                 WHERE g2.principal_id = ?3 AND g2.project_id <> ?2
+             )",
+            params![workspace_id, project_id, principal_id, auth_version],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if !valid {
+        return Ok(None);
+    }
+    Ok(Some((project_id, workspace_id, auth_version)))
+}
+
+fn revoke_scoped_readers_for_ids(
+    tx: &Transaction<'_>,
+    admin: PrincipalId,
+    cred_ids: &[String],
+) -> Result<(), StorageError> {
+    if cred_ids.is_empty() {
+        return Ok(());
+    }
+    let revoked_at = now_unix_ms().max(1);
+    for raw_id in cred_ids {
+        let changed = tx
+            .execute(
+                "UPDATE identity_agent_credentials SET revoked_at_ms = ?2
+                 WHERE credential_id = ?1 AND credential_kind = 'scoped_reader' AND revoked_at_ms IS NULL",
+                params![raw_id, revoked_at],
+            )
+            .map_err(db)?;
+        if changed != 0 {
+            let parsed = Uuid::parse_str(raw_id).map_err(|_| {
+                StorageError::IntegrityFailure("invalid bound credential id".into())
+            })?;
+            audit(tx, admin, "revoke_credential", parsed, None)?;
+        }
+    }
+    Ok(())
 }
 
 fn lookup_workspace(
@@ -155,15 +253,57 @@ impl StorageHandle {
             .map(|id| id.0.to_string())
             .unwrap_or_default();
         self.read_at_security_time(self.default_options(), move |conn, now| {
+            let cred_str = agent.credential_id.0.to_string();
+            let principal_str = agent.principal_id.0.to_string();
+            let kind: String = conn
+                .query_row(
+                    "SELECT credential_kind FROM identity_agent_credentials
+                     WHERE credential_id = ?1 AND principal_id = ?2
+                       AND revoked_at_ms IS NULL AND expires_at_ms > ?3",
+                    params![cred_str, principal_str, now],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db)?
+                .ok_or(StorageError::Unauthenticated)?;
+            if kind == "scoped_reader" {
+                let Some((bound_project, _, _)) =
+                    scoped_reader_bound_project(conn, &cred_str, &principal_str, now)?
+                else {
+                    return Err(StorageError::Unauthenticated);
+                };
+                if bound_project <= after {
+                    return Ok(ProjectPage {
+                        items: Vec::new(),
+                        next_after_project_id: None,
+                    });
+                }
+                let name: String = conn
+                    .query_row(
+                        "SELECT name FROM identity_projects WHERE project_id = ?1",
+                        [&bound_project],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db)?
+                    .ok_or(StorageError::Unauthenticated)?;
+                let project_id =
+                    ProjectId(Uuid::parse_str(&bound_project).map_err(|_| {
+                        StorageError::IntegrityFailure("invalid project id".into())
+                    })?);
+                return Ok(ProjectPage {
+                    items: vec![ProjectInfo { project_id, name }],
+                    next_after_project_id: None,
+                });
+            }
+            if kind != "legacy" {
+                return Err(StorageError::IntegrityFailure(
+                    "unknown credential kind".into(),
+                ));
+            }
             let mut stmt = conn.prepare_cached(LIST_PROJECTS).map_err(db)?;
             let mut rows = stmt
-                .query(params![
-                    agent.credential_id.0.to_string(),
-                    agent.principal_id.0.to_string(),
-                    now,
-                    after,
-                    limit + 1
-                ])
+                .query(params![cred_str, principal_str, now, after, limit + 1])
                 .map_err(db)?;
             let mut row = rows
                 .next()
@@ -361,15 +501,31 @@ impl StorageHandle {
         workspace_id: WorkspaceId,
     ) -> Result<(), StorageError> {
         self.write_tx(move |tx| {
+            let ws_str = workspace_id.0.to_string();
+            let bound_creds: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT b.credential_id
+                         FROM identity_reader_bindings b
+                         JOIN identity_agent_credentials c ON c.credential_id = b.credential_id
+                         WHERE b.workspace_id = ?1 AND c.revoked_at_ms IS NULL",
+                    )
+                    .map_err(db)?;
+                let rows = stmt
+                    .query_map([&ws_str], |row| row.get::<_, String>(0))
+                    .map_err(db)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+            };
             let project = tx
                 .query_row(
                     "DELETE FROM identity_workspaces WHERE workspace_id = ?1 RETURNING project_id",
-                    [workspace_id.0.to_string()],
+                    [&ws_str],
                     |row| id(row, 0).map(ProjectId),
                 )
                 .optional()
                 .map_err(db)?
                 .ok_or(StorageError::NotFound)?;
+            revoke_scoped_readers_for_ids(tx, admin, &bound_creds)?;
             audit(tx, admin, "unbind_workspace", workspace_id.0, Some(project))
         })
         .await
@@ -510,6 +666,23 @@ impl StorageHandle {
                 if changed != 0 {
                     let action = match scope { Scope::Read => "grant_read", Scope::Write => "grant_write" };
                     audit(tx, admin, action, principal.0, Some(project))?;
+                    // Revoke any active scoped_reader for this principal: either its bound
+                    // project grant changed, or an additional project grant was added.
+                    let bound_creds: Vec<String> = {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT b.credential_id
+                                 FROM identity_reader_bindings b
+                                 JOIN identity_agent_credentials c ON c.credential_id = b.credential_id
+                                 WHERE b.principal_id = ?1 AND c.revoked_at_ms IS NULL",
+                            )
+                            .map_err(db)?;
+                        let rows = stmt
+                            .query_map([&principal_text], |row| row.get::<_, String>(0))
+                            .map_err(db)?;
+                        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+                    };
+                    revoke_scoped_readers_for_ids(tx, admin, &bound_creds)?;
                 }
                 tx.query_row(
                     "SELECT session_id FROM identity_project_grants WHERE principal_id = ?1 AND project_id = ?2",
@@ -522,6 +695,21 @@ impl StorageHandle {
                 ).map_err(db)?;
                 if changed != 0 {
                     audit(tx, admin, "remove_grant", principal.0, Some(project))?;
+                    let bound_creds: Vec<String> = {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT b.credential_id
+                                 FROM identity_reader_bindings b
+                                 JOIN identity_agent_credentials c ON c.credential_id = b.credential_id
+                                 WHERE b.principal_id = ?1 AND b.project_id = ?2 AND c.revoked_at_ms IS NULL",
+                            )
+                            .map_err(db)?;
+                        let rows = stmt
+                            .query_map(params![principal_text, project_text], |row| row.get::<_, String>(0))
+                            .map_err(db)?;
+                        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+                    };
+                    revoke_scoped_readers_for_ids(tx, admin, &bound_creds)?;
                 }
                 Ok(None)
             }
@@ -534,21 +722,42 @@ impl StorageHandle {
         verifier: [u8; 32],
     ) -> Result<Option<AuthenticatedAgent>, StorageError> {
         self.read_at_security_time(self.default_options(), move |conn, now| {
+            let cred_str = credential_id.0.to_string();
             let record = conn
                 .query_row(
-                    "SELECT principal_id, verifier FROM identity_agent_credentials
+                    "SELECT principal_id, verifier, credential_kind FROM identity_agent_credentials
                  WHERE credential_id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2",
-                    params![credential_id.0.to_string(), now],
-                    |row| Ok((PrincipalId(id(row, 0)?), row.get::<_, [u8; 32]>(1)?)),
+                    params![cred_str, now],
+                    |row| {
+                        Ok((
+                            PrincipalId(id(row, 0)?),
+                            row.get::<_, [u8; 32]>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(db)?;
-            Ok(record
-                .filter(|(_, stored)| bool::from(stored.ct_eq(&verifier)))
-                .map(|(principal_id, _)| AuthenticatedAgent {
-                    principal_id,
-                    credential_id,
-                }))
+            let Some((principal_id, stored, kind)) = record else {
+                return Ok(None);
+            };
+            if !bool::from(stored.ct_eq(&verifier)) {
+                return Ok(None);
+            }
+            if kind == "scoped_reader" {
+                let principal_str = principal_id.0.to_string();
+                if scoped_reader_bound_project(conn, &cred_str, &principal_str, now)?.is_none() {
+                    return Ok(None);
+                }
+            } else if kind != "legacy" {
+                return Err(StorageError::IntegrityFailure(
+                    "unknown credential kind".into(),
+                ));
+            }
+            Ok(Some(AuthenticatedAgent {
+                principal_id,
+                credential_id,
+            }))
         })
         .await
     }
@@ -577,6 +786,36 @@ pub(crate) fn project_access(
     required: Scope,
     now: i64,
 ) -> Result<ProjectAccess, StorageError> {
+    let cred_str = agent.credential_id.0.to_string();
+    let principal_str = agent.principal_id.0.to_string();
+    let project_str = project_id.0.to_string();
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT credential_kind FROM identity_agent_credentials
+             WHERE credential_id = ?1 AND principal_id = ?2
+               AND revoked_at_ms IS NULL AND expires_at_ms > ?3",
+            params![cred_str, principal_str, now],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db)?;
+    let Some(kind) = kind else {
+        return Ok(ProjectAccess::Unauthenticated);
+    };
+    if kind == "scoped_reader" {
+        let Some((bound_project, _, _)) =
+            scoped_reader_bound_project(conn, &cred_str, &principal_str, now)?
+        else {
+            return Ok(ProjectAccess::Unauthenticated);
+        };
+        if required != Scope::Read || bound_project != project_str {
+            return Ok(ProjectAccess::Forbidden);
+        }
+    } else if kind != "legacy" {
+        return Err(StorageError::IntegrityFailure(
+            "unknown credential kind".into(),
+        ));
+    }
     let record = conn.query_row(
                 "SELECT p.name, a.agent_id, g.session_id, g.scope, t.write_generation
                  FROM identity_agent_credentials c JOIN identity_agents a ON a.principal_id = c.principal_id
@@ -585,7 +824,7 @@ pub(crate) fn project_access(
                  LEFT JOIN identity_projects p ON p.project_id = g.project_id
                  CROSS JOIN security_clock t
                  WHERE c.credential_id = ?1 AND c.principal_id = ?2 AND c.revoked_at_ms IS NULL AND c.expires_at_ms > ?5",
-                params![agent.credential_id.0.to_string(), agent.principal_id.0.to_string(), project_id.0.to_string(), required.as_str(), now],
+                params![cred_str, principal_str, project_str, required.as_str(), now],
                 |row| {
                     let Some(name) = row.get::<_, Option<String>>(0)? else {
                         return Ok(ProjectAccess::Forbidden);

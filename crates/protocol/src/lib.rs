@@ -12,6 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod daily_reader;
 pub mod identity;
 pub mod memory;
 pub mod overview;
@@ -23,11 +24,14 @@ pub const ENDPOINT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_PROTOCOL_MAJOR: u32 = 1;
 
 /// Current minor version of Mnemosyne's internal control & discovery protocol.
-pub const CONTROL_PROTOCOL_MINOR: u32 = 4;
+pub const CONTROL_PROTOCOL_MINOR: u32 = 5;
 pub mod write_guard;
 
 /// Canonical `"major.minor"` string of Mnemosyne's internal control protocol.
-pub const CONTROL_PROTOCOL_VERSION: &str = "1.4";
+pub const CONTROL_PROTOCOL_VERSION: &str = "1.5";
+
+/// Previous minor control protocol version accepted only on explicit compatibility paths.
+pub const PREVIOUS_CONTROL_PROTOCOL_VERSION: &str = "1.4";
 
 /// Default MCP Streamable HTTP mount path.
 pub const DEFAULT_MCP_PATH: &str = "/mcp";
@@ -295,6 +299,10 @@ pub struct DaemonStatusPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseCapabilities {
     #[serde(default)]
+    pub daily_reader_v1: bool,
+    #[serde(default)]
+    pub daily_reissue_v1: bool,
+    #[serde(default)]
     pub overview_v1: bool,
     #[serde(default)]
     pub project_write_permits_v1: bool,
@@ -352,12 +360,12 @@ mod tests {
             check_version_compatibility(CONTROL_PROTOCOL_VERSION).expect("local version valid");
         assert!(exact.exact_match);
 
-        let newer_minor = check_version_compatibility("1.5").expect("1.5 compatible");
+        let newer_minor = check_version_compatibility("1.6").expect("1.6 compatible");
         assert_eq!(newer_minor.peer_major, 1);
-        assert_eq!(newer_minor.peer_minor, 5);
+        assert_eq!(newer_minor.peer_minor, 6);
         assert!(!newer_minor.exact_match);
-        let older_minor = check_version_compatibility("1.2").expect("1.2 compatible");
-        assert_eq!(older_minor.peer_minor, 2);
+        let older_minor = check_version_compatibility("1.4").expect("1.4 compatible");
+        assert_eq!(older_minor.peer_minor, 4);
         assert!(!older_minor.exact_match);
 
         let major_err = check_version_compatibility("2.0").expect_err("2.0 incompatible");

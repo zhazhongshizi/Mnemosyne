@@ -5,11 +5,12 @@ use uuid::Uuid;
 
 use crate::{
     CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DaemonStatusPayload, EndpointMetadata,
-    write_guard::WriteOperation,
+    PREVIOUS_CONTROL_PROTOCOL_VERSION, write_guard::WriteOperation,
 };
 
 pub const OVERVIEW_VERSION: u64 = 1;
-pub const OVERVIEW_SCHEMA_VERSION: u32 = 13;
+pub const OVERVIEW_SCHEMA_VERSION: u32 = 14;
+pub const OVERVIEW_LEGACY_SCHEMA_VERSION: u32 = 13;
 pub const MAX_OVERVIEW_STDIN_BYTES: usize = 32 * 1024;
 pub const MAX_OVERVIEW_PATH_BYTES: usize = 4096;
 pub const MAX_OVERVIEW_REQUEST_BYTES: usize = 2048;
@@ -806,10 +807,16 @@ pub fn validate_overview_status(
         return Err(OverviewFatalReason::InvalidResponse);
     }
 
-    if status.control_protocol_version != CONTROL_PROTOCOL_VERSION
+    let is_current = status.control_protocol_version == CONTROL_PROTOCOL_VERSION;
+    let is_legacy = status.control_protocol_version == PREVIOUS_CONTROL_PROTOCOL_VERSION;
+    if (!is_current && !is_legacy)
         || !status.capabilities.singleton_daemon
         || !status.capabilities.project_write_permits_v1
         || !status.capabilities.overview_v1
+        || (is_current
+            && (!status.capabilities.daily_reader_v1 || !status.capabilities.daily_reissue_v1))
+        || (is_legacy
+            && (status.capabilities.daily_reader_v1 || status.capabilities.daily_reissue_v1))
     {
         return Err(OverviewFatalReason::Unsupported);
     }
@@ -818,7 +825,29 @@ pub fn validate_overview_status(
     // missing nullable keys, noncanonical UUIDs and positional arrays.
     let wire: serde_json::Value =
         serde_json::from_str(text).map_err(|_| OverviewFatalReason::InvalidResponse)?;
-    if serde_json::to_value(&status).map_err(|_| OverviewFatalReason::InvalidResponse)? != wire {
+    let expected_wire =
+        serde_json::to_value(&status).map_err(|_| OverviewFatalReason::InvalidResponse)?;
+    // Legacy 1.4 servers omit the newly added 1.5 capability flags; strip them when comparing.
+    let matches_wire = if is_legacy {
+        let mut normalized = expected_wire;
+        if let Some(caps) = normalized
+            .get_mut("capabilities")
+            .and_then(serde_json::Value::as_object_mut)
+            && wire
+                .get("capabilities")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|w| {
+                    !w.contains_key("daily_reader_v1") && !w.contains_key("daily_reissue_v1")
+                })
+        {
+            caps.remove("daily_reader_v1");
+            caps.remove("daily_reissue_v1");
+        }
+        normalized == wire
+    } else {
+        expected_wire == wire
+    };
+    if !matches_wire {
         return Err(OverviewFatalReason::InvalidResponse);
     }
     let expects_rotation = status.credential_backend != CredentialBackendKind::EnvOverride;
@@ -838,7 +867,12 @@ pub fn validate_overview_status(
     {
         return Err(OverviewFatalReason::Unhealthy);
     }
-    if status.storage.schema_version != OVERVIEW_SCHEMA_VERSION {
+    let expected_schema = if is_current {
+        OVERVIEW_SCHEMA_VERSION
+    } else {
+        OVERVIEW_LEGACY_SCHEMA_VERSION
+    };
+    if status.storage.schema_version != expected_schema {
         return Err(OverviewFatalReason::Unsupported);
     }
     Ok(())
@@ -905,12 +939,13 @@ pub struct OverviewStorageSection {
 impl OverviewStorageSection {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.state != OverviewStorageState::Healthy
-            || self.schema != OVERVIEW_SCHEMA_VERSION
+            || (self.schema != OVERVIEW_SCHEMA_VERSION
+                && self.schema != OVERVIEW_LEGACY_SCHEMA_VERSION)
             || !self.integrity
             || !self.foreign_keys
             || !self.wal
         {
-            return Err("overview storage section must represent a healthy v13 WAL database");
+            return Err("overview storage section must represent a healthy v13/v14 WAL database");
         }
         Ok(())
     }
@@ -928,10 +963,14 @@ pub struct OverviewServerSection {
 
 impl OverviewServerSection {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.instance != OverviewInstanceMatch::Matched
-            || self.control != CONTROL_PROTOCOL_VERSION
-        {
-            return Err("overview server section requires matched instance and control 1.4");
+        let valid_pair = (self.control == CONTROL_PROTOCOL_VERSION
+            && self.storage.schema == OVERVIEW_SCHEMA_VERSION)
+            || (self.control == PREVIOUS_CONTROL_PROTOCOL_VERSION
+                && self.storage.schema == OVERVIEW_LEGACY_SCHEMA_VERSION);
+        if self.instance != OverviewInstanceMatch::Matched || !valid_pair {
+            return Err(
+                "overview server section requires matched instance and paired control/schema",
+            );
         }
         self.storage.validate()?;
         self.facts.validate()
@@ -1314,7 +1353,7 @@ mod tests {
                 backend: OverviewBackend::File,
                 storage: OverviewStorageSection {
                     state: OverviewStorageState::Healthy,
-                    schema: 13,
+                    schema: OVERVIEW_SCHEMA_VERSION,
                     integrity: true,
                     foreign_keys: true,
                     wal: true,
@@ -1338,11 +1377,11 @@ mod tests {
             "reasons": [],
             "server": {
                 "instance": "matched",
-                "control": "1.4",
+                "control": "1.5",
                 "backend": "file",
                 "storage": {
                     "state": "healthy",
-                    "schema": 13,
+                    "schema": 14,
                     "integrity": true,
                     "foreign_keys": true,
                     "wal": true
@@ -1533,7 +1572,7 @@ mod tests {
                 backend: OverviewBackend::OsKeyring,
                 storage: OverviewStorageSection {
                     state: OverviewStorageState::Healthy,
-                    schema: 13,
+                    schema: OVERVIEW_SCHEMA_VERSION,
                     integrity: true,
                     foreign_keys: true,
                     wal: true,

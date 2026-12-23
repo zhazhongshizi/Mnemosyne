@@ -13,6 +13,7 @@ use crate::{
 
 mod admin;
 pub(crate) mod overview;
+pub(crate) mod reader;
 
 const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -52,6 +53,8 @@ pub(crate) fn authorize(
     let permit = tx.query_row(
         "SELECT p.permit_id, p.expires_at_ms, p.monotonic_cutoff_ms, ops.max_writes
          FROM project_write_permits p
+         JOIN identity_agent_credentials c ON c.credential_id = p.credential_id
+           AND c.principal_id = p.principal_id AND c.credential_kind = 'legacy'
          JOIN identity_project_grants g USING(project_id, principal_id, auth_version)
          JOIN security_clock t ON t.write_generation = p.write_generation
          LEFT JOIN project_write_permit_ops ops ON ops.permit_id = p.permit_id AND ops.operation = ?5

@@ -361,6 +361,8 @@ pub struct StorageWorker {
 fn open_resume_connection(
     open_path: &Path,
     previous: uuid::Uuid,
+    expected_schema: u32,
+    allow_previous_control: bool,
     check: Box<dyn Fn() -> bool + Send>,
     busy_timeout: Duration,
     autocheckpoint: u32,
@@ -389,11 +391,11 @@ fn open_resume_connection(
             .map_err(StorageError::from_rusqlite)?
         || crate::migration::application_id(&conn)? != crate::migration::DAEMON_APPLICATION_ID
         || crate::migration::validate_migration_ledger(&conn, crate::DAEMON_BOOTSTRAP_MIGRATIONS)?
-            != 13
+            != expected_schema
     {
         return Err(invalid());
     }
-    crate::write_guard::overview::resume_head(&conn, previous)?;
+    crate::write_guard::overview::resume_head(&conn, previous, allow_previous_control)?;
     let caps = crate::pragma::configure_existing(&conn, busy_timeout, autocheckpoint, true, true)?;
     if conn
         .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
@@ -411,7 +413,12 @@ fn open_resume_connection(
 
     Ok((conn, caps))
 }
-type ResumeOpen = (uuid::Uuid, Box<dyn Fn() -> bool + Send>);
+struct ResumeOpen {
+    previous: uuid::Uuid,
+    expected_schema: u32,
+    allow_previous_control: bool,
+    check: Box<dyn Fn() -> bool + Send>,
+}
 impl StorageWorker {
     /// Opens the file-backed SQLite database on a dedicated named OS thread, configures WAL + FK,
     /// registers `progress_handler`, and returns the worker lifecycle owner.
@@ -441,11 +448,46 @@ impl StorageWorker {
         previous: uuid::Uuid,
         check: impl Fn() -> bool + Send + 'static,
     ) -> Result<(Self, SqliteCapabilities), StorageError> {
+        Self::open_resume_with_options(config, lifetime_guard, previous, false, check)
+    }
+
+    pub fn open_resume_with_options(
+        config: StorageConfig,
+        lifetime_guard: impl Send + 'static,
+        previous: uuid::Uuid,
+        allow_previous_control: bool,
+        check: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(Self, SqliteCapabilities), StorageError> {
         Self::open_mode(
             config,
             lifetime_guard,
             crate::clock::SystemClock::new(),
-            Some((previous, Box::new(check))),
+            Some(ResumeOpen {
+                previous,
+                expected_schema: crate::migration::CURRENT_DAEMON_SCHEMA_VERSION,
+                allow_previous_control,
+                check: Box::new(check),
+            }),
+        )
+    }
+
+    /// Opens an existing v13 database for explicit in-place v13 -> v14 upgrade maintenance.
+    pub fn open_maintenance_upgrade_v13(
+        config: StorageConfig,
+        lifetime_guard: impl Send + 'static,
+        previous: uuid::Uuid,
+        check: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(Self, SqliteCapabilities), StorageError> {
+        Self::open_mode(
+            config,
+            lifetime_guard,
+            crate::clock::SystemClock::new(),
+            Some(ResumeOpen {
+                previous,
+                expected_schema: crate::migration::PREVIOUS_DAEMON_SCHEMA_VERSION,
+                allow_previous_control: true,
+                check: Box::new(check),
+            }),
         )
     }
     fn open_mode(
@@ -501,8 +543,16 @@ impl StorageWorker {
                 let _owned = ownership_guard;
                 let _exit = WorkerExit(worker_admission.clone());
                 let init_outcome = (|| -> Result<(Connection, Arc<ExecutionGate>, SqliteCapabilities), StorageError> {
-                    let (mut conn, caps) = if let Some((previous, check)) = resume {
-                        open_resume_connection(&open_path, previous, check, busy_timeout, autocheckpoint)?
+                    let (mut conn, caps) = if let Some(resume_open) = resume {
+                        open_resume_connection(
+                            &open_path,
+                            resume_open.previous,
+                            resume_open.expected_schema,
+                            resume_open.allow_previous_control,
+                            resume_open.check,
+                            busy_timeout,
+                            autocheckpoint,
+                        )?
                     } else {
                         let conn = Connection::open(&open_path).map_err(StorageError::from_rusqlite)?;
                         let caps = configure_connection_for_worker(&conn, busy_timeout, autocheckpoint, durable_wal)?;
@@ -1302,10 +1352,10 @@ mod resume_tests {
             std::fs::remove_file(side).unwrap();
         }
         for sql in [
-            "PRAGMA user_version=12",
-            "PRAGMA user_version=14",
-            "PRAGMA user_version=13;UPDATE daemon_lifecycle_ledger SET control_protocol_version='1.3'",
-            "UPDATE daemon_lifecycle_ledger SET control_protocol_version='1.4';DELETE FROM schema_migrations WHERE version=2",
+            "PRAGMA user_version=13",
+            "PRAGMA user_version=15",
+            "PRAGMA user_version=14;UPDATE daemon_lifecycle_ledger SET control_protocol_version='1.4'",
+            "UPDATE daemon_lifecycle_ledger SET control_protocol_version='1.5';DELETE FROM schema_migrations WHERE version=2",
         ] {
             Connection::open(&path).unwrap().execute_batch(sql).unwrap();
             let bytes = std::fs::read(&path).unwrap();
