@@ -1298,7 +1298,8 @@ async fn group_c_scoped_reader_permissions_and_non_revival() {
 #[tokio::test]
 async fn group_f_v13_to_v14_inplace_upgrade_rollback_future_version_and_readonly_precheck() {
     let dir = IsolatedTempDir::new("e3c-group-f").unwrap();
-    let db_path = dir.path().join("mnemosyne.db");
+    let root = dir.path().canonicalize().unwrap();
+    let db_path = root.join("mnemosyne.db");
     let clock = ControlledClock::new();
     // Anchor fixture slightly before real wall clock so `open_maintenance_upgrade_v13`
     // (which uses SystemClock) sees a valid monotonic forward progression within 7 days.
@@ -1464,8 +1465,8 @@ async fn group_f_v13_to_v14_inplace_upgrade_rollback_future_version_and_readonly
         )
     };
 
-    assert!(!dir.path().join("mnemosyne.db-wal").exists());
-    assert!(!dir.path().join("mnemosyne.db-shm").exists());
+    assert!(!root.join("mnemosyne.db-wal").exists());
+    assert!(!root.join("mnemosyne.db-shm").exists());
 
     let ws_path = "/synthetic/v13-ws";
     let ws_key = "1:501";
@@ -1492,8 +1493,8 @@ async fn group_f_v13_to_v14_inplace_upgrade_rollback_future_version_and_readonly
         )
         .is_err()
     );
-    assert!(!dir.path().join("mnemosyne.db-wal").exists());
-    assert!(!dir.path().join("mnemosyne.db-shm").exists());
+    assert!(!root.join("mnemosyne.db-wal").exists());
+    assert!(!root.join("mnemosyne.db-shm").exists());
 
     // 3) Explicit v13 upgrade read-only precheck MUST succeed with ZERO sidecars!
     let pre = precheck_offline_resume_readonly_with_clock(
@@ -1512,8 +1513,8 @@ async fn group_f_v13_to_v14_inplace_upgrade_rollback_future_version_and_readonly
     assert_eq!(pre.boot_control_version, PREVIOUS_CONTROL_PROTOCOL_VERSION);
     assert_eq!(pre.facts.status, DailyReaderStatus::Active);
     assert_eq!(pre.facts.credential_kind, DailyReaderCredentialKind::Legacy);
-    assert!(!dir.path().join("mnemosyne.db-wal").exists());
-    assert!(!dir.path().join("mnemosyne.db-shm").exists());
+    assert!(!root.join("mnemosyne.db-wal").exists());
+    assert!(!root.join("mnemosyne.db-shm").exists());
 
     // 4) Failed v14 migration MUST roll back cleanly, leaving intact v13!
     const BROKEN_V14: &[Migration] = &{
