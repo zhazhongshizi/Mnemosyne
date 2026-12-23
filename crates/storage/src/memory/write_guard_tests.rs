@@ -672,12 +672,12 @@ fn v13_transaction_rolls_back_and_old_ledger_cannot_open_it() {
         crate::apply_migrations(conn, DAEMON_BOOTSTRAP_MIGRATIONS)
             .unwrap()
             .applied_versions,
-        [13]
+        [13, 14]
     );
     assert!(matches!(
         crate::apply_migrations(conn, old),
         Err(StorageError::UnsupportedSchemaVersion {
-            found: 13,
+            found: 14,
             max_supported: 12
         })
     ));

@@ -242,6 +242,8 @@ async fn protected_http_and_stdio_share_receipts_and_budget() {
     assert!(await_daemon_exit(&mut daemon).unwrap().success());
 }
 
+// Historical CI `--exact` entry point: verifies the fixed v12 baseline binary rejects
+// the latest schema produced by the current Daemon (both clean shutdown and WAL).
 #[test]
 #[ignore = "requires the real v12 binary built from the fixed baseline"]
 fn real_v12_binary_rejects_v13_database_and_v13_wal() {
@@ -338,10 +340,11 @@ fn real_v12_binary_rejects_v13_database_and_v13_wal() {
             &mut stderr,
         )
         .unwrap();
-        assert!(
-            stderr.contains("database schema version 13 exceeds maximum supported version 12"),
-            "{stderr}"
+        let expected_err = format!(
+            "database schema version {} exceeds maximum supported version 12",
+            mnemosyne_protocol::overview::OVERVIEW_SCHEMA_VERSION
         );
+        assert!(stderr.contains(&expected_err), "{stderr}");
         assert_ne!(run_cli_args(&dir, Some(&runtime), None, &["status"]).0, 0);
 
         let mut latest = foreground_daemon(&dir, Some(&runtime));
@@ -390,7 +393,7 @@ async fn enable_timeout_reconciles_by_project_without_sending_enable_again() {
     let status = json!({"instance_id":id,"control_protocol_version":CONTROL_PROTOCOL_VERSION,
         "http_addr":addr,"credential_backend":backend,"credential_generation":1,"rejected_connections":0,
         "storage":{"sqlite_version":"fixture","journal_mode":"wal","foreign_keys_enabled":true,
-            "integrity_ok":true,"schema_version":13},
+            "integrity_ok":true,"schema_version":14},
         "capabilities":{"singleton_daemon":true,"streamable_http_mcp":true,"stdio_bridge":true,
             "credential_rotation":true,"project_memory_crud":true,"project_write_permits_v1":true}
     });

@@ -8,13 +8,17 @@ use axum::{
 };
 use mnemosyne_protocol::{
     CredentialBackendKind, ErrorCode,
-    identity::{PrincipalId, ProjectId, WorkspaceId},
+    daily_reader::{
+        DAILY_READER_VERSION, DailyReaderRequest, DailyReaderResponse,
+        MAX_DAILY_READER_REQUEST_BYTES, MAX_DAILY_READER_RESPONSE_BYTES,
+    },
+    identity::{CredentialId, PrincipalId, ProjectId, WorkspaceId},
     overview::{
         MAX_OVERVIEW_REQUEST_BYTES, MAX_OVERVIEW_RESPONSE_BYTES, OVERVIEW_VERSION, OverviewRequest,
         OverviewResponse,
     },
 };
-use mnemosyne_storage::StorageError;
+use mnemosyne_storage::{ReaderTarget, StorageError};
 
 use crate::{
     AuthenticatedGeneration, SharedDaemonState, json_error_response, management_busy,
@@ -29,8 +33,8 @@ fn is_supported_overview_backend(backend: CredentialBackendKind) -> bool {
 }
 
 /// Detects a well-formed, duplicate-key-free JSON request object targeting an unsupported
-/// future `version >= 2` without echoing any input content.
-fn has_unsupported_future_version(text: &str) -> bool {
+/// future `version > max_supported` without echoing any input content.
+pub(crate) fn has_unsupported_future_version_above(text: &str, max_supported: u64) -> bool {
     use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
     use std::collections::BTreeSet;
 
@@ -112,7 +116,11 @@ fn has_unsupported_future_version(text: &str) -> bool {
     serde_json::from_str::<UniqueKeyProbe>(text)
         .ok()
         .and_then(|probe| probe.0)
-        .is_some_and(|v| v > OVERVIEW_VERSION)
+        .is_some_and(|v| v > max_supported)
+}
+
+fn has_unsupported_future_version(text: &str) -> bool {
+    has_unsupported_future_version_above(text, OVERVIEW_VERSION)
 }
 
 pub(crate) async fn handle_overview(
@@ -273,6 +281,165 @@ pub(crate) async fn handle_overview(
         );
     }
 
+    (StatusCode::OK, [(CONTENT_TYPE, "application/json")], bytes).into_response()
+}
+
+pub(crate) async fn handle_daily_reader(
+    State(state): State<Arc<SharedDaemonState>>,
+    Extension(generation): Extension<AuthenticatedGeneration>,
+    body: Bytes,
+) -> Response {
+    if body.len() > MAX_DAILY_READER_REQUEST_BYTES {
+        return json_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::InvalidArgument,
+            "invalid or oversized request body",
+        );
+    }
+    let Some(text) = std::str::from_utf8(&body)
+        .ok()
+        .filter(|text| text.trim_start().starts_with('{'))
+    else {
+        return json_error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidArgument,
+            "invalid daily reader request",
+        );
+    };
+    let req = match serde_json::from_str::<DailyReaderRequest>(text) {
+        Ok(req) if req.version == DAILY_READER_VERSION => req,
+        Ok(req) if req.version > DAILY_READER_VERSION => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::Unsupported,
+                "unsupported daily reader request version",
+            );
+        }
+        Ok(_) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidArgument,
+                "invalid daily reader request",
+            );
+        }
+        Err(_) if has_unsupported_future_version_above(text, DAILY_READER_VERSION) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::Unsupported,
+                "unsupported daily reader request version",
+            );
+        }
+        Err(_) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidArgument,
+                "invalid daily reader request",
+            );
+        }
+    };
+
+    let Ok(_operation) = state.management.clone().try_lock_owned() else {
+        return management_busy();
+    };
+    let Some(backend) = state.management_backend(generation) else {
+        return stale_management_request();
+    };
+    if !is_supported_overview_backend(backend) {
+        return json_error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::Unsupported,
+            "daily reader requires a daemon-managed file or os-keyring backend",
+        );
+    }
+    if req.expected_instance != state.instance_id || req.expected_generation.get() != generation.0 {
+        return json_error_response(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            "daemon instance or credential generation changed",
+        );
+    }
+
+    let target = ReaderTarget {
+        project_id: ProjectId(req.project_id),
+        workspace_id: WorkspaceId(req.workspace_id),
+        principal_id: PrincipalId(req.principal_id),
+        credential_id: CredentialId(req.credential_id),
+        delivery_binding: req.delivery_binding,
+    };
+    let facts = match state
+        .storage_handle
+        .daily_reader_facts(req.request_id, target, req.workspace_proof)
+        .await
+    {
+        Ok(facts) => facts,
+        Err(StorageError::Backpressure { .. }) => {
+            return json_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::RateLimited,
+                "storage queue is full",
+            );
+        }
+        Err(StorageError::QueueTimeout { .. } | StorageError::ExecutionTimeout { .. }) => {
+            return json_error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                ErrorCode::Unavailable,
+                "daily reader storage read timed out",
+            );
+        }
+        Err(_) => {
+            return json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "daily reader storage read failed",
+            );
+        }
+    };
+
+    let Some(post_backend) = state.management_backend(generation) else {
+        return stale_management_request();
+    };
+    if post_backend != backend
+        || req.expected_instance != state.instance_id
+        || req.expected_generation.get() != generation.0
+    {
+        return json_error_response(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            "daemon instance or credential generation changed",
+        );
+    }
+
+    let response = DailyReaderResponse {
+        version: DAILY_READER_VERSION,
+        request_id: req.request_id,
+        instance_id: state.instance_id,
+        credential_generation: generation.0,
+        facts,
+    };
+    if response
+        .validate(req.request_id, state.instance_id, generation.0)
+        .is_err()
+    {
+        return json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "daily reader response failed validation",
+        );
+    }
+    let Ok(bytes) = serde_json::to_vec(&response) else {
+        return json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "daily reader response serialization failed",
+        );
+    };
+    if bytes.len() > MAX_DAILY_READER_RESPONSE_BYTES {
+        return json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "daily reader response exceeded size limit",
+        );
+    }
     (StatusCode::OK, [(CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 

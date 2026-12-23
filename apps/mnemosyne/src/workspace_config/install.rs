@@ -603,6 +603,246 @@ fn publish(
     Ok(())
 }
 
+/// Conditionally replaces an already-installed read-only workspace delivery (Codex or
+/// Antigravity) during explicit reissue or forward reconciliation, under an already-held
+/// exclusive `workspace-config.lock`.
+///
+/// Permits ONLY selector-driven changes (exact old bytes -> exact new bytes). Rejects any
+/// user edits, unknown files, wrong ownership, or parent/root drift. Also supports
+/// idempotent forward-completion if some or all files already match `expected_new_files`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replace_installed_reader_with_held_lock(
+    held_lock: super::observe::HeldLockRef<'_>,
+    data_dir: &Path,
+    runtime_base: &Path,
+    workspace_root: &Path,
+    workspace_object_key: &str,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    principal_id: Uuid,
+    client_kind: mnemosyne_protocol::overview::OverviewClientKind,
+    new_selector: Uuid,
+    expected_old_delivery_sha256: &str,
+    expected_old_digests: &[String],
+    expected_new_files: &[String],
+    allow_forward_reconcile: bool,
+) -> Result<super::observe::HeldDeliverySnapshot> {
+    let (client, delivery) = match client_kind {
+        mnemosyne_protocol::overview::OverviewClientKind::Codex => (Client::Codex, Delivery::Codex),
+        mnemosyne_protocol::overview::OverviewClientKind::Antigravity => {
+            (Client::Antigravity, Delivery::Plugin)
+        }
+        mnemosyne_protocol::overview::OverviewClientKind::Unknown => return Err(CONFLICT),
+    };
+    let layout = adapters::layout(delivery, Role::Read);
+    if layout.len() != expected_old_digests.len() || layout.len() != expected_new_files.len() {
+        return Err(CONFLICT);
+    }
+    verify_readonly_installed_dirs(workspace_root, workspace_object_key, client_kind)?;
+
+    let record_path = data_dir.join(RECORD);
+    let record_key_before = managed_key(&record_path, false).map_err(|_| CONFLICT)?;
+    let record_bytes = read_private_file_checked(&record_path, 4096).map_err(|_| CONFLICT)?;
+    if managed_key(&record_path, false).ok().as_deref() != Some(record_key_before.as_str()) {
+        return Err(CONFLICT);
+    }
+    let receipt: Receipt = serde_json::from_slice(&record_bytes).map_err(|_| CONFLICT)?;
+    let expected_principal_hash = digest(principal_id.as_bytes());
+    if receipt.client != client
+        || receipt.role != Role::Read
+        || receipt.project != project_id
+        || receipt.workspace != workspace_id
+        || receipt.source_key != workspace_object_key
+        || receipt.root_key != workspace_object_key
+        || receipt.principal_hash != expected_principal_hash
+        || receipt.files.len() != layout.len()
+    {
+        return Err(CONFLICT);
+    }
+    let binding_path = data_dir.join(format!("workspace-role-{expected_principal_hash}.json"));
+    let binding_key_before = managed_key(&binding_path, false).map_err(|_| CONFLICT)?;
+    let binding_bytes = read_private_file_checked(&binding_path, 256).map_err(|_| CONFLICT)?;
+    let expected_binding =
+        serde_json::to_vec(&(project_id, receipt.client, receipt.role)).map_err(|_| CONFLICT)?;
+    if binding_bytes != expected_binding
+        || managed_key(&binding_path, false).ok().as_deref() != Some(binding_key_before.as_str())
+    {
+        return Err(CONFLICT);
+    }
+    let record_sha256 = digest(&record_bytes);
+    let binding_sha256 = digest(&binding_bytes);
+    let compact_delivery = serde_json::to_vec(&[
+        record_key_before.as_str(),
+        record_sha256.as_str(),
+        binding_key_before.as_str(),
+        binding_sha256.as_str(),
+    ])
+    .map_err(|_| CONFLICT)?;
+    let current_delivery_sha256 = digest(&compact_delivery);
+
+    let parent = workspace_root
+        .join(layout[0])
+        .parent()
+        .ok_or(PATH)?
+        .to_path_buf();
+    if managed_key(&parent, true).map_err(|_| CONFLICT)? != receipt.parent_key {
+        return Err(CONFLICT);
+    }
+
+    let new_digests: Vec<String> = expected_new_files
+        .iter()
+        .map(|s| digest(s.as_bytes()))
+        .collect();
+
+    let receipt_matches_old = current_delivery_sha256 == expected_old_delivery_sha256
+        && receipt
+            .files
+            .iter()
+            .zip(expected_old_digests)
+            .all(|((_, r_dig), old_dig)| r_dig == old_dig);
+    let receipt_matches_new = allow_forward_reconcile
+        && receipt
+            .files
+            .iter()
+            .zip(&new_digests)
+            .all(|((_, r_dig), new_dig)| r_dig == new_dig);
+    if !receipt_matches_old && !receipt_matches_new {
+        return Err(CONFLICT);
+    }
+
+    // Strictly verify every managed file's object key AND digest against the exact allowed
+    // state (rejecting same-content-different-object replacements and drifted targets!).
+    let mut current_identities = Vec::with_capacity(layout.len());
+    for (i, rel_name) in layout.iter().enumerate() {
+        let target_path = workspace_root.join(rel_name);
+        let (cur_key, cur_digest) = identity(&target_path)?;
+        if receipt_matches_new {
+            if cur_key != receipt.files[i].0 || cur_digest != new_digests[i] {
+                return Err(CONFLICT);
+            }
+        } else if expected_old_digests[i] == new_digests[i] {
+            // Unchanged files (e.g. Antigravity plugin.json) MUST keep exact original object identity.
+            if cur_key != receipt.files[i].0 || cur_digest != expected_old_digests[i] {
+                return Err(CONFLICT);
+            }
+        } else if cur_digest == expected_old_digests[i] {
+            if cur_key != receipt.files[i].0 {
+                return Err(CONFLICT);
+            }
+        } else if allow_forward_reconcile && cur_digest == new_digests[i] {
+            if cur_key == receipt.files[i].0 {
+                return Err(CONFLICT);
+            }
+        } else {
+            return Err(CONFLICT);
+        }
+        current_identities.push((cur_key, cur_digest));
+    }
+
+    // Conditionally replace only files whose digest is not yet equal to `new_digests[i]`.
+    let staging = workspace_root
+        .join(".git")
+        .join(format!("mnemosyne-reissue-{}", Uuid::new_v4()));
+    let needs_write = current_identities
+        .iter()
+        .zip(&new_digests)
+        .any(|((_, cur), target)| cur != target);
+
+    let mut final_files = current_identities;
+    if needs_write {
+        ensure_private_dir(&staging).map_err(|_| BLOCK)?;
+        let mut staged_paths = Vec::new();
+        let replace_res = (|| -> Result<()> {
+            for (i, rel_name) in layout.iter().enumerate() {
+                if final_files[i].1 == new_digests[i] {
+                    continue;
+                }
+                let stage_file = staging.join(i.to_string());
+                write_private_file_atomic(&stage_file, expected_new_files[i].as_bytes())
+                    .map_err(|_| BLOCK)?;
+                let staged_id = identity(&stage_file)?;
+                if staged_id.1 != new_digests[i] {
+                    return Err(BLOCK);
+                }
+                staged_paths.push(stage_file.clone());
+                let dest = workspace_root.join(rel_name);
+                // Re-verify parent directory AND exact target file object identity + digest
+                // immediately before atomic rename so a drifted target is never overwritten.
+                if managed_key(&parent, true).ok().as_ref() != Some(&receipt.parent_key)
+                    || identity(&dest).ok().as_ref() != Some(&final_files[i])
+                {
+                    return Err(CONFLICT);
+                }
+                fs::rename(&stage_file, &dest).map_err(|_| BLOCK)?;
+                let verified = identity(&dest)?;
+                if verified.1 != new_digests[i] {
+                    return Err(BLOCK);
+                }
+                final_files[i] = verified;
+            }
+            Ok(())
+        })();
+        for path in staged_paths {
+            if !absent(&path) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let _ = fs::remove_dir(&staging);
+        replace_res?;
+    }
+
+    // Conditionally update workspace-config-v1.json only if its exact pre-verified object & bytes
+    // are still intact and its file entries don't yet match `final_files`.
+    if receipt.files != final_files {
+        if managed_key(&record_path, false).ok().as_deref() != Some(record_key_before.as_str())
+            || read_private_file_checked(&record_path, 4096)
+                .ok()
+                .as_deref()
+                != Some(record_bytes.as_slice())
+            || managed_key(&binding_path, false).ok().as_deref()
+                != Some(binding_key_before.as_str())
+        {
+            return Err(CONFLICT);
+        }
+        let updated_receipt = Receipt {
+            client: receipt.client,
+            role: receipt.role,
+            project: receipt.project,
+            workspace: receipt.workspace,
+            source_key: receipt.source_key,
+            root_key: receipt.root_key,
+            parent_key: receipt.parent_key,
+            principal_hash: receipt.principal_hash,
+            files: final_files,
+        };
+        let bytes = serde_json::to_vec(&updated_receipt).map_err(|_| BLOCK)?;
+        write_private_file_atomic(&record_path, &bytes).map_err(|_| BLOCK)?;
+    }
+
+    // Final strict verification under held lock + installed_reader exact selector check.
+    verify_readonly_installed_dirs(workspace_root, workspace_object_key, client_kind)?;
+    let (local, snapshot) = super::observe::observe_local_with_held_lock(
+        held_lock,
+        data_dir,
+        workspace_root,
+        workspace_object_key,
+        project_id,
+        workspace_id,
+        principal_id,
+    );
+    let snap = snapshot.ok_or(BLOCK)?;
+    if local.receipt != mnemosyne_protocol::overview::OverviewReceiptState::Matched
+        || local.files != mnemosyne_protocol::overview::OverviewFilesState::Matched
+        || local.role != mnemosyne_protocol::overview::OverviewRoleKind::Read
+        || local.client != client_kind
+        || super::installed_reader(workspace_root, data_dir, runtime_base, client_kind)
+            != Some(new_selector)
+    {
+        return Err(BLOCK);
+    }
+    Ok(snap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

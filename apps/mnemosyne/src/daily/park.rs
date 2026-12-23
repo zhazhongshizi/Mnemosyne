@@ -4,6 +4,8 @@
 //! Trusted local operator only. Never creates `F`, locks, or config files;
 //! never reads ordinary credentials, opens SQLite, or retries shutdown.
 
+#[path = "reissue.rs"]
+pub(super) mod reissue;
 #[path = "resume.rs"]
 pub(super) mod resume;
 use std::{
@@ -278,8 +280,14 @@ impl Report {
                 ("park", ParkResult::Parked, "verified") => {
                     "已确认停机并保存可核对交接，下一步无需操作（不代表已获重启许可）。"
                 }
+                ("park", ParkResult::Parked, "upgrade_handoff") => {
+                    "已确认 v13 停机并保存升级交接，请使用新版程序执行 daily resume --upgrade --reissue --confirm。"
+                }
                 ("parked", ParkResult::Parked, "observed") => {
                     "离线证据确认停机且交接匹配（不证明发起方或重启许可），下一步无需操作。"
+                }
+                ("parked", ParkResult::Parked, "upgrade_handoff") => {
+                    "离线证据确认 v13 升级停机交接匹配，普通 resume 不接受此交接，请执行 daily resume --upgrade --reissue --confirm。"
                 }
                 (_, ParkResult::Invalid, _) => "未请求停机，交接未核验，请检查命令参数与确认开关。",
                 (_, ParkResult::Unknown, "stop_unknown") => {
@@ -389,16 +397,23 @@ pub(super) fn dispatch(
     json: bool,
     entry: Instant,
 ) -> ExitCode {
-    let valid = matches!(
-        args.strip_prefix(&[b"--json".as_slice()]).unwrap_or(args),
-        [b"daily", b"park", b"--confirm"] | [b"daily", b"parked"]
-    );
+    let stripped = args.strip_prefix(&[b"--json".as_slice()]).unwrap_or(args);
+    let (valid, for_upgrade) = match stripped {
+        [b"daily", b"park", b"--confirm"] => (true, false),
+        [b"daily", b"park", b"--for-upgrade", b"--confirm"]
+        | [b"daily", b"park", b"--confirm", b"--for-upgrade"] => (true, true),
+        [b"daily", b"parked"] => (true, false),
+        _ => (false, false),
+    };
     if !valid {
         return Report::invalid_input().finish(action, json);
     }
 
     if let Ok(mut store) = Store::open()
-        && store.load_resume() == Ok(true)
+        && store.load_daily_state().is_ok()
+        && (store.pending().is_some()
+            || store.reissue_pending().is_some()
+            || store.has_conflicting_state())
     {
         return Report::attention(ShutdownState::NotSent, HandoffState::Unknown, "pending")
             .finish(action, json);
@@ -431,6 +446,7 @@ pub(super) fn dispatch(
         let work = async {
             if is_park {
                 execute_park(
+                    for_upgrade,
                     preflight_deadline,
                     total_deadline,
                     Arc::clone(&phase_ref),
@@ -785,6 +801,7 @@ fn verify_workspace_dir(path: &Path) -> Result<(PathBuf, String), ()> {
 }
 
 async fn execute_park(
+    for_upgrade: bool,
     preflight_deadline: Instant,
     total_deadline: Instant,
     phase: Arc<AtomicU8>,
@@ -806,10 +823,12 @@ async fn execute_park(
         Ok(s) => s,
         Err(_) => return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown),
     };
-    let presence = match store.inspect_strict_dir_entries() {
-        Ok(p) => p,
-        Err(_) => return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown),
-    };
+    if store.load_daily_state().is_err() || store.has_conflicting_state() {
+        return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
+    }
+    if store.pending().is_some() || store.reissue_pending().is_some() {
+        return Report::attention(ShutdownState::NotSent, HandoffState::Unknown, "pending");
+    }
     let Some(profile_bytes) = store.bytes() else {
         return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
     };
@@ -822,7 +841,7 @@ async fn execute_park(
     ) else {
         return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
     };
-    if presence == HandoffPresence::Present {
+    if store.handoff_bytes().is_some() || store.upgrade_handoff_bytes().is_some() {
         return Report::attention(
             ShutdownState::NotSent,
             HandoffState::Unknown,
@@ -988,16 +1007,77 @@ async fn execute_park(
         return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
     }
 
-    // Step 4: Reuse E.2 two-hop server observation + E.3a qualify using the held-lock delivery.
-    let server = match overview::observe_server(&profile.target, &ctrl, preflight_deadline).await {
-        Ok(s) => s,
-        Err(_) => return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown),
+    // Step 4: Verify reader admission using `daily-reader/v1` on 1.5/v14, or E.2 on 1.4/v13
+    // (with explicit `--for-upgrade` allowance ONLY for `credential_limit` or `reader_expired`).
+    if for_upgrade
+        && ctrl.control_protocol_version() != mnemosyne_protocol::PREVIOUS_CONTROL_PROTOCOL_VERSION
+    {
+        return Report::attention(
+            ShutdownState::NotSent,
+            HandoffState::Absent,
+            "reader_not_ready",
+        );
+    }
+    let use_daily_reader = !for_upgrade
+        && ctrl.control_protocol_version() == mnemosyne_protocol::CONTROL_PROTOCOL_VERSION;
+    let (daily_facts, server_opt) = if use_daily_reader {
+        let Some(selector) = crate::workspace_config::installed_reader(
+            &workspace_root,
+            &paths.data_dir,
+            &runtime_base,
+            profile.client,
+        ) else {
+            return Report::attention(
+                ShutdownState::NotSent,
+                HandoffState::Absent,
+                "config_changed",
+            );
+        };
+        let Some(binding) = crate::workspace_config::compute_reader_delivery_binding(
+            profile.target.project_id,
+            profile.target.workspace_id,
+            profile.target.principal_id,
+            &workspace_key,
+        ) else {
+            return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
+        };
+        let req_id = Uuid::new_v4();
+        let Some(proof_in) = mnemosyne_protocol::overview::encode_workspace_proof_input(
+            req_id,
+            profile.target.project_id,
+            profile.target.workspace_id,
+            ctrl.workspace_canonical_path(),
+            &workspace_key,
+        ) else {
+            return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
+        };
+        match ctrl
+            .daily_reader(
+                req_id,
+                profile.target.project_id,
+                profile.target.workspace_id,
+                profile.target.principal_id,
+                selector,
+                sha256_lower_hex(&proof_in),
+                binding,
+                preflight_deadline,
+            )
+            .await
+        {
+            Ok(f) => (Some(f), None),
+            Err(_) => return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown),
+        }
+    } else {
+        match overview::observe_server(&profile.target, &ctrl, preflight_deadline).await {
+            Ok(s) => (None, Some(s)),
+            Err(_) => return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown),
+        }
     };
     if ctrl
         .verify_unchanged_before(preflight_deadline)
         .await
         .is_err()
-        || store.verify_with_handoff().is_err()
+        || store.verify_daily_state().is_err()
         || store.separated(targets).is_err()
         || !check_preflight_time()
     {
@@ -1027,27 +1107,50 @@ async fn execute_park(
         );
     }
 
-    let Ok(report) = OverviewCliReport::from_observations(server, Some(rechecked_delivery.local))
-    else {
-        return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
-    };
-    match qualify(report, Some(profile.client), "existing") {
-        Ok(client) if client == profile.client => {}
-        Ok(_) => {
-            return Report::attention(
-                ShutdownState::NotSent,
-                HandoffState::Absent,
-                "config_changed",
-            );
-        }
-        Err(outcome) if outcome.code == 3 => {
+    if let Some(facts) = daily_facts {
+        if facts.status != mnemosyne_protocol::daily_reader::DailyReaderStatus::Active {
             return Report::attention(
                 ShutdownState::NotSent,
                 HandoffState::Absent,
                 "reader_not_ready",
             );
         }
-        Err(_) => return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown),
+    } else if let Some(server) = server_opt {
+        if for_upgrade {
+            if !upgrade_park_server_ok(&server, &rechecked_delivery.local, profile.client) {
+                return Report::attention(
+                    ShutdownState::NotSent,
+                    HandoffState::Absent,
+                    "reader_not_ready",
+                );
+            }
+        } else {
+            let Ok(report) =
+                OverviewCliReport::from_observations(server, Some(rechecked_delivery.local))
+            else {
+                return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
+            };
+            match qualify(report, Some(profile.client), "existing") {
+                Ok(client) if client == profile.client => {}
+                Ok(_) => {
+                    return Report::attention(
+                        ShutdownState::NotSent,
+                        HandoffState::Absent,
+                        "config_changed",
+                    );
+                }
+                Err(outcome) if outcome.code == 3 => {
+                    return Report::attention(
+                        ShutdownState::NotSent,
+                        HandoffState::Absent,
+                        "reader_not_ready",
+                    );
+                }
+                Err(_) => {
+                    return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
+                }
+            }
+        }
     }
 
     // Step 5: Final pre-dispatch verification & single-shot strictly bound shutdown.
@@ -1325,8 +1428,7 @@ async fn execute_park(
         return Report::handoff_failed(HandoffState::Absent);
     }
 
-    // Keep both exclusive locks (`cfg_lock` and `daemon_lock`) held through publish confirmation.
-    let publish_res = store.publish_handoff(handoff_bytes, total_deadline.into_std(), |current| {
+    let publish_check = |current: &Store| {
         if cancelled.load(Ordering::Acquire) {
             return false;
         }
@@ -1368,16 +1470,71 @@ async fn execute_park(
         // First invocation runs immediately before hard_link: mark publishing in progress.
         phase.store(PHASE_PUBLISHING_HANDOFF, Ordering::Release);
         true
-    });
+    };
+    let publish_res = if for_upgrade {
+        store.publish_upgrade_handoff(handoff_bytes, total_deadline.into_std(), publish_check)
+    } else {
+        store.publish_handoff(handoff_bytes, total_deadline.into_std(), publish_check)
+    };
 
     match publish_res {
         Ok(()) => {
             phase.store(PHASE_DONE, Ordering::Release);
-            Report::parked("verified")
+            Report::parked(if for_upgrade {
+                "upgrade_handoff"
+            } else {
+                "verified"
+            })
         }
         Err(Failure::PublishUnknown) => Report::handoff_unknown(),
         Err(Failure::Conflict) => Report::handoff_failed(HandoffState::Unknown),
         Err(Failure::Timeout | Failure::Invalid) => Report::handoff_failed(HandoffState::Absent),
+    }
+}
+
+/// Validates a v13/1.4 running instance for `daily park --for-upgrade --confirm`.
+/// Permits ONLY credential-limit (`unknown`) or expired reader credential gaps; all other
+/// scope, workspace, clock, permit, and delivery invariants must be strictly verified.
+fn upgrade_park_server_ok(
+    server: &mnemosyne_protocol::overview::OverviewServerSection,
+    local: &mnemosyne_protocol::overview::OverviewLocalSection,
+    expected_client: OverviewClientKind,
+) -> bool {
+    use mnemosyne_protocol::overview::*;
+    let f = &server.facts;
+    if server.control != mnemosyne_protocol::PREVIOUS_CONTROL_PROTOCOL_VERSION
+        || server.storage.schema != OVERVIEW_LEGACY_SCHEMA_VERSION
+        || f.project != OverviewProjectState::Registered
+        || f.workspace != OverviewWorkspaceState::Matched
+        || f.subject != OverviewSubjectState::Agent
+        || f.grant != OverviewGrantState::Read
+        || f.other_grants != OverviewOtherGrants::No
+        || f.clock != OverviewClockState::Available
+        || !matches!(
+            (f.protection, f.permit.as_ref().map(|p| p.state)),
+            (
+                OverviewProtectionState::Disabled,
+                Some(OverviewPermitState::NotApplicable)
+            ) | (
+                OverviewProtectionState::Enabled,
+                Some(OverviewPermitState::NoneVisible)
+            )
+        )
+        || local.receipt != OverviewReceiptState::Matched
+        || local.role != OverviewRoleKind::Read
+        || local.files != OverviewFilesState::Matched
+        || local.client != expected_client
+    {
+        return false;
+    }
+    match &f.credentials {
+        Some(c) if c.state == OverviewCountState::Unknown => true,
+        Some(c) if c.state == OverviewCountState::Known => {
+            c.undetermined == Some(0)
+                && c.pending == Some(0)
+                && (c.active == Some(1) || (c.active == Some(0) && c.expired.unwrap_or(0) >= 1))
+        }
+        _ => false,
     }
 }
 
@@ -1393,9 +1550,17 @@ async fn execute_parked(deadline: Instant, cancelled: Arc<AtomicBool>) -> Report
         Ok(s) => s,
         Err(_) => return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown),
     };
-    let presence = match store.load_handoff() {
-        Ok(p) => p,
-        Err(_) => return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown),
+    if store.load_daily_state().is_err() || store.has_conflicting_state() {
+        return Report::unavailable(ShutdownState::NotSent, HandoffState::Unknown);
+    }
+    if store.pending().is_some() || store.reissue_pending().is_some() {
+        return Report::attention(ShutdownState::NotSent, HandoffState::Unknown, "pending");
+    }
+    let is_upgrade_handoff = store.upgrade_handoff_bytes().is_some();
+    let presence = if store.handoff_bytes().is_some() || is_upgrade_handoff {
+        HandoffPresence::Present
+    } else {
+        HandoffPresence::Absent
     };
     let handoff_state_unverified = match presence {
         HandoffPresence::Absent => HandoffState::Absent,
@@ -1435,7 +1600,10 @@ async fn execute_parked(deadline: Instant, cancelled: Arc<AtomicBool>) -> Report
         );
     }
 
-    let parsed_handoff = match store.handoff_bytes() {
+    let parsed_handoff = match store
+        .handoff_bytes()
+        .or_else(|| store.upgrade_handoff_bytes())
+    {
         Some(bytes) => match Handoff::parse(bytes) {
             Ok(h) => Some(h),
             Err(_) => return Report::unavailable(ShutdownState::Unknown, HandoffState::Unknown),
@@ -1675,7 +1843,7 @@ async fn execute_parked(deadline: Instant, cancelled: Arc<AtomicBool>) -> Report
 
     // Final re-check before reporting observed.
     if !check_time()
-        || store.verify_with_handoff().is_err()
+        || store.verify_daily_state().is_err()
         || store.separated(targets).is_err()
         || !daemon_lock.verify_unchanged()
         || !verify_held_config_lock(&cfg_lock_file, &paths.data_dir, &actual_cfg_lock_key)
@@ -1692,7 +1860,11 @@ async fn execute_parked(deadline: Instant, cancelled: Arc<AtomicBool>) -> Report
         return Report::unavailable(ShutdownState::Unknown, HandoffState::Unknown);
     }
 
-    Report::parked("observed")
+    Report::parked(if is_upgrade_handoff {
+        "upgrade_handoff"
+    } else {
+        "observed"
+    })
 }
 
 #[cfg(test)]
@@ -1774,6 +1946,97 @@ mod tests {
                 "must reject malformed receipt: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn upgrade_park_server_ok_permits_only_v13_credential_limit_or_expiry() {
+        use mnemosyne_protocol::overview::*;
+        let make_server =
+            |control: &str, schema: u32, creds: OverviewCredentials| OverviewServerSection {
+                instance: OverviewInstanceMatch::Matched,
+                control: control.into(),
+                backend: OverviewBackend::File,
+                storage: OverviewStorageSection {
+                    state: OverviewStorageState::Healthy,
+                    schema,
+                    integrity: true,
+                    foreign_keys: true,
+                    wal: true,
+                },
+                facts: ServerFacts {
+                    project: OverviewProjectState::Registered,
+                    workspace: OverviewWorkspaceState::Matched,
+                    subject: OverviewSubjectState::Agent,
+                    grant: OverviewGrantState::Read,
+                    other_grants: OverviewOtherGrants::No,
+                    credentials: Some(creds),
+                    protection: OverviewProtectionState::Disabled,
+                    clock: OverviewClockState::Available,
+                    permit: Some(OverviewPermit::state_only(
+                        OverviewPermitState::NotApplicable,
+                    )),
+                },
+            };
+        let local = OverviewLocalSection {
+            receipt: OverviewReceiptState::Matched,
+            client: OverviewClientKind::Codex,
+            role: OverviewRoleKind::Read,
+            files: OverviewFilesState::Matched,
+        };
+        // 1.4/v13 with Unknown (credential_limit) -> OK
+        assert!(upgrade_park_server_ok(
+            &make_server("1.4", 13, OverviewCredentials::unknown()),
+            &local,
+            OverviewClientKind::Codex
+        ));
+        // 1.4/v13 with Expired -> OK
+        assert!(upgrade_park_server_ok(
+            &make_server(
+                "1.4",
+                13,
+                OverviewCredentials {
+                    state: OverviewCountState::Known,
+                    active: Some(0),
+                    expired: Some(1),
+                    revoked: Some(0),
+                    undetermined: Some(0),
+                    pending: Some(0),
+                }
+            ),
+            &local,
+            OverviewClientKind::Codex
+        ));
+        // 1.5/v14 -> REJECTED (not legacy upgrade target)
+        assert!(!upgrade_park_server_ok(
+            &make_server("1.5", 14, OverviewCredentials::unknown()),
+            &local,
+            OverviewClientKind::Codex
+        ));
+        // 1.4/v13 with pending issuance -> REJECTED
+        assert!(!upgrade_park_server_ok(
+            &make_server(
+                "1.4",
+                13,
+                OverviewCredentials {
+                    state: OverviewCountState::Known,
+                    active: Some(0),
+                    expired: Some(1),
+                    revoked: Some(0),
+                    undetermined: Some(0),
+                    pending: Some(1),
+                }
+            ),
+            &local,
+            OverviewClientKind::Codex
+        ));
+        // 1.4/v13 with other_grants -> REJECTED
+        let mut bad = make_server("1.4", 13, OverviewCredentials::unknown());
+        bad.facts.other_grants = OverviewOtherGrants::Yes;
+        assert!(!upgrade_park_server_ok(
+            &bad,
+            &local,
+            OverviewClientKind::Codex
+        ));
     }
 
     #[test]

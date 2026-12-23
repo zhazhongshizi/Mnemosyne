@@ -14,9 +14,11 @@ use crate::http_client::{LoopbackRequest, UpstreamCallError, send_bound_loopback
 
 mod overview;
 mod park;
+mod reissue;
 mod targeted;
 pub use overview::OverviewControl;
 pub use park::{BoundShutdown, BoundShutdownOutcome};
+pub use reissue::{BoundReissue, BoundReissueParams};
 pub use targeted::TargetedControl;
 
 /// Client errors returned by `ControlClient` and `StdioMcpBridge`.

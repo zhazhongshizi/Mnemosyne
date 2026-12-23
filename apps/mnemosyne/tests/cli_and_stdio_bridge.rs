@@ -1549,3 +1549,6 @@ mod daily;
 
 #[path = "support/daily_park.rs"]
 mod daily_park;
+
+#[path = "support/daily_e3c.rs"]
+mod daily_e3c;

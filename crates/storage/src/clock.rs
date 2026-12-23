@@ -269,6 +269,25 @@ impl SecurityClock {
         })
     }
 
+    /// Read-only conservative clock sample for offline pre-promotion checks before any
+    /// DB write has anchored `latest`. Enforces backward-clock and 7-day gap rules without
+    /// writing to `security_clock`.
+    pub(crate) fn offline_readonly_sample(&self, floor: i64) -> Option<DisclosureTime> {
+        let mut state = self.process_anchor.lock().ok()?;
+        let (wall, mono, result) = self.inspect_sample(&mut state, floor).ok()?;
+        result.ok()?;
+        if state.permit_fault {
+            return None;
+        }
+        let upper_wall_ms = wall.checked_add(millis(LIVE_DRIFT_TOLERANCE).ok()?)?;
+        Some(DisclosureTime {
+            wall_ms: wall,
+            upper_wall_ms,
+            monotonic_ms: millis(mono).ok()?,
+            recent_admission: false,
+        })
+    }
+
     fn inspect_sample(
         &self,
         state: &mut ClockState,

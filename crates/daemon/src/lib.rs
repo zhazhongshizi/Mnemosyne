@@ -7,6 +7,7 @@ pub mod error;
 mod identity;
 pub mod mcp_server;
 mod overview;
+pub mod reissue;
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -67,6 +68,9 @@ use mcp_server::DaemonMcpHandler;
 use mnemosyne_protocol::identity::PrincipalId;
 
 const OVERVIEW_CONTROL_PATH: &str = "/control/v1/overview";
+const DAILY_READER_CONTROL_PATH: &str = mnemosyne_protocol::daily_reader::DAILY_READER_CONTROL_PATH;
+const DAILY_REISSUE_CONTROL_PATH: &str =
+    mnemosyne_protocol::daily_reader::DAILY_REISSUE_CONTROL_PATH;
 
 /// Configuration for starting a Mnemosyne local Daemon instance.
 #[derive(Debug, Clone)]
@@ -130,6 +134,8 @@ pub(crate) struct SharedDaemonState {
     admin_principal: PrincipalId,
     management: Arc<Mutex<()>>,
     pending_clock_recovery: Mutex<Option<identity::ClockRecoveryPending>>,
+    pending_reissue: Mutex<Option<reissue::PendingOnlineReissue>>,
+    aborted_reissues: Mutex<std::collections::VecDeque<Uuid>>,
     in_flight: Semaphore,
     body_read_timeout: Duration,
     max_request_body_bytes: usize,
@@ -177,6 +183,8 @@ impl SharedDaemonState {
                 schema_version: health.user_version,
             },
             capabilities: PhaseCapabilities {
+                daily_reader_v1: true,
+                daily_reissue_v1: true,
                 overview_v1: true,
                 project_write_permits_v1: true,
                 singleton_daemon: true,
@@ -254,7 +262,9 @@ async fn security_guard(
         && (request.uri().query().is_some()
             || !matches!(
                 (request.method(), request.uri().path()),
-                (&Method::GET, "/control/v1/status") | (&Method::POST, OVERVIEW_CONTROL_PATH)
+                (&Method::GET, "/control/v1/status")
+                    | (&Method::POST, OVERVIEW_CONTROL_PATH)
+                    | (&Method::POST, DAILY_READER_CONTROL_PATH)
             ))
     {
         return authentication_rejected(&state);
@@ -284,6 +294,9 @@ async fn security_guard(
     }
 
     let is_overview = request.uri().path() == OVERVIEW_CONTROL_PATH;
+    let is_daily_reader = request.uri().path() == DAILY_READER_CONTROL_PATH;
+    let is_daily_reissue = request.uri().path() == DAILY_REISSUE_CONTROL_PATH;
+    let is_bounded_admin_post = is_overview || is_daily_reader || is_daily_reissue;
 
     let mut instance_headers = request.headers().get_all(DAEMON_INSTANCE_HEADER).iter();
     let first_instance_header = instance_headers.next();
@@ -313,7 +326,7 @@ async fn security_guard(
         let Some(verifier) = SecretToken::agent_verifier_from_header(supplied.as_bytes()) else {
             return authentication_rejected(&state);
         };
-        if is_overview {
+        if is_bounded_admin_post {
             return json_error_response(
                 StatusCode::FORBIDDEN,
                 ErrorCode::Forbidden,
@@ -334,19 +347,19 @@ async fn security_guard(
         );
     };
 
-    if is_overview {
+    if is_bounded_admin_post {
         if request.method() != Method::POST {
             return json_error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 ErrorCode::InvalidArgument,
-                "only POST is permitted on /control/v1/overview",
+                "only POST is permitted on this control endpoint",
             );
         }
         if request.uri().query().is_some() || !has_instance_header {
             return json_error_response(
                 StatusCode::BAD_REQUEST,
                 ErrorCode::InvalidArgument,
-                "invalid overview request headers or URI",
+                "invalid control request headers or URI",
             );
         }
     }
@@ -389,7 +402,7 @@ async fn security_guard(
 
     // Consume every authenticated body before dispatch, including control
     // routes whose handlers do not deserialize one.
-    let body_limit = if is_overview {
+    let body_limit = if is_bounded_admin_post {
         state
             .max_request_body_bytes
             .min(mnemosyne_protocol::overview::MAX_OVERVIEW_REQUEST_BYTES)
@@ -622,6 +635,8 @@ pub struct ResumeAdmission {
     pub principal: Uuid,
     pub path: String,
     pub key: String,
+    pub delivery_binding: String,
+    pub allow_previous_control_head: bool,
     pub check: Arc<dyn Fn() -> bool + Send + Sync>,
     pub auth_key: String,
 }
@@ -653,11 +668,12 @@ impl ResumeAdmission {
             key: self.key.clone(),
             selector: self.selector,
             verifier: token.agent_verifier(),
+            delivery_binding: self.delivery_binding.clone(),
         };
         let check = self.check.clone();
         let deadline = self.deadline;
         Ok(handle
-            .verify_resume(
+            .verify_resume_with_options(
                 reader,
                 if boot.is_some() {
                     self.previous
@@ -665,6 +681,7 @@ impl ResumeAdmission {
                     self.candidate
                 },
                 boot,
+                boot.is_some() && self.allow_previous_control_head,
                 move || check() && std::time::Instant::now() < deadline,
             )
             .await?)
@@ -813,7 +830,13 @@ impl RunningDaemon {
         storage_cfg.instance_id = Some(instance_id);
         let (storage_worker, sqlite_caps) = if let Some(a) = admission {
             let check = a.check.clone();
-            StorageWorker::open_resume(storage_cfg, lock.clone(), a.previous, move || check())?
+            StorageWorker::open_resume_with_options(
+                storage_cfg,
+                lock.clone(),
+                a.previous,
+                a.allow_previous_control_head,
+                move || check(),
+            )?
         } else {
             StorageWorker::open_with_guard(storage_cfg, lock.clone())?
         };
@@ -901,6 +924,8 @@ impl RunningDaemon {
             admin_principal,
             management: Arc::new(Mutex::new(())),
             pending_clock_recovery: Mutex::new(None),
+            pending_reissue: Mutex::new(None),
+            aborted_reissues: Mutex::new(std::collections::VecDeque::new()),
             in_flight: Semaphore::new(config.max_in_flight_requests),
             body_read_timeout: config.body_read_timeout,
             max_request_body_bytes: config.max_request_body_bytes,
@@ -938,6 +963,14 @@ impl RunningDaemon {
                 post(identity::admin_identity),
             )
             .route(OVERVIEW_CONTROL_PATH, post(overview::handle_overview))
+            .route(
+                DAILY_READER_CONTROL_PATH,
+                post(overview::handle_daily_reader),
+            )
+            .route(
+                DAILY_REISSUE_CONTROL_PATH,
+                post(reissue::handle_daily_reissue),
+            )
             .route(
                 &format!("{DEFAULT_CONTROL_PATH}/status"),
                 get(handle_status),
@@ -1240,6 +1273,9 @@ mod resume_gate_tests {
             }
         }
         assert_eq!(probe("POST", OVERVIEW_CONTROL_PATH, &agent, true), 401);
+        assert_eq!(probe("POST", DAILY_READER_CONTROL_PATH, &agent, true), 401);
+        assert_eq!(probe("POST", DAILY_REISSUE_CONTROL_PATH, &admin, true), 401);
+        assert_eq!(probe("POST", DAILY_REISSUE_CONTROL_PATH, &agent, true), 401);
         assert!(!daemon.cancellation_token().is_cancelled());
         daemon.shutdown().await.unwrap();
     }

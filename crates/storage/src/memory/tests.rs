@@ -1005,7 +1005,10 @@ async fn v3_application_and_existing_identity_survive_failed_then_successful_v4_
     let storage = worker.handle();
     let report = storage.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
     assert_eq!(report.initial_version, 3);
-    assert_eq!(report.applied_versions, [4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(
+        report.applied_versions,
+        [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    );
     assert_eq!(storage.initialize_admin_principal().await.unwrap(), admin);
     assert_eq!(storage.get_project(project).await.unwrap().name, "legacy");
     storage
@@ -1779,7 +1782,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
             .await
             .unwrap()
             .applied_versions,
-        [10, 11, 12, 13]
+        [10, 11, 12, 13, 14]
     );
     assert_eq!(
         store
@@ -1791,7 +1794,7 @@ async fn populated_v4_migration_rolls_back_and_then_preserves_history_and_receip
     store
         .read(|conn| {
             let health = crate::inspect_health(conn)?;
-            assert_eq!(health.user_version, 13);
+            assert_eq!(health.user_version, 14);
             assert_eq!(health.foreign_key_violations, 0);
             let preserved: (i64, i64, i64) = conn
                 .query_row(

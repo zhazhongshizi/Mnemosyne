@@ -255,7 +255,8 @@ async fn observe(cli: &Cli, expected: Option<Uuid>, stop_ms: Option<u64>) -> Rep
         || ep.credential_revoked
         || ep.control_path != DEFAULT_CONTROL_PATH
         || ep.mcp_path != DEFAULT_MCP_PATH
-        || ep.control_protocol_version != CONTROL_PROTOCOL_VERSION
+        || (ep.control_protocol_version != CONTROL_PROTOCOL_VERSION
+            && ep.control_protocol_version != mnemosyne_protocol::PREVIOUS_CONTROL_PROTOCOL_VERSION)
     {
         return Report::new("blocked", "incompatible_discovery");
     }
@@ -294,10 +295,15 @@ async fn observe(cli: &Cli, expected: Option<Uuid>, stop_ms: Option<u64>) -> Rep
     {
         return Report::new("degraded", "unhealthy");
     }
+    let control_ver = if s.control_protocol_version == CONTROL_PROTOCOL_VERSION {
+        CONTROL_PROTOCOL_VERSION
+    } else {
+        mnemosyne_protocol::PREVIOUS_CONTROL_PROTOCOL_VERSION
+    };
     Report {
         instance_id: Some(id),
         schema_version: Some(s.storage.schema_version),
-        control: Some(CONTROL_PROTOCOL_VERSION),
+        control: Some(control_ver),
         ..Report::new("running", "verified")
     }
 }

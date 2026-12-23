@@ -39,15 +39,23 @@ pub(in crate::daily) fn dispatch(args: &[&[u8]], json: bool, entry: Instant) -> 
     let (code, result, next) = match reason {
         "active_verified" => (0, "running", "use"),
         "original_handoff_preserved" => (0, "parked", "resume"),
+        "reissue_completed" => (0, "reissued", "reload_client"),
+        "reissue_aborted_clean" => (0, "unchanged", "status"),
+        "reissue_parked_completed" => (0, "parked", "resume"),
+        "reissue_parked_aborted" => (0, "parked", "resume_reissue"),
         "no_pending" => (0, "unchanged", "status"),
         "no_pending_parked" => (0, "unchanged", "parked"),
         "invalid_input" => (2, "invalid", "check_input"),
+        "reader_expired" => (3, "attention", "reissue"),
         "busy"
         | "reader_not_ready"
         | "binding_changed"
         | "delivery_changed"
         | "offline_progressed"
-        | "unsupported_backend" => (3, "attention", "inspect"),
+        | "unsupported_backend"
+        | "old_slot_cleanup_failed"
+        | "old_slot_changed"
+        | "new_slot_missing" => (3, "attention", "inspect"),
         "not_committed" => (1, "failed", "inspect"),
         "online_unknown" => (1, "unknown", "status"),
         "offline_unknown" => (1, "unknown", "parked"),
@@ -61,12 +69,26 @@ pub(in crate::daily) fn dispatch(args: &[&[u8]], json: bool, entry: Instant) -> 
     let line = if json {
         serde_json::json!({"version":1,"action":"reconcile","result":result,"reason":reason,"next":next}).to_string()
     } else {
-        let hint = match next {
-            "use" => "本轮已观察到激活，档案已收尾。后续访问仍需鉴权。",
-            "resume" => "原停机交接仍在，需要启动时执行 daily resume --confirm。",
-            "status" => "仅用 daily status 核对。",
-            "parked" => "仅用 daily parked 核对。",
-            "check_input" => "核对参数和环境覆盖。",
+        let hint = match (reason, next) {
+            ("old_slot_changed", _) => {
+                "DB 已撤销旧证并提交新证，但旧凭据槽已被未知对象替换；已拒绝删除且未清除未决记录，请人工核查。"
+            }
+            ("old_slot_cleanup_failed", _) => {
+                "DB 已撤销旧证且配置已切到新证，但旧凭据槽清理失败；已保留未决记录，请排除占用后重新 reconcile。"
+            }
+            ("new_slot_missing", _) => {
+                "DB 已提交新证，但新凭据槽缺失或校验失败；已保留旧配置与旧槽且未清除未决记录，请人工核查。"
+            }
+            (_, "use") => "本轮已观察到激活，档案已收尾。后续访问仍需鉴权。",
+            (_, "reload_client") => "换证已补齐收尾，请在原工作区重载 MCP 或新开会话。",
+            (_, "resume") => "原停机交接仍在，需要启动时执行 daily resume --confirm。",
+            (_, "resume_reissue") => {
+                "原停机交接仍在，需要换证并启动时执行 daily resume --reissue --confirm。"
+            }
+            (_, "reissue") => "已提交新证但也已到期，请另行执行 daily reissue --confirm。",
+            (_, "status") => "仅用 daily status 核对。",
+            (_, "parked") => "仅用 daily parked 核对。",
+            (_, "check_input") => "核对参数和环境覆盖。",
             _ => "保留现场，不自动重试。",
         };
         format!("{result} ({reason}) {hint}")
@@ -82,13 +104,13 @@ fn failure(original: &Store, site: &Site, online: bool) -> &'static str {
     if site.pins(original).is_err() {
         return UNKNOWN;
     }
-    if original.verify_resume().is_ok() {
+    if original.verify_daily_state().is_ok() {
         return "not_committed";
     }
     let Ok(mut now) = Store::open() else {
         return UNKNOWN;
     };
-    if now.load_resume().is_err() {
+    if now.load_daily_state().is_err() {
         return UNKNOWN;
     }
     if online {
@@ -100,7 +122,10 @@ fn failure(original: &Store, site: &Site, online: bool) -> &'static str {
 
 async fn run(end: Instant, cancel: &AtomicBool) -> R<&'static str> {
     let mut original = Store::open().map_err(|_| INVALID)?;
-    let pending = original.load_resume().map_err(|_| INVALID)?;
+    original.load_daily_state().map_err(|_| INVALID)?;
+    if original.has_conflicting_state() {
+        return Err(INVALID);
+    }
     if original.bytes().is_none() {
         return Err("profile_missing");
     }
@@ -111,8 +136,12 @@ async fn run(end: Instant, cancel: &AtomicBool) -> R<&'static str> {
             INVALID
         }
     })?;
+    if original.reissue_pending().is_some() {
+        return super::super::reissue::reconcile_reissue(end, cancel).await;
+    }
+    let pending = original.pending().is_some();
     if !pending {
-        if let Some(bytes) = original.handoff_bytes() {
+        if let Some((_, bytes, _)) = active_handoff(&original, true) {
             let h = Handoff::parse(bytes).map_err(|_| INVALID)?;
             if original.profile_key() != Some(&h.profile_key)
                 || original.profile_sha256() != Some(h.profile_sha256)
@@ -123,13 +152,14 @@ async fn run(end: Instant, cancel: &AtomicBool) -> R<&'static str> {
         }
         return Ok("no_pending");
     }
-    let p = Pending::parse(&original).map_err(|_| INVALID)?;
+    let allow_upgrade = original.upgrade_handoff_bytes().is_some();
+    let p = Pending::parse_with_upgrade(&original, allow_upgrade).map_err(|_| INVALID)?;
     let site = Site::open(&original)?;
     site.c.try_lock().map_err(|_| "busy")?;
     let mut s = Store::open().map_err(|_| BAD)?;
-    s.load_resume().map_err(|_| BAD)?;
-    original.verify_resume().map_err(|_| BAD)?;
-    require(Pending::parse(&s)? == p)?;
+    s.load_daily_state().map_err(|_| BAD)?;
+    original.verify_daily_state().map_err(|_| BAD)?;
+    require(Pending::parse_with_upgrade(&s, allow_upgrade)? == p)?;
     site.git(end).await?;
     let allowed = || Instant::now() < end && !cancel.load(Ordering::Acquire);
     match HeldExistingLock::try_lock_exclusive(&site.paths.lock_file, &t.pins.daemon_lock) {
@@ -139,19 +169,21 @@ async fn run(end: Instant, cancel: &AtomicBool) -> R<&'static str> {
                 return Err("offline_progressed");
             }
             require(diag.instance_id == p.previous)?;
+            // Permit v13 header strictly when discarding an unpromoted legacy v1 resume-pending-v1.json
+            // so pre-upgrade pending records can be cleanly cleared without implicit migration (Design §5.1).
             let offline = || {
-                site.offline(&original, p.attempt, p.candidate)
+                site.offline_with_v13(&original, p.attempt, p.candidate, allow_upgrade, true)
                     .is_ok_and(|(actual, _)| actual == p)
             };
             require(offline() && lock.verify_unchanged() && allowed())?;
             let discard =
-                s.discard_unpromoted(|| offline() && lock.verify_unchanged() && allowed());
+                s.discard_unpromoted_any(|| offline() && lock.verify_unchanged() && allowed());
             if discard == Err(Failure::PublishUnknown) {
                 return Err(UNKNOWN);
             }
             if discard.is_err()
                 || !lock.verify_unchanged()
-                || site.stopped(&s).is_err()
+                || site.stopped_with_options(&s, allow_upgrade, true).is_err()
                 || !allowed()
             {
                 return Err(if lock.verify_unchanged() {
@@ -182,7 +214,7 @@ async fn run(end: Instant, cancel: &AtomicBool) -> R<&'static str> {
             };
             require(valid())?;
             let mut phase = "";
-            if let Err(reason) = complete(&mut s, &site, &p, valid, &mut phase) {
+            if let Err(reason) = complete(&mut s, &site, &p, allow_upgrade, valid, &mut phase) {
                 if reason == UNKNOWN {
                     return Err(UNKNOWN);
                 }

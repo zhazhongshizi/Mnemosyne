@@ -20,13 +20,17 @@ use mnemosyne_platform::{
 };
 use mnemosyne_protocol::{
     CONTROL_PROTOCOL_VERSION, CredentialBackendKind, DEFAULT_CONTROL_PATH, DEFAULT_MCP_PATH,
-    EndpointMetadata, ErrorCode, ErrorEnvelope, ProtocolError,
+    EndpointMetadata, ErrorCode, ErrorEnvelope, PREVIOUS_CONTROL_PROTOCOL_VERSION, ProtocolError,
+    daily_reader::{
+        DAILY_READER_VERSION, DailyReaderFacts, DailyReaderRequest, DailyReaderResponse,
+        MAX_DAILY_READER_REQUEST_BYTES,
+    },
     identity::WorkspaceLocation,
     overview::{
-        MAX_OVERVIEW_PATH_BYTES, MAX_OVERVIEW_REQUEST_BYTES, OVERVIEW_SCHEMA_VERSION,
-        OVERVIEW_VERSION, OverviewBackend, OverviewFatalReason, OverviewInstanceMatch,
-        OverviewRequest, OverviewResponse, OverviewServerSection, OverviewStorageSection,
-        OverviewStorageState,
+        MAX_OVERVIEW_PATH_BYTES, MAX_OVERVIEW_REQUEST_BYTES, OVERVIEW_LEGACY_SCHEMA_VERSION,
+        OVERVIEW_SCHEMA_VERSION, OVERVIEW_VERSION, OverviewBackend, OverviewFatalReason,
+        OverviewInstanceMatch, OverviewRequest, OverviewResponse, OverviewServerSection,
+        OverviewStorageSection, OverviewStorageState,
     },
 };
 use tokio::time::Instant;
@@ -118,7 +122,7 @@ pub(super) fn remaining_budget(deadline: Instant) -> Result<Duration, OverviewFa
         .ok_or(OverviewFatalReason::Timeout)
 }
 
-fn map_upstream_error(err: UpstreamCallError, deadline: Instant) -> OverviewFatalReason {
+pub(super) fn map_upstream_error(err: UpstreamCallError, deadline: Instant) -> OverviewFatalReason {
     if Instant::now() >= deadline {
         return OverviewFatalReason::Timeout;
     }
@@ -140,7 +144,7 @@ fn map_upstream_error(err: UpstreamCallError, deadline: Instant) -> OverviewFata
     }
 }
 
-fn map_error_status(
+pub(super) fn map_error_status(
     resp: &LoopbackHttpResponse,
     allow_unsupported_400: bool,
 ) -> OverviewFatalReason {
@@ -251,7 +255,8 @@ impl OverviewControl {
         {
             return Err(OverviewFatalReason::UnsafeTarget);
         }
-        if ep.control_protocol_version != CONTROL_PROTOCOL_VERSION
+        if (ep.control_protocol_version != CONTROL_PROTOCOL_VERSION
+            && ep.control_protocol_version != PREVIOUS_CONTROL_PROTOCOL_VERSION)
             || ep.credential_backend == CredentialBackendKind::EnvOverride
         {
             return Err(OverviewFatalReason::Unsupported);
@@ -417,10 +422,207 @@ impl OverviewControl {
     }
 
     fn publication_current(&self, deadline: Instant) -> bool {
-        let target = &self.inner;
-        target.pin.as_ref().is_none_or(|pin| {
-            pin.matches(&target.paths, &target.original) && Instant::now() < deadline
-        })
+        self.inner.publication_current(deadline)
+    }
+
+    pub fn control_protocol_version(&self) -> &str {
+        &self.inner.original.control_protocol_version
+    }
+
+    pub(super) fn share_target(&self) -> Arc<OverviewTarget> {
+        Arc::clone(&self.inner)
+    }
+
+    /// Queries the versioned `daily-reader/v1` admin projection (`GET /control/v1/status`
+    /// followed by `POST /control/v1/daily-reader`). Returns `Unsupported` on 1.4/v13 daemons.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn daily_reader(
+        &self,
+        request_id: Uuid,
+        project_id: Uuid,
+        workspace_id: Uuid,
+        principal_id: Uuid,
+        credential_id: Uuid,
+        workspace_proof: String,
+        delivery_binding: String,
+        deadline: Instant,
+    ) -> Result<DailyReaderFacts, OverviewFatalReason> {
+        if self.inner.original.control_protocol_version != CONTROL_PROTOCOL_VERSION {
+            return Err(OverviewFatalReason::Unsupported);
+        }
+        let _ = remaining_budget(deadline)?;
+        let load_target = Arc::clone(&self.inner);
+        let load_handle = tokio::task::spawn_blocking(move || {
+            verify_target_unchanged(&load_target)?;
+            let expected_kind = load_target.original.credential_backend;
+            let (token, actual_kind) =
+                CredentialManager::new(&load_target.paths, load_target.policy)
+                    .load(Some(expected_kind))
+                    .map_err(|_| OverviewFatalReason::CredentialUnavailable)?;
+            if actual_kind != expected_kind {
+                return Err(OverviewFatalReason::CredentialUnavailable);
+            }
+            verify_target_unchanged(&load_target)?;
+            Ok(token)
+        });
+        let token = match tokio::time::timeout_at(deadline, load_handle).await {
+            Ok(Ok(Ok(token))) => token,
+            Ok(Ok(Err(reason))) => return Err(reason),
+            Ok(Err(_)) => return Err(OverviewFatalReason::RuntimeUnavailable),
+            Err(_) => return Err(OverviewFatalReason::Timeout),
+        };
+        if self.inner.pin.is_some() {
+            self.verify_unchanged()?;
+        }
+
+        // Hop 1: GET /control/v1/status
+        let rem1 = remaining_budget(deadline)?;
+        let status_path = format!("{}/status", self.inner.original.control_path);
+        let hop1 = match tokio::time::timeout_at(
+            deadline,
+            send_checked_loopback_http_once(
+                LoopbackRequest {
+                    addr: self.inner.original.http_addr,
+                    method: Method::GET,
+                    path: &status_path,
+                    token: &token,
+                    mcp_protocol_version: None,
+                    body: None,
+                    connect_timeout: rem1.min(MAX_CONNECT_TIMEOUT),
+                    request_timeout: rem1,
+                },
+                Some(self.inner.original.instance_id),
+                None,
+                || self.publication_current(deadline),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return Err(map_upstream_error(err, deadline)),
+            Err(_) => return Err(OverviewFatalReason::Timeout),
+        };
+        self.verify_unchanged_before(deadline).await?;
+        if hop1.status != 200 {
+            return Err(map_error_status(&hop1, false));
+        }
+        mnemosyne_protocol::overview::validate_overview_status(&hop1.body, &self.inner.original)?;
+
+        // Hop 2: POST /control/v1/daily-reader
+        self.verify_unchanged_before(deadline).await?;
+        let expected_generation = NonZeroU64::new(self.inner.original.credential_generation)
+            .ok_or(OverviewFatalReason::UnsafeTarget)?;
+        let req = DailyReaderRequest {
+            version: DAILY_READER_VERSION,
+            request_id,
+            expected_instance: self.inner.original.instance_id,
+            expected_generation,
+            project_id,
+            workspace_id,
+            principal_id,
+            credential_id,
+            workspace_proof,
+            delivery_binding,
+        };
+        let req_bytes =
+            serde_json::to_vec(&req).map_err(|_| OverviewFatalReason::InvalidResponse)?;
+        if req_bytes.len() > MAX_DAILY_READER_REQUEST_BYTES {
+            return Err(OverviewFatalReason::InvalidResponse);
+        }
+        let rem2 = remaining_budget(deadline)?;
+        let reader_path = format!("{}/daily-reader", self.inner.original.control_path);
+        let hop2 = match tokio::time::timeout_at(
+            deadline,
+            send_checked_loopback_http_once(
+                LoopbackRequest {
+                    addr: self.inner.original.http_addr,
+                    method: Method::POST,
+                    path: &reader_path,
+                    token: &token,
+                    mcp_protocol_version: None,
+                    body: Some(Bytes::from(req_bytes)),
+                    connect_timeout: rem2.min(MAX_CONNECT_TIMEOUT),
+                    request_timeout: rem2,
+                },
+                Some(self.inner.original.instance_id),
+                None,
+                || self.publication_current(deadline),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return Err(map_upstream_error(err, deadline)),
+            Err(_) => return Err(OverviewFatalReason::Timeout),
+        };
+        self.verify_unchanged_before(deadline).await?;
+        if hop2.status != 200 {
+            return Err(map_error_status(&hop2, true));
+        }
+        let decoded = DailyReaderResponse::decode_and_validate(
+            &hop2.body,
+            request_id,
+            self.inner.original.instance_id,
+            self.inner.original.credential_generation,
+        )
+        .map_err(|_| OverviewFatalReason::InvalidResponse)?;
+        self.verify_unchanged_before(deadline).await?;
+        Ok(decoded.facts)
+    }
+
+    /// Confirms an ordinary reader credential is live for both `daemon_health` and unique
+    /// `project_list` visibility of `project_id` on the pinned publication.
+    pub async fn confirm_active_reader_project(
+        &self,
+        selector: Uuid,
+        project_id: Uuid,
+        deadline: Instant,
+        slot_matches: impl Fn() -> bool,
+    ) -> Result<(), OverviewFatalReason> {
+        self.confirm_active_reader(selector, deadline, &slot_matches)
+            .await?;
+        let t = &self.inner;
+        let bad = OverviewFatalReason::InvalidResponse;
+        let id = mnemosyne_protocol::identity::CredentialId(selector);
+        let token = CredentialManager::for_agent(&t.paths, CredentialPolicy::ProtectedFileOnly, id)
+            .load_agent(id)
+            .map_err(|_| OverviewFatalReason::CredentialUnavailable)?;
+        self.verify_unchanged_before(deadline).await?;
+        if !slot_matches() {
+            return Err(OverviewFatalReason::TargetChanged);
+        }
+        let nonce = Uuid::new_v4();
+        let body = serde_json::json!({"id":nonce,"jsonrpc":"2.0","method":"tools/call","params":{"name":"project_list","arguments":{"limit":2}}});
+        let rem = remaining_budget(deadline)?;
+        let reply = tokio::time::timeout_at(
+            deadline,
+            send_checked_loopback_http_once(
+                LoopbackRequest {
+                    addr: t.original.http_addr,
+                    method: Method::POST,
+                    path: DEFAULT_MCP_PATH,
+                    token: &token,
+                    mcp_protocol_version: Some("2025-11-25"),
+                    body: Some(Bytes::from(body.to_string())),
+                    connect_timeout: rem.min(MAX_CONNECT_TIMEOUT),
+                    request_timeout: rem,
+                },
+                Some(t.original.instance_id),
+                None,
+                || slot_matches() && self.publication_current(deadline),
+            ),
+        )
+        .await
+        .map_err(|_| OverviewFatalReason::Timeout)?
+        .map_err(|_| bad)?;
+        self.verify_unchanged_before(deadline).await?;
+        if !slot_matches()
+            || reply.status != 200
+            || !active_project_list_reply(&reply.body, nonce, project_id)
+        {
+            return Err(bad);
+        }
+        Ok(())
     }
 
     /// Only a normal agent can supply this proof. The prepared gate rejects all MCP.
@@ -474,7 +676,12 @@ impl OverviewControl {
         self.verify_unchanged_before(deadline).await?;
         if !slot_matches()
             || reply.status != 200
-            || !active_reply(&reply.body, nonce, t.original.instance_id)
+            || !active_reply(
+                &reply.body,
+                nonce,
+                t.original.instance_id,
+                &t.original.control_protocol_version,
+            )
         {
             return Err(bad);
         }
@@ -709,13 +916,18 @@ impl OverviewControl {
         // Step 5: Re-verify target after receiving Hop 2 response.
         self.verify_unchanged_before(deadline).await?;
 
+        let schema = if self.inner.original.control_protocol_version == CONTROL_PROTOCOL_VERSION {
+            OVERVIEW_SCHEMA_VERSION
+        } else {
+            OVERVIEW_LEGACY_SCHEMA_VERSION
+        };
         Ok(OverviewServerSection {
             instance: OverviewInstanceMatch::Matched,
-            control: CONTROL_PROTOCOL_VERSION.to_owned(),
+            control: self.inner.original.control_protocol_version.clone(),
             backend: self.inner.backend,
             storage: OverviewStorageSection {
                 state: OverviewStorageState::Healthy,
-                schema: OVERVIEW_SCHEMA_VERSION,
+                schema,
                 integrity: true,
                 foreign_keys: true,
                 wal: true,
@@ -725,7 +937,41 @@ impl OverviewControl {
     }
 }
 
-fn active_reply(bytes: &[u8], nonce: Uuid, instance: Uuid) -> bool {
+impl OverviewTarget {
+    pub(super) fn publication_current(&self, deadline: Instant) -> bool {
+        self.pin
+            .as_ref()
+            .is_none_or(|pin| pin.matches(&self.paths, &self.original) && Instant::now() < deadline)
+    }
+}
+
+fn active_project_list_reply(bytes: &[u8], nonce: Uuid, project_id: Uuid) -> bool {
+    if bytes.len() > 8192 || bytes.first() != Some(&b'{') {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    if v["jsonrpc"] != "2.0"
+        || v["id"] != nonce.to_string()
+        || v.get("error").is_some()
+        || v["result"]["isError"] == true
+    {
+        return false;
+    }
+    let Some(text) = v["result"]["content"][0]["text"].as_str() else {
+        return false;
+    };
+    let Ok(page) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    page.get("next_after_project_id") == Some(&serde_json::Value::Null)
+        && page["items"].as_array().is_some_and(|items| {
+            items.len() == 1 && items[0]["project_id"] == project_id.to_string()
+        })
+}
+
+fn active_reply(bytes: &[u8], nonce: Uuid, instance: Uuid, expected_control: &str) -> bool {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Response {
@@ -772,8 +1018,7 @@ fn active_reply(bytes: &[u8], nonce: Uuid, instance: Uuid) -> bool {
         && item.r#type == "text"
         && item.text.starts_with('{')
         && serde_json::from_str::<Health>(&item.text).is_ok_and(|h| {
-            h.instance_id == instance.to_string()
-                && h.control_protocol_version == CONTROL_PROTOCOL_VERSION
+            h.instance_id == instance.to_string() && h.control_protocol_version == expected_control
         })
 }
 
@@ -950,6 +1195,7 @@ mod tests {
 
     use mnemosyne_protocol::DaemonStatusPayload;
     fn status_payload(ep: &EndpointMetadata, overview_v1: bool) -> Vec<u8> {
+        let is_v15 = ep.control_protocol_version == CONTROL_PROTOCOL_VERSION;
         serde_json::to_vec(&DaemonStatusPayload {
             instance_id: ep.instance_id,
             control_protocol_version: ep.control_protocol_version.clone(),
@@ -963,9 +1209,11 @@ mod tests {
                 journal_mode: "wal".into(),
                 foreign_keys_enabled: true,
                 integrity_ok: true,
-                schema_version: 13,
+                schema_version: if is_v15 { 14 } else { 13 },
             },
             capabilities: PhaseCapabilities {
+                daily_reader_v1: is_v15,
+                daily_reissue_v1: is_v15,
                 overview_v1,
                 project_write_permits_v1: true,
                 singleton_daemon: true,
@@ -1064,13 +1312,25 @@ mod tests {
         let b = Uuid::new_v4();
         let health = serde_json::json!({"instance_id":b,"control_protocol_version":CONTROL_PROTOCOL_VERSION});
         let mut r = serde_json::json!({"id":id,"jsonrpc":"2.0","result":{"content":[{"type":"text","text":health.to_string()}]}});
-        let ok = |r: &serde_json::Value| active_reply(r.to_string().as_bytes(), id, b);
+        let ok = |r: &serde_json::Value| {
+            active_reply(r.to_string().as_bytes(), id, b, CONTROL_PROTOCOL_VERSION)
+        };
         assert!(ok(&r));
         let mut array = r.clone();
         array["result"]["content"][0] = serde_json::json!(["text", health.to_string()]);
         assert!(!ok(&array));
-        assert!(!active_reply(r.to_string().as_bytes(), id, Uuid::new_v4()));
-        assert!(!active_reply(r.to_string().as_bytes(), Uuid::new_v4(), b));
+        assert!(!active_reply(
+            r.to_string().as_bytes(),
+            id,
+            Uuid::new_v4(),
+            CONTROL_PROTOCOL_VERSION
+        ));
+        assert!(!active_reply(
+            r.to_string().as_bytes(),
+            Uuid::new_v4(),
+            b,
+            CONTROL_PROTOCOL_VERSION
+        ));
         r["result"]["isError"] = true.into();
         assert!(!ok(&r));
         r["result"]["isError"] = false.into();

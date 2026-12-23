@@ -354,6 +354,46 @@ impl CredentialManager {
         }
     }
 
+    /// Precisely removes a revoked file-backed ordinary Agent slot after verifying
+    /// its exact object identity (when provided) and selector match. Never deletes
+    /// another credential's slot.
+    pub fn cleanup_revoked_agent_file_slot(
+        paths: &ResolvedPaths,
+        id: CredentialId,
+        expected_slot_key: Option<&str>,
+    ) -> Result<(), PlatformError> {
+        let slot = Self::for_agent(paths, CredentialPolicy::ProtectedFileOnly, id);
+        let unresolved = || {
+            PlatformError::InsecureCredentialStorage(
+                "revoked agent slot could not be safely removed".to_owned(),
+            )
+        };
+        match fs::symlink_metadata(&slot.secret_file) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(unresolved()),
+            Ok(_) => {}
+        }
+        let actual_key = crate::fs_sec::daily::inspect_private_single_link_key(&slot.secret_file)
+            .map_err(|_| unresolved())?;
+        if let Some(expected) = expected_slot_key
+            && actual_key != expected
+        {
+            return Err(unresolved());
+        }
+        let token = slot.read_protected_file().map_err(|_| unresolved())?;
+        if agent_credential_id(&token.agent_verifier()) != id {
+            return Err(unresolved());
+        }
+        if crate::fs_sec::daily::inspect_private_single_link_key(&slot.secret_file)
+            .ok()
+            .as_deref()
+            != Some(actual_key.as_str())
+        {
+            return Err(unresolved());
+        }
+        slot.revoke(CredentialBackendKind::ProtectedSecretFile)
+    }
+
     pub fn load_agent(&self, id: CredentialId) -> Result<SecretToken, PlatformError> {
         let (mut token, _) = self.load_local(None)?;
         if agent_credential_id(&token.agent_verifier()) != id {

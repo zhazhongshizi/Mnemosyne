@@ -15,3 +15,5 @@
 Phase 1E 候选：[ADR-008 受限离线封存与恢复](008-offline-recovery.md) 和[ADR-009 项目写入保护与短期许可证](009-project-write-permits.md)，状态均为 **Proposed**。写入许可证已在合成范围合并，见[阶段记录](../phase-1e.md#写入许可证与测试就绪判定)。
 
 Phase 1D/1E A 批：[ADR-010 普通 Agent 的 MCP 项目发现](010-project-discovery.md)，状态 **Accepted**。
+
+Phase 1D/1E E.3c：[ADR-011 只读凭据生命周期、历史容量解耦与显式换证](011-readonly-credential-lifecycle.md)，状态 **Proposed**（已在隔离合成范围实现，待独立审阅定案）。

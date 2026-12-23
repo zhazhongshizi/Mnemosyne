@@ -48,7 +48,16 @@ fn invoke(home: &Path, args: &[&str], bytes: &[u8], code: i32) -> Value {
         v["unobserved"],
         json!({"credential_possession":"unknown","app_loaded":"unknown","approval":"unknown","bridge":"unknown"})
     );
-    assert_eq!(v.as_object().unwrap().len(), 7);
+    let obj = v.as_object().unwrap();
+    if v["action"] == "status" && obj.contains_key("reader") {
+        assert_eq!(obj.len(), 8);
+        let reader = v["reader"].as_object().unwrap();
+        assert!(reader.contains_key("remaining_ms"));
+        assert!(reader["reissue_eligible"].is_boolean());
+        assert!(reader["next"].is_string());
+    } else {
+        assert_eq!(obj.len(), 7);
+    }
     if code != 0 {
         assert!(v["client"].is_null());
     }
@@ -379,13 +388,41 @@ fn roundtrip(client: &str) {
     assert_eq!(status(1)["reasons"], json!(["profile_invalid"]));
     fs::write(&profile, &original).unwrap();
     run(&["identity", "revoke-credential", &cred]);
-    assert_eq!(status(3)["reasons"], json!(["credential_mismatch"]));
+    assert_eq!(status(3)["reasons"], json!(["reader_revoked"]));
+    // E.3c exact-selector admission: issuing a second uninstalled credential MUST NOT
+    // satisfy `daily status` for the revoked installed selector.
     issue();
-    assert_eq!(status(0)["unobserved"]["credential_possession"], "unknown");
+    let after_uninstalled = status(3);
+    assert_eq!(
+        after_uninstalled["unobserved"]["credential_possession"],
+        "unknown"
+    );
+    assert!(
+        after_uninstalled["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reader_revoked"))
+    );
+    assert!(
+        after_uninstalled["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("other_active_credential"))
+    );
     issue();
-    assert_eq!(status(3)["reasons"], json!(["credential_mismatch"]));
+    assert!(
+        status(3)["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("other_active_credential"))
+    );
     run(&["identity", "grant", &s, &p, "write"]);
-    assert_eq!(status(3)["reasons"], json!(["role_mismatch"]));
+    assert!(
+        status(3)["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("scope_mismatch"))
+    );
     run(&["identity", "remove-grant", &s, &p]);
     assert_eq!(status(3)["binding"], "existing");
     assert_eq!(snapshot(&f), saved);

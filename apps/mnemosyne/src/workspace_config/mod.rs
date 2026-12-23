@@ -393,12 +393,40 @@ fn permit_matches(
         })
 }
 
-pub(crate) fn installed_reader(
+pub(crate) fn compute_reader_delivery_binding(
+    project_id: Uuid,
+    workspace_id: Uuid,
+    principal_id: Uuid,
+    workspace_object_key: &str,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let input = mnemosyne_protocol::daily_reader::encode_delivery_binding_input(
+        project_id,
+        workspace_id,
+        principal_id,
+        workspace_object_key,
+    )?;
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(&input) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InstalledReaderDetails {
+    pub(crate) selector: Uuid,
+    pub(crate) extra_args: Vec<String>,
+    pub(crate) files: Vec<String>,
+}
+
+pub(crate) fn installed_reader_details(
     root: &Path,
     data: &Path,
     runtime: &Path,
     kind: mnemosyne_protocol::overview::OverviewClientKind,
-) -> Option<Uuid> {
+) -> Option<InstalledReaderDetails> {
     use mnemosyne_platform::fs_sec::read_existing_workspace_private_file;
     use mnemosyne_protocol::overview::OverviewClientKind as K;
     let (client, delivery) = match kind {
@@ -465,8 +493,57 @@ pub(crate) fn installed_reader(
         return None;
     }
     let exe = env::current_exe().and_then(fs::canonicalize).ok()?;
-    (adapters::render(client, Role::Read, adapters::literal(&exe).ok()?, &argv).ok()? == files)
-        .then_some(selector)
+    let rendered =
+        adapters::render(client, Role::Read, adapters::literal(&exe).ok()?, &argv).ok()?;
+    if rendered != files {
+        return None;
+    }
+    Some(InstalledReaderDetails {
+        selector,
+        extra_args: rest.iter().map(|s| (*s).to_owned()).collect(),
+        files,
+    })
+}
+
+pub(crate) fn render_reader_files_for_selector(
+    data: &Path,
+    runtime: &Path,
+    kind: mnemosyne_protocol::overview::OverviewClientKind,
+    selector: Uuid,
+    extra_args: &[String],
+) -> Option<Vec<String>> {
+    use mnemosyne_protocol::overview::OverviewClientKind as K;
+    let client = match kind {
+        K::Codex => Client::Codex,
+        K::Antigravity => Client::Antigravity,
+        _ => return None,
+    };
+    let exe = env::current_exe().and_then(fs::canonicalize).ok()?;
+    let sel_str = selector.to_string();
+    let mut argv: Vec<&str> = vec![
+        "--data-dir",
+        adapters::literal(data).ok()?,
+        "--runtime-dir",
+        adapters::literal(runtime).ok()?,
+        "--credential-backend",
+        "file",
+        "mcp",
+        "--agent-credential",
+        &sel_str,
+    ];
+    for flag in extra_args {
+        argv.push(flag.as_str());
+    }
+    adapters::render(client, Role::Read, adapters::literal(&exe).ok()?, &argv).ok()
+}
+
+pub(crate) fn installed_reader(
+    root: &Path,
+    data: &Path,
+    runtime: &Path,
+    kind: mnemosyne_protocol::overview::OverviewClientKind,
+) -> Option<Uuid> {
+    installed_reader_details(root, data, runtime, kind).map(|d| d.selector)
 }
 
 #[cfg(test)]
