@@ -3,6 +3,7 @@
 mod adapters;
 pub(crate) mod install;
 pub(crate) mod observe;
+pub(crate) mod shared;
 
 use clap::{Args, ValueEnum};
 use mnemosyne_bridge::ControlClient;
@@ -43,7 +44,7 @@ enum Action {
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Client {
+pub(crate) enum Client {
     Codex,
     Antigravity,
 }
@@ -250,6 +251,9 @@ impl Options {
         let _guard = (self.action != Action::Preview)
             .then(|| install::lock(&t))
             .transpose()?;
+        // A v2 installation is owned exclusively by daily. Reject it before
+        // performing even the ordinary credential and grant probes.
+        shared::require_legacy_or_absent(&t.paths.data_dir)?;
         let git = install::preflight(&t, layout).await;
         if self.action != Action::Preview {
             git?;

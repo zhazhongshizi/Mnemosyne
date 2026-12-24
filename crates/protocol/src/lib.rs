@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod daily_reader;
+pub mod daily_readers;
 pub mod identity;
 pub mod memory;
 pub mod overview;

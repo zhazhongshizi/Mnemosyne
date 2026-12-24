@@ -14,10 +14,10 @@ const GIT: &str =
 const BLOCK: &str = "local transaction incomplete; retain exclusions and inspect before retrying";
 pub(super) const RECORD: &str = "workspace-config-v1.json";
 
-fn absent(path: &Path) -> bool {
+pub(super) fn absent(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path),Err(e) if e.kind()==ErrorKind::NotFound)
 }
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     {
         use std::fmt::Write;
         let mut s = String::with_capacity(64);

@@ -760,6 +760,8 @@ pub(super) fn dir_snapshot(root: &Path) -> Vec<(PathBuf, String, Vec<u8>)> {
 }
 
 pub(super) struct SyntheticParkHarness {
+    // Drop the original child before its files, including on an assertion failure.
+    pub(super) daemon: StdChildGuard,
     pub(super) _temp: TempDirGuard,
     pub(super) _ws_temp: TempDirGuard,
     pub(super) home: PathBuf,
@@ -769,7 +771,6 @@ pub(super) struct SyntheticParkHarness {
     pub(super) d: PathBuf,
     pub(super) r: PathBuf,
     pub(super) w: PathBuf,
-    pub(super) daemon: StdChildGuard,
     pub(super) instance: String,
     pub(super) project_id: String,
     pub(super) workspace_id: String,

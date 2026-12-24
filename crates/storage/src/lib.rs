@@ -36,6 +36,7 @@ mod agent_issuance;
 pub mod identity;
 pub use agent_issuance::AgentIssuancePlan;
 pub use write_guard::overview::ResumeReader;
+pub use write_guard::reader::readers;
 pub use write_guard::reader::{
     CommitReaderReissue, CommittedReissueInfo, OfflinePrecheckOutcome, PreparedReissueInfo,
     ReaderTarget, ReissueStatusInfo, precheck_offline_resume_readonly, workspace_proof_hex,

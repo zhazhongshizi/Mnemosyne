@@ -62,6 +62,112 @@ fn require_record(changed: usize) -> Result<(), StorageError> {
     }
 }
 
+pub(crate) fn set_project_grant_tx(
+    tx: &Transaction<'_>,
+    admin: PrincipalId,
+    principal: PrincipalId,
+    project: ProjectId,
+    scope: Option<Scope>,
+) -> Result<Option<SessionId>, StorageError> {
+    let principal_text = principal.0.to_string();
+    let project_text = project.0.to_string();
+    if let Some(scope) = scope {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM identity_agents WHERE principal_id = ?1)
+                        AND EXISTS(SELECT 1 FROM identity_projects WHERE project_id = ?2)",
+                params![principal_text, project_text],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
+        if !exists {
+            return Err(StorageError::NotFound);
+        }
+        let existing = tx.query_row(
+                    "SELECT session_id, scope FROM identity_project_grants WHERE principal_id=?1 AND project_id=?2",
+                    params![principal_text, project_text],
+                    |row| Ok((SessionId(id(row, 0)?), row.get::<_, String>(1)?)),
+                ).optional().map_err(db)?;
+        if let Some((session, current)) = &existing
+            && current == scope.as_str()
+        {
+            return Ok(Some(*session));
+        }
+        let version = tx
+            .query_row(
+                "UPDATE identity_grant_version SET allocated=allocated+1
+                     WHERE singleton=1 AND allocated<9007199254740991 RETURNING allocated",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(db)?
+            .ok_or_else(|| StorageError::Conflict("grant version exhausted".into()))?;
+        let changed = tx.execute(
+                    "INSERT INTO identity_project_grants(principal_id,project_id,scope,session_id,auth_version)
+                     VALUES (?1,?2,?3,?4,?5)
+                     ON CONFLICT(principal_id,project_id) DO UPDATE SET scope=excluded.scope, auth_version=excluded.auth_version",
+                    params![principal_text, project_text, scope.as_str(), Uuid::new_v4().to_string(), version],
+                ).map_err(db)?;
+        if changed != 0 {
+            let action = match scope {
+                Scope::Read => "grant_read",
+                Scope::Write => "grant_write",
+            };
+            audit(tx, admin, action, principal.0, Some(project))?;
+            // Revoke any active scoped_reader for this principal: either its bound
+            // project grant changed, or an additional project grant was added.
+            let bound_creds: Vec<String> = {
+                let mut stmt = tx
+                            .prepare(
+                                "SELECT b.credential_id
+                                 FROM identity_reader_bindings b
+                                 JOIN identity_agent_credentials c ON c.credential_id = b.credential_id
+                                 WHERE b.principal_id = ?1 AND c.revoked_at_ms IS NULL",
+                            )
+                            .map_err(db)?;
+                let rows = stmt
+                    .query_map([&principal_text], |row| row.get::<_, String>(0))
+                    .map_err(db)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+            };
+            revoke_scoped_readers_for_ids(tx, admin, &bound_creds)?;
+        }
+        tx.query_row(
+                    "SELECT session_id FROM identity_project_grants WHERE principal_id = ?1 AND project_id = ?2",
+                    params![principal_text, project_text], |row| id(row, 0).map(|id| Some(SessionId(id))),
+                ).map_err(db)
+    } else {
+        let changed = tx
+            .execute(
+                "DELETE FROM identity_project_grants WHERE principal_id = ?1 AND project_id = ?2",
+                params![principal_text, project_text],
+            )
+            .map_err(db)?;
+        if changed != 0 {
+            audit(tx, admin, "remove_grant", principal.0, Some(project))?;
+            let bound_creds: Vec<String> = {
+                let mut stmt = tx
+                            .prepare(
+                                "SELECT b.credential_id
+                                 FROM identity_reader_bindings b
+                                 JOIN identity_agent_credentials c ON c.credential_id = b.credential_id
+                                 WHERE b.principal_id = ?1 AND b.project_id = ?2 AND c.revoked_at_ms IS NULL",
+                            )
+                            .map_err(db)?;
+                let rows = stmt
+                    .query_map(params![principal_text, project_text], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(db)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+            };
+            revoke_scoped_readers_for_ids(tx, admin, &bound_creds)?;
+        }
+        Ok(None)
+    }
+}
+
 pub(crate) fn audit(
     tx: &Transaction<'_>,
     admin: PrincipalId,
@@ -630,90 +736,8 @@ impl StorageHandle {
         project: ProjectId,
         scope: Option<Scope>,
     ) -> Result<Option<SessionId>, StorageError> {
-        self.write_tx(move |tx| {
-            let principal_text = principal.0.to_string();
-            let project_text = project.0.to_string();
-            if let Some(scope) = scope {
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM identity_agents WHERE principal_id = ?1)
-                        AND EXISTS(SELECT 1 FROM identity_projects WHERE project_id = ?2)",
-                    params![principal_text, project_text], |row| row.get(0),
-                ).map_err(db)?;
-                if !exists {
-                    return Err(StorageError::NotFound);
-                }
-                let existing = tx.query_row(
-                    "SELECT session_id, scope FROM identity_project_grants WHERE principal_id=?1 AND project_id=?2",
-                    params![principal_text, project_text],
-                    |row| Ok((SessionId(id(row, 0)?), row.get::<_, String>(1)?)),
-                ).optional().map_err(db)?;
-                if let Some((session, current)) = &existing
-                    && current == scope.as_str()
-                {
-                    return Ok(Some(*session));
-                }
-                let version = tx.query_row(
-                    "UPDATE identity_grant_version SET allocated=allocated+1
-                     WHERE singleton=1 AND allocated<9007199254740991 RETURNING allocated",
-                    [], |row| row.get::<_, i64>(0),
-                ).optional().map_err(db)?.ok_or_else(|| StorageError::Conflict("grant version exhausted".into()))?;
-                let changed = tx.execute(
-                    "INSERT INTO identity_project_grants(principal_id,project_id,scope,session_id,auth_version)
-                     VALUES (?1,?2,?3,?4,?5)
-                     ON CONFLICT(principal_id,project_id) DO UPDATE SET scope=excluded.scope, auth_version=excluded.auth_version",
-                    params![principal_text, project_text, scope.as_str(), Uuid::new_v4().to_string(), version],
-                ).map_err(db)?;
-                if changed != 0 {
-                    let action = match scope { Scope::Read => "grant_read", Scope::Write => "grant_write" };
-                    audit(tx, admin, action, principal.0, Some(project))?;
-                    // Revoke any active scoped_reader for this principal: either its bound
-                    // project grant changed, or an additional project grant was added.
-                    let bound_creds: Vec<String> = {
-                        let mut stmt = tx
-                            .prepare(
-                                "SELECT b.credential_id
-                                 FROM identity_reader_bindings b
-                                 JOIN identity_agent_credentials c ON c.credential_id = b.credential_id
-                                 WHERE b.principal_id = ?1 AND c.revoked_at_ms IS NULL",
-                            )
-                            .map_err(db)?;
-                        let rows = stmt
-                            .query_map([&principal_text], |row| row.get::<_, String>(0))
-                            .map_err(db)?;
-                        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
-                    };
-                    revoke_scoped_readers_for_ids(tx, admin, &bound_creds)?;
-                }
-                tx.query_row(
-                    "SELECT session_id FROM identity_project_grants WHERE principal_id = ?1 AND project_id = ?2",
-                    params![principal_text, project_text], |row| id(row, 0).map(|id| Some(SessionId(id))),
-                ).map_err(db)
-            } else {
-                let changed = tx.execute(
-                    "DELETE FROM identity_project_grants WHERE principal_id = ?1 AND project_id = ?2",
-                    params![principal_text, project_text],
-                ).map_err(db)?;
-                if changed != 0 {
-                    audit(tx, admin, "remove_grant", principal.0, Some(project))?;
-                    let bound_creds: Vec<String> = {
-                        let mut stmt = tx
-                            .prepare(
-                                "SELECT b.credential_id
-                                 FROM identity_reader_bindings b
-                                 JOIN identity_agent_credentials c ON c.credential_id = b.credential_id
-                                 WHERE b.principal_id = ?1 AND b.project_id = ?2 AND c.revoked_at_ms IS NULL",
-                            )
-                            .map_err(db)?;
-                        let rows = stmt
-                            .query_map(params![principal_text, project_text], |row| row.get::<_, String>(0))
-                            .map_err(db)?;
-                        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
-                    };
-                    revoke_scoped_readers_for_ids(tx, admin, &bound_creds)?;
-                }
-                Ok(None)
-            }
-        }).await
+        self.write_tx(move |tx| set_project_grant_tx(tx, admin, principal, project, scope))
+            .await
     }
 
     pub async fn authenticate_agent(

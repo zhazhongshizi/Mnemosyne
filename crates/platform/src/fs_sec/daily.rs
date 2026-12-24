@@ -26,6 +26,8 @@ pub fn rotate_resume_admin(
     Ok(token)
 }
 const PENDING: &str = "resume-pending-v1.json";
+const DELIVERY_PENDING: &str = "delivery-pending-v1.json";
+pub const CHANGE_LIMIT: usize = 16 * 1024;
 const REISSUE_PENDING: &str = "reissue-pending-v1.json";
 const NAME: &str = "target-v1.json";
 const HANDOFF_NAME: &str = "parked-v1.json";
@@ -499,6 +501,7 @@ pub struct Store {
     upgrade_handoff: Option<Record>,
     pending: Option<Record>,
     reissue_pending: Option<Record>,
+    delivery_pending: Option<Record>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,6 +528,7 @@ impl Store {
             upgrade_handoff: None,
             pending: None,
             reissue_pending: None,
+            delivery_pending: None,
         };
         if !missing(&s.dir)? {
             s.dir_key = Some(directory(&s.dir)?);
@@ -550,11 +554,8 @@ impl Store {
                 &mut self.upgrade_handoff,
             ),
             (PENDING, HANDOFF_LIMIT, &mut self.pending),
-            (
-                REISSUE_PENDING,
-                REISSUE_PENDING_LIMIT,
-                &mut self.reissue_pending,
-            ),
+            (REISSUE_PENDING, CHANGE_LIMIT, &mut self.reissue_pending),
+            (DELIVERY_PENDING, CHANGE_LIMIT, &mut self.delivery_pending),
         ] {
             let path = self.dir.join(name);
             *slot = if missing(&path)? {
@@ -569,6 +570,11 @@ impl Store {
 
     pub fn has_conflicting_state(&self) -> bool {
         (self.pending.is_some() && self.reissue_pending.is_some())
+            || (self.delivery_pending.is_some()
+                && (self.pending.is_some()
+                    || self.reissue_pending.is_some()
+                    || self.handoff.is_some()
+                    || self.upgrade_handoff.is_some()))
             || (self.handoff.is_some() && self.upgrade_handoff.is_some())
     }
 
@@ -599,7 +605,8 @@ impl Store {
             && (self.handoff.is_some()
                 || self.upgrade_handoff.is_some()
                 || self.pending.is_some()
-                || self.reissue_pending.is_some())
+                || self.reissue_pending.is_some()
+                || self.delivery_pending.is_some())
         {
             return Err(Invalid);
         }
@@ -612,6 +619,7 @@ impl Store {
                     UPGRADE_HANDOFF_NAME,
                     PENDING,
                     REISSUE_PENDING,
+                    DELIVERY_PENDING,
                 ]
                 .iter()
                 .any(|n| self.dir.join(n) == path)
@@ -623,11 +631,8 @@ impl Store {
             (HANDOFF_NAME, HANDOFF_LIMIT, &self.handoff),
             (UPGRADE_HANDOFF_NAME, HANDOFF_LIMIT, &self.upgrade_handoff),
             (PENDING, HANDOFF_LIMIT, &self.pending),
-            (
-                REISSUE_PENDING,
-                REISSUE_PENDING_LIMIT,
-                &self.reissue_pending,
-            ),
+            (REISSUE_PENDING, CHANGE_LIMIT, &self.reissue_pending),
+            (DELIVERY_PENDING, CHANGE_LIMIT, &self.delivery_pending),
         ] {
             let path = self.dir.join(name);
             match r {
@@ -645,18 +650,91 @@ impl Store {
         bytes: Vec<u8>,
         check: impl Fn() -> bool,
     ) -> Result<()> {
+        if bytes.len() > REISSUE_PENDING_LIMIT {
+            return Err(Invalid);
+        }
+        self.save_change(true, false, bytes, check)
+    }
+
+    pub fn delivery_pending(&self) -> Option<(&str, &[u8])> {
+        self.delivery_pending
+            .as_ref()
+            .map(|r| (r.id.as_str(), r.bytes.as_slice()))
+    }
+
+    /// Creation is no-clobber. Advance only the exact record loaded under the configuration lock.
+    pub fn save_change(
+        &mut self,
+        reissue: bool,
+        replace: bool,
+        bytes: Vec<u8>,
+        check: impl Fn() -> bool,
+    ) -> Result<()> {
+        let name = if reissue {
+            REISSUE_PENDING
+        } else {
+            DELIVERY_PENDING
+        };
+        let existing = if reissue {
+            &self.reissue_pending
+        } else {
+            &self.delivery_pending
+        };
+        if existing.is_some() != replace
+            || (reissue && self.delivery_pending.is_some())
+            || (!reissue
+                && (self.reissue_pending.is_some()
+                    || self.handoff.is_some()
+                    || self.upgrade_handoff.is_some()))
+        {
+            return Err(Invalid);
+        }
+        self.publish_change(name, CHANGE_LIMIT, replace, bytes, check)
+    }
+
+    pub fn update_delivery_profile(
+        &mut self,
+        bytes: Vec<u8>,
+        check: impl Fn() -> bool,
+    ) -> Result<()> {
+        if self.delivery_pending.is_none() {
+            return Err(Invalid);
+        }
+        self.publish_change(NAME, LIMIT, true, bytes, check)
+    }
+
+    /// The child seals the admissible subset while the old daemon lock and
+    /// configuration lock are still held, before promotion can take place.
+    pub fn select_resume_members(
+        &mut self,
+        bytes: Vec<u8>,
+        check: impl Fn() -> bool,
+    ) -> Result<()> {
+        if self.pending.is_none() || self.handoff.is_none() {
+            return Err(Invalid);
+        }
+        self.publish_change(PENDING, HANDOFF_LIMIT, true, bytes, check)
+    }
+
+    fn publish_change(
+        &mut self,
+        name: &str,
+        limit: usize,
+        replace: bool,
+        bytes: Vec<u8>,
+        check: impl Fn() -> bool,
+    ) -> Result<()> {
         self.verify_daily_state()?;
         if self.record.is_none()
-            || self.pending.is_some()
-            || self.reissue_pending.is_some()
+            || (self.pending.is_some() && name != PENDING)
             || self.has_conflicting_state()
             || bytes.is_empty()
-            || bytes.len() > REISSUE_PENDING_LIMIT
+            || bytes.len() > limit
             || !check()
         {
             return Err(Invalid);
         }
-        let dest = self.dir.join(REISSUE_PENDING);
+        let dest = self.dir.join(name);
         let tmp = self.dir.join(format!(".reissue-{}.tmp", Uuid::new_v4()));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -684,7 +762,7 @@ impl Store {
         let pending = Record { id, bytes };
         if !written
             || self.audit_daily_state(Some(&tmp)).is_err()
-            || read_limited(&tmp, REISSUE_PENDING_LIMIT).as_ref() != Ok(&pending)
+            || read_limited(&tmp, limit).as_ref() != Ok(&pending)
             || !check()
         {
             if self.audit_daily_state(Some(&tmp)).is_ok()
@@ -696,25 +774,46 @@ impl Store {
             }
             return Err(PublishUnknown);
         }
-        fs::hard_link(&tmp, &dest).map_err(|_| PublishUnknown)?;
-        if key(&tmp, false).as_ref() != Ok(&pending.id)
-            || key(&dest, false).as_ref() != Ok(&pending.id)
-            || !check()
-        {
-            return Err(PublishUnknown);
+        if replace {
+            fs::rename(&tmp, &dest).map_err(|_| PublishUnknown)?;
+        } else {
+            fs::hard_link(&tmp, &dest).map_err(|_| PublishUnknown)?;
+            if key(&tmp, false).as_ref() != Ok(&pending.id)
+                || key(&dest, false).as_ref() != Ok(&pending.id)
+                || !check()
+            {
+                return Err(PublishUnknown);
+            }
+            fs::remove_file(tmp).map_err(|_| PublishUnknown)?;
         }
-        fs::remove_file(tmp).map_err(|_| PublishUnknown)?;
-        self.reissue_pending = Some(pending);
+        match name {
+            NAME => self.record = Some(pending),
+            PENDING => self.pending = Some(pending),
+            REISSUE_PENDING => self.reissue_pending = Some(pending),
+            _ => self.delivery_pending = Some(pending),
+        }
         self.verify_daily_state().map_err(|_| PublishUnknown)
     }
 
     pub fn clear_reissue_pending(&mut self, check: impl FnOnce() -> bool) -> Result<()> {
+        self.clear_change(true, check)
+    }
+
+    pub fn clear_change(&mut self, reissue: bool, check: impl FnOnce() -> bool) -> Result<()> {
         self.verify_daily_state()?;
-        if self.reissue_pending.is_none() || !check() {
+        if self.has_conflicting_state() {
             return Err(Invalid);
         }
-        fs::remove_file(self.dir.join(REISSUE_PENDING)).map_err(|_| PublishUnknown)?;
-        self.reissue_pending = None;
+        let (name, slot) = if reissue {
+            (REISSUE_PENDING, &mut self.reissue_pending)
+        } else {
+            (DELIVERY_PENDING, &mut self.delivery_pending)
+        };
+        if slot.is_none() || !check() {
+            return Err(Invalid);
+        }
+        fs::remove_file(self.dir.join(name)).map_err(|_| PublishUnknown)?;
+        *slot = None;
         self.verify_daily_state().map_err(|_| PublishUnknown)
     }
 
@@ -892,6 +991,7 @@ impl Store {
     ) -> Result<()> {
         self.verify_daily_state()?;
         if self.upgrade_handoff.is_none()
+            || self.delivery_pending.is_some()
             || self.handoff.is_some()
             || self.reissue_pending.is_some()
             || self.pending.is_some() != switch
@@ -960,7 +1060,11 @@ impl Store {
 
     pub fn finish_upgrade_resume_step(&mut self, check: impl FnOnce() -> bool) -> Result<()> {
         self.verify_daily_state()?;
-        if self.pending.is_none() || self.reissue_pending.is_some() || !check() {
+        if self.pending.is_none()
+            || self.reissue_pending.is_some()
+            || self.delivery_pending.is_some()
+            || !check()
+        {
             return Err(Invalid);
         }
         let (name, slot) = if self.upgrade_handoff.is_some() {
@@ -980,6 +1084,7 @@ impl Store {
         if (self.handoff.is_none() && self.upgrade_handoff.is_none())
             || self.pending.is_none()
             || self.reissue_pending.is_some()
+            || self.delivery_pending.is_some()
             || !check()
         {
             return Err(Invalid);
@@ -1871,6 +1976,77 @@ mod tests {
             key
         );
         assert_eq!(fs::read(&paths.secret_file).unwrap(), b"synthetic");
+    }
+    #[test]
+    fn delivery_intent_excludes_other_mutations_and_binds_exact_parent() {
+        let f = Fixture::new();
+        let mut store = f.open();
+        store.prepare(end()).unwrap();
+        store.publish(b"before".to_vec(), end(), |_| true).unwrap();
+        assert!(
+            store
+                .update_delivery_profile(b"after".to_vec(), || true)
+                .is_err()
+        );
+        store
+            .save_change(false, false, b"conversion".to_vec(), || true)
+            .unwrap();
+        assert!(store.commit_reissue_pending(vec![1], || true).is_err());
+        assert!(store.inspect_strict_dir_entries().is_err());
+        let mut stale = f.open();
+        stale.load_daily_state().unwrap();
+        store
+            .save_change(false, true, b"prepared".to_vec(), || true)
+            .unwrap();
+        assert!(stale.clear_change(false, || true).is_err());
+        assert!(
+            store
+                .update_delivery_profile(b"after".to_vec(), || false)
+                .is_err()
+        );
+        assert_eq!(store.bytes(), Some(b"before".as_slice()));
+        store
+            .update_delivery_profile(b"after".to_vec(), || true)
+            .unwrap();
+        assert_eq!(store.delivery_pending().unwrap().1, b"prepared");
+        store.clear_change(false, || true).unwrap();
+        assert_eq!(f.open().bytes(), Some(b"after".as_slice()));
+        assert_eq!(
+            store.inspect_strict_dir_entries(),
+            Ok(HandoffPresence::Absent)
+        );
+    }
+    #[test]
+    fn sealed_resume_attempt_rejects_the_unselected_copy() {
+        let f = Fixture::new();
+        let mut store = f.open();
+        store.prepare(end()).unwrap();
+        store.publish(b"A".to_vec(), end(), |_| true).unwrap();
+        store
+            .publish_handoff(b"H".to_vec(), end(), |_| true)
+            .unwrap();
+        assert!(store.select_resume_members(b"S".to_vec(), || true).is_err());
+        store.commit_resume(b"P".to_vec(), false, || true).unwrap();
+        let mut stale = f.open();
+        stale.load_daily_state().unwrap();
+        assert!(
+            store
+                .select_resume_members(b"S".to_vec(), || false)
+                .is_err()
+        );
+        assert_eq!(store.pending().unwrap().1, b"P");
+        store.select_resume_members(b"S".to_vec(), || true).unwrap();
+        assert!(stale.commit_resume(b"B".to_vec(), true, || true).is_err());
+        assert!(stale.discard_unpromoted(|| true).is_err());
+        assert!(
+            store
+                .save_change(true, false, b"C".to_vec(), || true)
+                .is_err()
+        );
+        assert_eq!(store.pending().unwrap().1, b"S");
+        store.discard_unpromoted(|| true).unwrap();
+        assert_eq!(store.bytes(), Some(b"A".as_slice()));
+        assert_eq!(store.handoff_bytes(), Some(b"H".as_slice()));
     }
     #[test]
     fn reconcile_cancel_only_removes_its_own_temp() {

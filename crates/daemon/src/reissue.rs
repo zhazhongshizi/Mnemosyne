@@ -17,6 +17,7 @@ use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, ResolvedPaths, SecretToken,
     credentials::agent_credential_id,
 };
+use mnemosyne_protocol::daily_readers::{ReaderAction, ReaderChange, ReaderSet, ReaderSetFacts};
 use mnemosyne_protocol::{
     CredentialBackendKind, ErrorCode,
     daily_reader::{
@@ -25,6 +26,9 @@ use mnemosyne_protocol::{
         ReissueDbState,
     },
     identity::{CredentialId, PrincipalId, ProjectId, WorkspaceId},
+};
+use mnemosyne_storage::readers::{
+    ChangeCommit, ResumeReaders, precheck_readers, target as member_target,
 };
 use mnemosyne_storage::{
     AgentIssuancePlan, CommitReaderReissue, CommittedReissueInfo, DAEMON_BOOTSTRAP_MIGRATIONS,
@@ -42,7 +46,7 @@ use crate::{
 const PREPARE_TTL: Duration = Duration::from_secs(30);
 const MAX_ABORTED_REISSUE_HISTORY: usize = 256;
 
-fn record_aborted_reissue(aborted: &mut std::collections::VecDeque<Uuid>, op_id: Uuid) {
+pub(super) fn record_aborted_reissue(aborted: &mut std::collections::VecDeque<Uuid>, op_id: Uuid) {
     if !aborted.contains(&op_id) {
         if aborted.len() >= MAX_ABORTED_REISSUE_HISTORY {
             aborted.pop_front();
@@ -86,7 +90,7 @@ fn encode_reissue_response(resp: &DailyReissueResponse) -> Response {
     (StatusCode::OK, [(CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
-fn map_reissue_storage_error(err: StorageError) -> Response {
+pub(super) fn map_reissue_storage_error(err: StorageError) -> Response {
     match err {
         StorageError::Backpressure { .. } => json_error_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -343,7 +347,7 @@ pub(crate) async fn handle_daily_reissue(
             let new_id = CredentialId(new_id_raw);
             let pending = {
                 let mut slot = state.pending_reissue.lock().await;
-                slot.take().filter(|p| {
+                slot.take_if(|p| {
                     p.operation_id == req.operation_id
                         && p.auth_generation == generation.0
                         && p.old_credential_id == target.credential_id
@@ -792,6 +796,7 @@ pub async fn offline_upgrade_v13_to_v14(
 /// Exclusive offline maintenance session for pre-promotion reader reissue on a v14 DB.
 /// Does NOT promote `daemon.lock`, rotate admin token, bind TCP, or append a boot entry.
 pub struct OfflineReissueSession {
+    readers: Option<ReaderSet>,
     worker: StorageWorker,
     paths: ResolvedPaths,
     admin: PrincipalId,
@@ -818,6 +823,62 @@ impl OfflineReissueSession {
         allow_previous_control_head: bool,
         check: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(Self, CredentialId, i64, u32), DaemonError> {
+        Self::prepare_inner(
+            paths,
+            expected_auth_key,
+            previous,
+            target,
+            canonical_path,
+            workspace_object_key,
+            allow_previous_control_head,
+            check,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_readers(
+        paths: ResolvedPaths,
+        expected_auth_key: &str,
+        previous: Uuid,
+        readers: ReaderSet,
+        principal_id: Uuid,
+        canonical_path: String,
+        workspace_object_key: String,
+        allow_previous_control_head: bool,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(Self, CredentialId, i64, u32), DaemonError> {
+        if allow_previous_control_head {
+            return Err(crate::rejected());
+        }
+        let target = member_target(&readers, principal_id)?;
+        Self::prepare_inner(
+            paths,
+            expected_auth_key,
+            previous,
+            target,
+            canonical_path,
+            workspace_object_key,
+            false,
+            check,
+            Some(readers),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_inner(
+        paths: ResolvedPaths,
+        expected_auth_key: &str,
+        previous: Uuid,
+        target: ReaderTarget,
+        canonical_path: String,
+        workspace_object_key: String,
+        allow_previous_control_head: bool,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+        readers: Option<ReaderSet>,
+    ) -> Result<(Self, CredentialId, i64, u32), DaemonError> {
         verify_offline_admin_possession(&paths, expected_auth_key)?;
         let old_token = CredentialManager::for_agent(
             &paths,
@@ -827,22 +888,48 @@ impl OfflineReissueSession {
         .load_agent(target.credential_id)?;
         let old_verifier = old_token.agent_verifier();
 
-        let precheck = precheck_offline_resume_readonly(
-            &paths.db_file,
-            previous,
-            &target,
-            &canonical_path,
-            &workspace_object_key,
-            old_verifier,
-            allow_previous_control_head,
-            false,
-        )?;
-        if !precheck.facts.reissue_eligible {
-            return Err(DaemonError::InvalidConfig(
-                "offline reader credential is not eligible for reissue".into(),
-            ));
-        }
+        let (admin, expected_auth) = if let Some(set) = &readers {
+            let (admin, facts) = precheck_readers(
+                &paths.db_file,
+                previous,
+                &ResumeReaders {
+                    readers: set.clone(),
+                    path: canonical_path.clone(),
+                    key: workspace_object_key.clone(),
+                    verifiers: vec![(target.credential_id.0, old_verifier)],
+                },
+            )?;
+            let current = facts
+                .members
+                .iter()
+                .find(|m| m.member.credential_id == target.credential_id.0)
+                .ok_or_else(crate::rejected)?;
+            if !facts.admitted || !current.facts.reissue_eligible {
+                return Err(crate::rejected());
+            }
+            (
+                admin,
+                Some(current.auth_version.ok_or_else(crate::rejected)?),
+            )
+        } else {
+            let precheck = precheck_offline_resume_readonly(
+                &paths.db_file,
+                previous,
+                &target,
+                &canonical_path,
+                &workspace_object_key,
+                old_verifier,
+                allow_previous_control_head,
+                false,
+            )?;
+            if !precheck.facts.reissue_eligible {
+                return Err(DaemonError::InvalidConfig(
+                    "offline reader credential is not eligible for reissue".into(),
+                ));
+            }
 
+            (precheck.admin, None)
+        };
         let mut cfg = StorageConfig::new(&paths.db_file);
         cfg.durable_wal = true;
         cfg.instance_id = Some(previous);
@@ -865,14 +952,38 @@ impl OfflineReissueSession {
             &workspace_object_key,
         )
         .ok_or_else(|| DaemonError::InvalidConfig("workspace proof invalid".into()))?;
-        let prepared = match handle
-            .prepare_reader_reissue(req_id, target.clone(), proof, old_verifier, None, None)
-            .await
-        {
+        let prepared = if let (Some(set), Some(version)) = (&readers, expected_auth) {
+            let q = ReaderChange {
+                readers: set.clone(),
+                principal_id: target.principal_id.0,
+                operation_id: Uuid::new_v4(),
+                action: ReaderAction::Reissue {
+                    expected_auth_version: version,
+                    requested_ttl_seconds: mnemosyne_protocol::daily_reader::MAX_READER_TTL_SECONDS,
+                },
+                phase: DailyReissuePhase::Prepare,
+                old_credential_id: None,
+                new_credential_id: None,
+                confirm: false,
+            };
+            handle
+                .prepare_reader_change(req_id, proof, q, Some(old_verifier))
+                .await
+                .and_then(|ttl| {
+                    ttl.map(|t| (version, t, None))
+                        .ok_or(StorageError::Cancelled)
+                })
+        } else {
+            handle
+                .prepare_reader_reissue(req_id, target.clone(), proof, old_verifier, None, None)
+                .await
+                .map(|p| (p.auth_version, p.approved_ttl_seconds, p.auth_deadline_ms))
+        };
+        let (auth_version, approved_ttl_seconds, auth_deadline_ms) = match prepared {
             Ok(p) => p,
-            Err(err) => {
+            Err(e) => {
                 let _ = worker.shutdown().await;
-                return Err(err.into());
+                return Err(e.into());
             }
         };
         let new_token = SecretToken::generate_agent().map_err(|e| {
@@ -885,13 +996,13 @@ impl OfflineReissueSession {
                 "replacement selector collided".into(),
             ));
         }
-        let auth_version = prepared.auth_version;
-        let approved_ttl_seconds = prepared.approved_ttl_seconds;
+
         Ok((
             Self {
                 worker,
                 paths,
-                admin: precheck.admin,
+                admin,
+                readers,
                 target,
                 canonical_path,
                 workspace_object_key,
@@ -900,7 +1011,7 @@ impl OfflineReissueSession {
                 new_token,
                 auth_version,
                 approved_ttl_seconds,
-                auth_deadline_ms: prepared.auth_deadline_ms,
+                auth_deadline_ms,
             },
             new_credential_id,
             auth_version,
@@ -965,6 +1076,43 @@ impl OfflineReissueSession {
             )
             .ok_or_else(|| DaemonError::InvalidConfig("workspace proof invalid".into()))?;
             let commit_check = Arc::clone(&check);
+            if let Some(readers) = self.readers {
+                let change = ReaderChange {
+                    readers,
+                    principal_id: self.target.principal_id.0,
+                    operation_id,
+                    phase: DailyReissuePhase::Commit,
+                    action: ReaderAction::Reissue {
+                        expected_auth_version: self.auth_version,
+                        requested_ttl_seconds: self.approved_ttl_seconds,
+                    },
+                    old_credential_id: Some(self.target.credential_id.0),
+                    new_credential_id: Some(self.new_credential_id.0),
+                    confirm: true,
+                };
+                let result = handle
+                    .commit_reader_change(
+                        ChangeCommit {
+                            admin: self.admin,
+                            request_id: req_id,
+                            workspace_proof: proof,
+                            change,
+                            data_dir_id: self.paths.data_dir_id.clone(),
+                            old_verifier: Some(self.old_verifier),
+                            new_verifier: Some(new_verifier),
+                            approved_ttl_seconds: Some(self.approved_ttl_seconds),
+                        },
+                        move || commit_check(),
+                    )
+                    .await?;
+                return Ok(CommittedReissueInfo {
+                    auth_version: result.auth_version.ok_or_else(crate::rejected)?,
+                    approved_ttl_seconds: result
+                        .approved_ttl_seconds
+                        .ok_or_else(crate::rejected)?,
+                    expires_at_ms: result.expires_at_ms.ok_or_else(crate::rejected)?,
+                });
+            }
             let committed = handle
                 .commit_reader_reissue(
                     CommitReaderReissue {
@@ -1141,4 +1289,190 @@ pub async fn offline_reconcile_cleanup_uncommitted(
     shutdown?;
     ensure_no_sqlite_sidecars(&paths.db_file)?;
     Ok(state)
+}
+
+pub(super) fn reader_verifier(paths: &ResolvedPaths, id: Uuid) -> Result<[u8; 32], DaemonError> {
+    let credential = CredentialId(id);
+    Ok(
+        CredentialManager::for_agent(paths, CredentialPolicy::ProtectedFileOnly, credential)
+            .load_agent(credential)?
+            .agent_verifier(),
+    )
+}
+
+pub fn offline_precheck_readers(
+    paths: &ResolvedPaths,
+    expected_auth_key: &str,
+    previous: Uuid,
+    readers: &ReaderSet,
+    canonical_path: &str,
+    workspace_object_key: &str,
+    deliverable: &[Uuid],
+) -> Result<ReaderSetFacts, DaemonError> {
+    verify_offline_admin_possession(paths, expected_auth_key)?;
+    if !readers.valid()
+        || deliverable.len() > readers.members.len()
+        || deliverable.windows(2).any(|p| p[0] == p[1])
+        || !deliverable
+            .iter()
+            .all(|id| readers.members.iter().any(|m| m.credential_id == *id))
+    {
+        return Err(crate::rejected());
+    }
+    let verifiers = deliverable
+        .iter()
+        .filter_map(|id| reader_verifier(paths, *id).ok().map(|v| (*id, v)))
+        .collect();
+    let (_, facts) = precheck_readers(
+        &paths.db_file,
+        previous,
+        &ResumeReaders {
+            readers: readers.clone(),
+            path: canonical_path.into(),
+            key: workspace_object_key.into(),
+            verifiers,
+        },
+    )?;
+    ensure_no_sqlite_sidecars(&paths.db_file)?;
+    verify_offline_admin_possession(paths, expected_auth_key)?;
+    Ok(facts)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn offline_reconcile_readers_status(
+    paths: &ResolvedPaths,
+    expected_auth_key: &str,
+    previous: Uuid,
+    operation_id: Uuid,
+    readers: ReaderSet,
+    principal_id: Uuid,
+    new_credential_id: CredentialId,
+    canonical_path: &str,
+    workspace_object_key: &str,
+    allow_previous_control_head: bool,
+) -> Result<ReissueStatusInfo, DaemonError> {
+    if allow_previous_control_head {
+        return Err(crate::rejected());
+    }
+    reconcile_readers(
+        paths,
+        expected_auth_key,
+        previous,
+        operation_id,
+        readers,
+        principal_id,
+        new_credential_id,
+        canonical_path,
+        workspace_object_key,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn offline_reconcile_readers_cleanup(
+    paths: &ResolvedPaths,
+    expected_auth_key: &str,
+    previous: Uuid,
+    operation_id: Uuid,
+    readers: ReaderSet,
+    principal_id: Uuid,
+    new_credential_id: CredentialId,
+    canonical_path: &str,
+    workspace_object_key: &str,
+    allow_previous_control_head: bool,
+) -> Result<ReissueDbState, DaemonError> {
+    if allow_previous_control_head {
+        return Err(crate::rejected());
+    }
+    Ok(reconcile_readers(
+        paths,
+        expected_auth_key,
+        previous,
+        operation_id,
+        readers,
+        principal_id,
+        new_credential_id,
+        canonical_path,
+        workspace_object_key,
+        true,
+    )
+    .await?
+    .state)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_readers(
+    paths: &ResolvedPaths,
+    expected_auth_key: &str,
+    previous: Uuid,
+    operation_id: Uuid,
+    readers: ReaderSet,
+    principal_id: Uuid,
+    new_credential_id: CredentialId,
+    canonical_path: &str,
+    workspace_object_key: &str,
+    cleanup: bool,
+) -> Result<ReissueStatusInfo, DaemonError> {
+    verify_offline_admin_possession(paths, expected_auth_key)?;
+    ensure_no_sqlite_sidecars(&paths.db_file)?;
+    let target = member_target(&readers, principal_id)?;
+    let mut cfg = StorageConfig::new(&paths.db_file);
+    cfg.durable_wal = true;
+    cfg.instance_id = Some(previous);
+    let (worker, _) = StorageWorker::open_resume(cfg, (), previous, || true)?;
+    let handle = worker.handle();
+    let result = async {
+        let request_id = Uuid::new_v4();
+        let proof = workspace_proof_hex(
+            request_id,
+            readers.project_id,
+            readers.workspace_id,
+            canonical_path,
+            workspace_object_key,
+        )
+        .ok_or_else(crate::rejected)?;
+        let version = handle.reader_binding_version(target.credential_id).await?;
+        let q = ReaderChange {
+            readers,
+            principal_id,
+            operation_id,
+            phase: DailyReissuePhase::Status,
+            action: ReaderAction::Reissue {
+                expected_auth_version: version,
+                requested_ttl_seconds: mnemosyne_protocol::daily_reader::MAX_READER_TTL_SECONDS,
+            },
+            old_credential_id: Some(target.credential_id.0),
+            new_credential_id: Some(new_credential_id.0),
+            confirm: false,
+        };
+        let mut r = handle
+            .reader_change_status(request_id, proof, q, paths.data_dir_id.clone(), true)
+            .await?;
+        if cleanup {
+            match r.state {
+                ReissueDbState::UncommittedIncomplete
+                | ReissueDbState::UncommittedCleanupPending => {
+                    verify_offline_admin_possession(paths, expected_auth_key)?;
+                    let admin = handle.initialize_admin_principal().await?;
+                    crate::readers::cleanup(&handle, paths, admin, new_credential_id).await?;
+                    r.state = ReissueDbState::UncommittedCleaned;
+                }
+                ReissueDbState::NotStarted | ReissueDbState::UncommittedCleaned => {}
+                _ => return Err(crate::rejected()),
+            }
+        }
+        Ok(ReissueStatusInfo {
+            state: r.state,
+            auth_version: r.auth_version,
+            approved_ttl_seconds: r.approved_ttl_seconds,
+            expires_at_ms: r.expires_at_ms,
+            new_status: r.new_status,
+            old_revoked: r.old_revoked,
+        })
+    }
+    .await;
+    worker.shutdown().await?;
+    ensure_no_sqlite_sidecars(&paths.db_file)?;
+    result
 }

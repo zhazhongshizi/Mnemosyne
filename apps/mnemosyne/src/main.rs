@@ -174,6 +174,14 @@ enum Commands {
             conflicts_with = "admin_probe"
         )]
         agent_credential: Option<Uuid>,
+        /// Bound to the generated shared read-only workspace delivery.
+        #[arg(
+            long,
+            value_enum,
+            requires = "agent_credential",
+            conflicts_with = "admin_probe"
+        )]
+        managed_client: Option<workspace_config::Client>,
         /// Explicit privileged diagnostics; for trusted local test operators only.
         #[arg(long)]
         admin_probe: bool,
@@ -357,6 +365,7 @@ async fn run(cli: Cli) -> ExitCode {
             connect_timeout_ms,
             request_timeout_ms,
             agent_credential,
+            managed_client,
             admin_probe,
         } => {
             // CRITICAL (Phase 1B §5): `mnemosyne mcp` must NEVER emit non-protocol text on stdout.
@@ -370,6 +379,20 @@ async fn run(cli: Cli) -> ExitCode {
                     return exit_code_for_platform(&err);
                 }
             };
+            if let Some(id) = agent_credential
+                && workspace_config::shared::check_bridge(
+                    &paths.data_dir,
+                    cli.runtime_dir.as_deref(),
+                    managed_client,
+                    id,
+                    env::args_os().skip(1),
+                    daily::managed_target,
+                )
+                .is_err()
+            {
+                eprintln!("mnemosyne mcp: cannot verify managed delivery; inspect daily status");
+                return ExitCode::FAILURE;
+            }
             let mut cfg = match (agent_credential, admin_probe) {
                 (Some(id), false) => StdioBridgeConfig::agent(
                     paths,

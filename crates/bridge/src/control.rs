@@ -18,7 +18,7 @@ mod reissue;
 mod targeted;
 pub use overview::OverviewControl;
 pub use park::{BoundShutdown, BoundShutdownOutcome};
-pub use reissue::{BoundReissue, BoundReissueParams};
+pub use reissue::{BoundReaders, BoundReissue, BoundReissueParams};
 pub use targeted::TargetedControl;
 
 /// Client errors returned by `ControlClient` and `StdioMcpBridge`.

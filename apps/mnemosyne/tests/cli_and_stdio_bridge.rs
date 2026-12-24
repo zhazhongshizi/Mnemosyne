@@ -1552,3 +1552,9 @@ mod daily_park;
 
 #[path = "support/daily_e3c.rs"]
 mod daily_e3c;
+
+#[path = "support/daily_e3d.rs"]
+mod daily_e3d;
+
+#[path = "support/daily_e3d_extra.rs"]
+mod daily_e3d_extra;

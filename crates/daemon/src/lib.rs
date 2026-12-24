@@ -7,7 +7,9 @@ pub mod error;
 mod identity;
 pub mod mcp_server;
 mod overview;
+mod readers;
 pub mod reissue;
+use mnemosyne_protocol::daily_readers::{MANAGE_PATH, QUERY_PATH};
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -135,6 +137,8 @@ pub(crate) struct SharedDaemonState {
     management: Arc<Mutex<()>>,
     pending_clock_recovery: Mutex<Option<identity::ClockRecoveryPending>>,
     pending_reissue: Mutex<Option<reissue::PendingOnlineReissue>>,
+    pending_readers: Mutex<Option<readers::Prepared>>,
+    last_reader_commit: Mutex<Option<mnemosyne_protocol::daily_readers::ReaderChange>>,
     aborted_reissues: Mutex<std::collections::VecDeque<Uuid>>,
     in_flight: Semaphore,
     body_read_timeout: Duration,
@@ -264,7 +268,7 @@ async fn security_guard(
                 (request.method(), request.uri().path()),
                 (&Method::GET, "/control/v1/status")
                     | (&Method::POST, OVERVIEW_CONTROL_PATH)
-                    | (&Method::POST, DAILY_READER_CONTROL_PATH)
+                    | (&Method::POST, DAILY_READER_CONTROL_PATH | QUERY_PATH)
             ))
     {
         return authentication_rejected(&state);
@@ -296,7 +300,10 @@ async fn security_guard(
     let is_overview = request.uri().path() == OVERVIEW_CONTROL_PATH;
     let is_daily_reader = request.uri().path() == DAILY_READER_CONTROL_PATH;
     let is_daily_reissue = request.uri().path() == DAILY_REISSUE_CONTROL_PATH;
-    let is_bounded_admin_post = is_overview || is_daily_reader || is_daily_reissue;
+    let is_bounded_admin_post = is_overview
+        || is_daily_reader
+        || is_daily_reissue
+        || matches!(request.uri().path(), QUERY_PATH | MANAGE_PATH);
 
     let mut instance_headers = request.headers().get_all(DAEMON_INSTANCE_HEADER).iter();
     let first_instance_header = instance_headers.next();
@@ -626,6 +633,7 @@ pub struct RunningDaemon {
 }
 
 pub struct ResumeAdmission {
+    pub readers: Option<(mnemosyne_protocol::daily_readers::ReaderSet, Vec<Uuid>)>,
     pub deadline: std::time::Instant,
     pub previous: Uuid,
     pub candidate: Uuid,
@@ -657,6 +665,44 @@ impl ResumeAdmission {
         boot: Option<u64>,
     ) -> Result<PrincipalId, DaemonError> {
         self.guard()?;
+        if let Some((set, selected)) = &self.readers {
+            if self.allow_previous_control_head
+                || selected.first() != Some(&self.selector)
+                || set.project_id != self.project
+                || set.workspace_id != self.workspace
+                || !set.members.iter().any(|m| {
+                    m.credential_id == self.selector
+                        && m.principal_id == self.principal
+                        && m.delivery_binding == self.delivery_binding
+                })
+            {
+                return Err(rejected());
+            }
+            let verifiers = selected
+                .iter()
+                .map(|id| reissue::reader_verifier(paths, *id).map(|v| (*id, v)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let check = self.check.clone();
+            let choice = mnemosyne_storage::readers::ResumeReaders {
+                readers: set.clone(),
+                path: self.path.clone(),
+                key: self.key.clone(),
+                verifiers,
+            };
+            return Ok(handle
+                .verify_resume_readers(
+                    choice,
+                    if boot.is_some() {
+                        self.previous
+                    } else {
+                        self.candidate
+                    },
+                    boot,
+                    self.deadline,
+                    move || check(),
+                )
+                .await?);
+        }
         let id = mnemosyne_protocol::identity::CredentialId(self.selector);
         let token = CredentialManager::for_agent(paths, CredentialPolicy::ProtectedFileOnly, id)
             .load_agent(id)?;
@@ -925,6 +971,8 @@ impl RunningDaemon {
             management: Arc::new(Mutex::new(())),
             pending_clock_recovery: Mutex::new(None),
             pending_reissue: Mutex::new(None),
+            pending_readers: Mutex::new(None),
+            last_reader_commit: Mutex::new(None),
             aborted_reissues: Mutex::new(std::collections::VecDeque::new()),
             in_flight: Semaphore::new(config.max_in_flight_requests),
             body_read_timeout: config.body_read_timeout,
@@ -963,6 +1011,8 @@ impl RunningDaemon {
                 post(identity::admin_identity),
             )
             .route(OVERVIEW_CONTROL_PATH, post(overview::handle_overview))
+            .route(QUERY_PATH, post(readers::query))
+            .route(MANAGE_PATH, post(readers::manage))
             .route(
                 DAILY_READER_CONTROL_PATH,
                 post(overview::handle_daily_reader),
@@ -1276,6 +1326,24 @@ mod resume_gate_tests {
         assert_eq!(probe("POST", DAILY_READER_CONTROL_PATH, &agent, true), 401);
         assert_eq!(probe("POST", DAILY_REISSUE_CONTROL_PATH, &admin, true), 401);
         assert_eq!(probe("POST", DAILY_REISSUE_CONTROL_PATH, &agent, true), 401);
+        assert_eq!(
+            probe(
+                "POST",
+                mnemosyne_protocol::daily_readers::MANAGE_PATH,
+                &admin,
+                true
+            ),
+            401
+        );
+        assert_eq!(
+            probe(
+                "POST",
+                mnemosyne_protocol::daily_readers::QUERY_PATH,
+                &agent,
+                true
+            ),
+            401
+        );
         assert!(!daemon.cancellation_token().is_cancelled());
         daemon.shutdown().await.unwrap();
     }

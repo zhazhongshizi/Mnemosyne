@@ -538,6 +538,14 @@ fn audit_data_dir(
     expected_role_file: &str,
     running: bool,
 ) -> Result<(), DataDirAuditError> {
+    audit_data_with_roles(data_dir, running, |name, _| name == expected_role_file)
+}
+
+fn audit_data_with_roles(
+    data_dir: &Path,
+    running: bool,
+    mut valid_role: impl FnMut(&str, &Path) -> bool,
+) -> Result<(), DataDirAuditError> {
     let entries = fs::read_dir(data_dir).map_err(|_| DataDirAuditError::Unsafe)?;
     let mut saw_lock = false;
     let mut saw_db = false;
@@ -566,9 +574,11 @@ fn audit_data_dir(
                     .map_err(|_| DataDirAuditError::Unsafe)?;
             }
             "mnemosyne.db-journal" => return Err(DataDirAuditError::Unsafe),
-            other if other == expected_role_file => saw_role = true,
             other if other.starts_with("workspace-role-") && other.ends_with(".json") => {
-                return Err(DataDirAuditError::ConfigChanged);
+                if !valid_role(other, &entry.path()) {
+                    return Err(DataDirAuditError::ConfigChanged);
+                }
+                saw_role = true;
             }
             _ => return Err(DataDirAuditError::Unsafe),
         }

@@ -734,7 +734,7 @@ pub(in crate::daily) async fn pending_status(s: &Store, deadline: Instant) -> Ou
 /// parses cleanly, matches `new_credential_id` by cryptographic selector, and did not drift
 /// across the read (TOCTOU guard). MUST run BEFORE mutating workspace config, deleting the old
 /// slot, or updating a parked handoff — even when the new credential has already expired!
-fn verify_new_reader_slot(
+pub(super) fn verify_new_reader_slot(
     paths: &ResolvedPaths,
     new_credential_id: Uuid,
 ) -> Result<String, &'static str> {
@@ -757,7 +757,7 @@ fn verify_new_reader_slot(
 /// anything. Returns `Ok(false)` if already removed, `Ok(true)` if the exact pinned original
 /// object is still present and safe to remove, or `Err("old_slot_changed")` if an unrecognized
 /// or replaced object occupies the path (never deleting it!).
-fn verify_old_slot_ready_for_cleanup(
+pub(super) fn verify_old_slot_ready_for_cleanup(
     paths: &ResolvedPaths,
     old_credential_id: Uuid,
     expected_old_slot_key: &str,

@@ -24,7 +24,7 @@ use super::{
     install::{RECORD, Receipt},
 };
 
-const MAX_RECEIPT_BYTES: usize = 4096;
+const MAX_RECEIPT_BYTES: usize = super::shared::LIMIT;
 const MAX_ROLE_BINDING_BYTES: usize = 256;
 const MAX_MANAGED_CONFIG_BYTES: usize = 16_384;
 const LOCK_NAME: &str = "workspace-config.lock";
@@ -59,7 +59,10 @@ fn is_valid_object_key(key: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn validate_receipt(raw: &[u8]) -> Option<Receipt> {
+pub(super) fn validate_receipt(raw: &[u8]) -> Option<Receipt> {
+    if raw.len() > 4096 {
+        return None;
+    }
     let receipt: Receipt = serde_json::from_slice(raw).ok()?;
     let raw_json: Value = serde_json::from_slice(raw).ok()?;
     if raw_json
@@ -102,7 +105,11 @@ fn validate_receipt(raw: &[u8]) -> Option<Receipt> {
     Some(receipt)
 }
 
-fn lock_still_matches(lock_file: &fs::File, lock_path: &Path, expected_key: &str) -> bool {
+pub(super) fn lock_still_matches(
+    lock_file: &fs::File,
+    lock_path: &Path,
+    expected_key: &str,
+) -> bool {
     lock_file.metadata().map(|m| m.len()).ok() == Some(0)
         && managed_key(lock_path, false).ok().as_deref() == Some(expected_key)
 }
@@ -266,7 +273,19 @@ fn observe_held_inner(
         return (OverviewLocalSection::unknown(), None);
     }
 
-    let Some(receipt) = validate_receipt(&record_bytes) else {
+    let (receipt, member) = if let Some(legacy) = validate_receipt(&record_bytes) {
+        (legacy, None)
+    } else if let Ok(shared) = super::shared::parse(&record_bytes) {
+        // Returning "other" uses only the same stable-read path as v1.
+        let Some(selected) = shared
+            .iter()
+            .find(|m| m.principal_id == principal_id)
+            .or(shared.first())
+        else {
+            return (OverviewLocalSection::unknown(), None);
+        };
+        (selected.receipt.clone(), Some(selected.clone()))
+    } else {
         return (OverviewLocalSection::unknown(), None);
     };
 
@@ -304,7 +323,11 @@ fn observe_held_inner(
     else {
         return (OverviewLocalSection::unknown(), None);
     };
-    if binding_bytes != expected_binding {
+    if binding_bytes != expected_binding
+        || member
+            .as_ref()
+            .is_some_and(|m| m.role_key != binding_key_before)
+    {
         return (OverviewLocalSection::unknown(), None);
     }
 
@@ -348,7 +371,17 @@ fn observe_held_inner(
         role,
         files,
     };
-    let snapshot = if files == OverviewFilesState::Matched {
+    let snapshot = if files != OverviewFilesState::Matched {
+        None
+    } else if let Some(member) = member {
+        member
+            .delivery_sha256()
+            .ok()
+            .map(|delivery_sha256| HeldDeliverySnapshot {
+                local: local.clone(),
+                delivery_sha256,
+            })
+    } else {
         let receipt_sha256 = sha256_hex(&record_bytes);
         let binding_sha256 = sha256_hex(&binding_bytes);
         serde_json::to_vec(&[
@@ -362,14 +395,12 @@ fn observe_held_inner(
             local: local.clone(),
             delivery_sha256: sha256_hex(&compact),
         })
-    } else {
-        None
     };
 
     (local, snapshot)
 }
 
-fn inspect_workspace_files(
+pub(super) fn inspect_workspace_files(
     workspace_root: &Path,
     workspace_object_key: &str,
     receipt: &Receipt,

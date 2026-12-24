@@ -36,6 +36,7 @@ async function wire(command,args,body){
   check(init.result?.protocolVersion==='2025-11-25','initialize');
   return await body(async(name,arguments_,deny=false)=>{
    const res=await rpc('tools/call',{name,arguments:arguments_});
+   if(deny==='revoked'){check(res.error?.message?.includes('UNAUTHENTICATED'),name+' expected revoked');return}
    if(deny){check(res.error?.message?.includes('FORBIDDEN'),name+' expected FORBIDDEN');return}
    check(!res.error&&!res.result?.isError,name+' unexpected rejection');
    return JSON.parse(res.result.content[0].text);
@@ -59,7 +60,7 @@ async function seed(){
  id('revoke-project-write-permit',p,permit.permit_id);id('remove-grant',a,p);id('revoke-credential',c);
  return {q,a,content,fields,...refs};
 }
-function offline(n,final){
+function offline(n,final,readers=1){
  const dbfile=join(d,'mnemosyne.db');
  check(!existsSync(join(f.rt,'endpoint.json'))&&['-wal','-shm','-journal'].every(x=>!existsSync(dbfile+x)),'not offline');
  check(read(join(f.rt,'shutdown.json')).failures.length===0,'shutdown');
@@ -76,12 +77,19 @@ function offline(n,final){
  const tables={memories:2,memory_revisions:2,memory_checkpoints:1,memory_checkpoint_refs:1,memory_write_receipts:2,memory_audit_events:2,protected_write_outcomes:2};
  for(const [t,k] of Object.entries(tables))check(count(t)===k,'count '+t);
  check(count('project_write_permits WHERE closed_reason IS NULL')===0,'open permit');
- check(count('identity_agent_credentials WHERE revoked_at_ms IS NULL')===(final?0:1),'credentials');
- check(count('identity_project_grants')===(final?0:1),'grants');
+ check(count('identity_agent_credentials WHERE revoked_at_ms IS NULL')===(final?0:readers),'credentials');
+ check(count('identity_project_grants')===(final?0:readers),'grants');
+ if(readers===2){
+  check(count("identity_agent_credentials WHERE revoked_at_ms IS NULL AND credential_kind='scoped_reader'")===(final?0:2),'scoped members');
+  check(count("identity_project_grants WHERE scope<>'read'")===0,'unexpected grant');
+  check(count("identity_agent_issuances WHERE state<>'cleaned'")===0,'pending issuance');
+  check(count('identity_workspaces')===1,'shared workspace');
+ }
  if(!final)check(rows('SELECT * FROM identity_project_grants')[0].scope==='read','scope');
  const digest=ts=>sha(JSON.stringify(ts.map(t=>rows('SELECT * FROM '+t).map(x=>JSON.stringify(x)).sort())));
  const business=digest(Object.keys(tables));
  const identity=digest(['identity_agent_credentials','identity_project_grants','identity_workspaces','identity_projects']);
+ if(readers===2)return {business,identity};
  if(n===1){prior=business;authz=identity}
  check(prior===business&&(final||authz===identity),'row drift');
  }finally{db.close();check(!existsSync(dbfile+'-wal')&&!existsSync(dbfile+'-shm'),'audit generated sidecars')}
@@ -89,6 +97,14 @@ function offline(n,final){
 const ids=[];let prior,authz,baseline;
 async function main(){
  if(f.seed)return seed();
+ if(f.mode==='shared'){
+  if(f.action==='audit'){
+   ids.push(...f.expected.instances);
+   return offline(ids.length,false,2);
+  }
+  const {sharedReaders}=await import('./e3d.mjs');
+  return sharedReaders(f,{check,read,sha,id,wire,daily});
+ }
  // Reconciliation parks A in Rust. The normal loop starts with A still running.
  const normal=f.mode==='normal';
  if(!normal){
