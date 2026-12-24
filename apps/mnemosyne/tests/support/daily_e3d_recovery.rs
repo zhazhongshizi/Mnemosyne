@@ -266,7 +266,15 @@ fn lost_activate_ack_expired_reader_needs_a_live_original_witness() {
     assert_eq!(fs::read_to_string(&h.profile).unwrap(), next);
     assert!(!pending.exists() && !h.handoff.exists());
     assert_eq!(daily(&h, RECONCILE, 0)["reason"], "no_pending");
-    assert_eq!(h.read_live_endpoint().unwrap().pid, c.id());
-    h.stop_cleanly_for_teardown();
-    assert!(child.0.take().unwrap().wait().unwrap().success());
+    let pid = c.id();
+    let ep = h.read_live_endpoint().unwrap();
+    assert_eq!(ep.pid, pid);
+    assert_eq!(ep.instance_id.to_string(), b);
+    // We spawned this child directly. On Unix its PID remains visible until
+    // the parent reaps it, even after the endpoint and lock have gone away.
+    let mut stop = cli_command(&h.d, Some(&h.r), None, &["stop", "--expect-instance", b]);
+    isolate_env(&mut stop, &h.home);
+    assert!(stop.output().unwrap().status.success());
+    assert!(await_daemon_exit(&mut child).unwrap().success());
+    h.wait_stopped_and_lock_free(Some(pid), Duration::from_secs(10));
 }

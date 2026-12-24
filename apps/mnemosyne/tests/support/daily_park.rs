@@ -1092,7 +1092,11 @@ impl SyntheticParkHarness {
         serde_json::from_slice(&bytes).ok()
     }
 
-    fn wait_stopped_and_lock_free(&self, mut tracked_pid: Option<u32>, timeout: Duration) {
+    pub(super) fn wait_stopped_and_lock_free(
+        &self,
+        mut tracked_pid: Option<u32>,
+        timeout: Duration,
+    ) {
         let deadline = std::time::Instant::now() + timeout;
         let ep_path = mnemosyne_platform::paths::observation_paths(&self.d, &self.r)
             .ok()
