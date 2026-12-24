@@ -1,5 +1,6 @@
 //! Trusted local operator only. Stored identifiers never confer authority.
 mod park;
+pub(crate) use park::resume::shared::managed_target;
 
 use crate::overview::{self, StdinFailure};
 use mnemosyne_bridge::control::OverviewControl;
@@ -19,7 +20,7 @@ type Client = OverviewClientKind;
 type Fatal = OverviewFatalReason;
 type Query = OverviewStdinInput;
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pins {
     pub(super) app_base: String,
@@ -256,6 +257,9 @@ pub(super) fn dispatch() -> Option<ExitCode> {
         }
     }
     let json = overview::json_requested();
+    if let Some(code) = park::resume::shared::dispatch(&args, i, json, entry) {
+        return Some(code);
+    }
     let action = match args.get(i + 1).copied() {
         Some(b"status") => "status",
         Some(b"remember") => "remember",
@@ -333,6 +337,9 @@ async fn execute(remember: bool, deadline: Instant) -> Result<Outcome, Outcome> 
     let mut store = Store::open()?;
     if store.load_daily_state().is_err() || store.has_conflicting_state() {
         return Err(Outcome::error(1, "unknown", "resume_record_invalid"));
+    }
+    if store.delivery_pending().is_some() {
+        return Err(Outcome::error(3, "unknown", "pending"));
     }
     if store.reissue_pending().is_some() {
         return if !remember {

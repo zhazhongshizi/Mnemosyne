@@ -7,6 +7,7 @@ use mnemosyne_daemon::{DaemonConfig, RunningDaemon};
 use mnemosyne_platform::{
     CredentialManager, CredentialPolicy, ENV_AUTH_TOKEN_VAR, SecretToken, ensure_private_dir,
 };
+use mnemosyne_protocol::daily_readers::*;
 use mnemosyne_protocol::{
     DAEMON_INSTANCE_HEADER, ErrorCode, ErrorEnvelope,
     daily_reader::{
@@ -164,6 +165,27 @@ async fn send_bound(
 
 #[tokio::test]
 async fn daily_reader_and_reissue_control_security_and_online_roundtrip() {
+    reader_roundtrip(AddCase::Normal).await;
+}
+
+#[tokio::test]
+async fn add_rechecks_subject_history_before_writing_either_journal_or_slot() {
+    reader_roundtrip(AddCase::StaleSubject).await;
+}
+
+#[tokio::test]
+async fn add_rechecks_commit_proof_before_writing_either_journal_or_slot() {
+    reader_roundtrip(AddCase::WrongProof).await;
+}
+
+#[derive(Clone, Copy)]
+enum AddCase {
+    Normal,
+    StaleSubject,
+    WrongProof,
+}
+
+async fn reader_roundtrip(case: AddCase) {
     let _env_guard = ENV_MUTEX.lock().await;
     // SAFETY: serialized under ENV_MUTEX for this test only.
     unsafe {
@@ -246,7 +268,12 @@ async fn daily_reader_and_reissue_control_security_and_online_roundtrip() {
     };
 
     // 1) Security guards: ordinary agent bearer MUST receive 403 pre-auth on BOTH routes!
-    for path in [DAILY_READER_CONTROL_PATH, DAILY_REISSUE_CONTROL_PATH] {
+    for path in [
+        DAILY_READER_CONTROL_PATH,
+        DAILY_REISSUE_CONTROL_PATH,
+        QUERY_PATH,
+        MANAGE_PATH,
+    ] {
         let (status, body) = send_bound(
             &daemon,
             &agent_token,
@@ -263,6 +290,8 @@ async fn daily_reader_and_reissue_control_security_and_online_roundtrip() {
 
     // 2) Body size limits, positional array rejection, future version unsupported, missing header!
     for (path, max_len) in [
+        (QUERY_PATH, MAX_REQUEST_BYTES),
+        (MANAGE_PATH, MAX_REQUEST_BYTES),
         (DAILY_READER_CONTROL_PATH, MAX_DAILY_READER_REQUEST_BYTES),
         (DAILY_REISSUE_CONTROL_PATH, MAX_DAILY_REISSUE_REQUEST_BYTES),
     ] {
@@ -579,6 +608,217 @@ async fn daily_reader_and_reissue_control_security_and_online_roundtrip() {
     .await
     .unwrap();
     assert_eq!(new_mcp.status, 200);
+
+    // Extend the same scoped fixture. The old endpoint remains a singleton.
+    let reader = ReaderMember {
+        principal_id: principal_id.0,
+        credential_id: new_cred_id,
+        delivery_binding: check_req.delivery_binding,
+    };
+    let mut readers = ReaderSet {
+        project_id: project_id.0,
+        workspace_id: workspace_id.0,
+        members: vec![reader],
+    };
+    let second: Uuid = serde_json::from_value(
+        ctl.identity(&Admin::CreateAgent).await.unwrap()["principal_id"].clone(),
+    )
+    .unwrap();
+    let binding = sha256_lower_hex(
+        &encode_delivery_binding_input(project_id.0, workspace_id.0, second, &ws_key).unwrap(),
+    );
+    let change = ReaderChange {
+        readers: readers.clone(),
+        principal_id: second,
+        operation_id: Uuid::new_v4(),
+        action: ReaderAction::Add {
+            delivery_binding: binding.clone(),
+            requested_ttl_seconds: 600,
+        },
+        phase: DailyReissuePhase::Prepare,
+        old_credential_id: None,
+        new_credential_id: None,
+        confirm: false,
+    };
+    let send_proved = async |input: ReaderChange, expected: u16, wrong_proof: bool| {
+        let request_id = Uuid::new_v4();
+        let req = ReaderRequest {
+            version: VERSION,
+            request_id,
+            expected_instance: ep.instance_id,
+            expected_generation: ep.credential_generation,
+            workspace_proof: make_proof(if wrong_proof {
+                Uuid::new_v4()
+            } else {
+                request_id
+            }),
+            input,
+        };
+        let (status, raw) = send_bound(
+            &daemon,
+            &admin_token,
+            Some(ep.instance_id),
+            Method::POST,
+            MANAGE_PATH,
+            serde_json::to_vec(&req).unwrap(),
+        )
+        .await;
+        assert_eq!(status, expected);
+        if status != 200 {
+            return None;
+        }
+        let res: ReaderResponse<ReaderChange, ReaderChangeResult> =
+            decode(&raw, MAX_RESPONSE_BYTES).unwrap();
+        assert_eq!(res.request, req);
+        assert!(res.result.matches(&req.input));
+        Some(res.result)
+    };
+    let send = async |input: ReaderChange, expected: u16| send_proved(input, expected, false).await;
+    use DailyReissuePhase as Phase;
+    let commit = |q: &ReaderChange, r: ReaderChangeResult| ReaderChange {
+        phase: Phase::Commit,
+        old_credential_id: Some(r.old_credential_id),
+        new_credential_id: r.new_credential_id,
+        confirm: true,
+        ..q.clone()
+    };
+    let status = |q: &ReaderChange| ReaderChange {
+        phase: Phase::Status,
+        confirm: false,
+        ..q.clone()
+    };
+    let cleanup = |q: &ReaderChange| ReaderChange {
+        phase: Phase::CleanupUncommitted,
+        ..q.clone()
+    };
+    let p = send(change.clone(), 200).await.unwrap();
+    let add = commit(&change, p);
+    assert_eq!(
+        send(status(&add), 200).await.unwrap().state,
+        ReissueDbState::Prepared
+    );
+    if !matches!(case, AddCase::Normal) {
+        // Ordinary issuance and revocation leave no extra open credential.
+        // The history alone disqualifies the subject from first enrollment.
+        if matches!(case, AddCase::StaleSubject) {
+            let issued = ctl
+                .identity(&Admin::IssueCredential {
+                    principal_id: PrincipalId(second),
+                    ttl_seconds: 600,
+                })
+                .await
+                .unwrap();
+            ctl.identity(&Admin::RevokeCredential {
+                credential_id: serde_json::from_value(issued["credential_id"].clone()).unwrap(),
+            })
+            .await
+            .unwrap();
+        }
+        let history = async || {
+            ctl.identity(&Admin::ListAgentCredentials {
+                principal_id: PrincipalId(second),
+                after_credential_id: None,
+            })
+            .await
+            .unwrap()
+        };
+        let before = history().await;
+        let untouched = async || {
+            for id in [
+                add.old_credential_id.unwrap(),
+                add.new_credential_id.unwrap(),
+            ] {
+                let info = ctl
+                    .identity(&Admin::AgentIssuanceStatus {
+                        credential_id: CredentialId(id),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(info["state"], "unknown", "unexpected issuance journal");
+                assert!(
+                    !paths
+                        .data_dir
+                        .join("agent-credentials")
+                        .join(format!("{id}.token"))
+                        .try_exists()
+                        .unwrap()
+                );
+            }
+            assert_eq!(history().await, before);
+        };
+        send_proved(add.clone(), 409, matches!(case, AddCase::WrongProof)).await;
+        untouched().await;
+        assert_eq!(
+            send(status(&add), 200).await.unwrap().state,
+            ReissueDbState::Prepared
+        );
+        assert_eq!(
+            send(cleanup(&add), 200).await.unwrap().state,
+            ReissueDbState::NotStarted
+        );
+        send(add.clone(), 409).await;
+        assert_eq!(
+            send(status(&add), 200).await.unwrap().state,
+            ReissueDbState::NotStarted
+        );
+        untouched().await;
+        daemon.shutdown().await.unwrap();
+        return;
+    }
+    let mut mismatch = add.clone();
+    mismatch.new_credential_id = Some(Uuid::new_v4());
+    send(mismatch, 409).await;
+    let done = send(add.clone(), 200).await.unwrap();
+    send(add.clone(), 409).await;
+    assert_eq!(send(status(&add), 200).await.unwrap(), done);
+    send(cleanup(&add), 409).await;
+    readers.members.push(ReaderMember {
+        principal_id: second,
+        credential_id: done.new_credential_id.unwrap(),
+        delivery_binding: binding,
+    });
+    let request_id = Uuid::new_v4();
+    let req = ReaderRequest {
+        version: VERSION,
+        request_id,
+        expected_instance: ep.instance_id,
+        expected_generation: ep.credential_generation,
+        workspace_proof: make_proof(request_id),
+        input: readers.clone(),
+    };
+    let (code, body) = send_bound(
+        &daemon,
+        &admin_token,
+        Some(ep.instance_id),
+        Method::POST,
+        QUERY_PATH,
+        serde_json::to_vec(&req).unwrap(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let observed: ReaderResponse<ReaderSet, ReaderSetFacts> =
+        decode(&body, MAX_RESPONSE_BYTES).unwrap();
+    assert_eq!(observed.request, req);
+    assert!(observed.result.admitted && observed.result.matches(&readers));
+    let mut remove = ReaderChange {
+        readers,
+        operation_id: Uuid::new_v4(),
+        action: ReaderAction::Remove {
+            expected_auth_version: done.auth_version.unwrap(),
+        },
+        ..change
+    };
+    let first = commit(&remove, send(remove.clone(), 200).await.unwrap());
+    send(cleanup(&first), 200).await;
+    send(first, 409).await;
+    remove.operation_id = Uuid::new_v4();
+    let second_remove = commit(&remove, send(remove.clone(), 200).await.unwrap());
+    let mut wrong_order = second_remove.clone();
+    wrong_order.readers.members.reverse();
+    send(wrong_order, 409).await;
+    let result = send(second_remove.clone(), 200).await.unwrap();
+    assert_eq!(send(status(&second_remove), 200).await.unwrap(), result);
+    assert_eq!(result.state, ReissueDbState::Committed);
 
     daemon.shutdown().await.unwrap();
 }

@@ -121,3 +121,39 @@ cargo run --locked -p mnemosyne-probe
 ## Phase 1D 双客户端合成联调
 
 [Phase 1D 验收及运维](phase-1d.md)记录隔离目录、普通 Agent 凭据、桌面 App 挂载和卸载。Windows、Linux、macOS CI 执行 `node plugins/phase-1d-smoke.mjs --mnemosyne "<absolute binary>"`。加 `--codex`、`--agy` 可用指定的官方客户端执行直接调用和配置校验。加 `--models` 会用已登录的官方 CLI 执行有界的纯合成模型交接，须提供新建的绝对 --evidence 路径。CAS 扩展使用 --official-edges --reconcile preserve-both，明确选择合成协调决策。用 `--prepare-desktop` 可生成待手工启动的桌面验收夹具。
+
+## E.3d 同一项目的两份只读配置（仅隔离合成）
+
+两端各用自己的身份和凭据，读同一项目。停机影响两端。本节只适用于已获准的私有合成环境，使用同一 OS 用户、同一版本的本机 CLI 和服务、`file` 后端及一个普通 Git 根。不要指向个人配置或旧库。
+
+### 从一个已登记的读者开始
+
+1. 在同一工作区准备未跟踪的安装位置。在本地 `.git/info/exclude` 各写一行精确规则 `/.codex/config.toml` 和 `/.agents/plugins/mnem-r/`。保留已有规则。第二端位置须空缺，勿覆盖用户配置。仓外导出不算安装。
+2. 沿用 [Codex 工作区配置](phase-1de-workspace-config.md) 或 [Antigravity 显式安装](phase-1de-b1-antigravity-install.md) 安装第一份只读配置。按[单端登记](phase-1de-e3a-daily.md)用受信引导返回的目标 JSON 作为 `mnemosyne daily remember --stdin --confirm` 的标准输入。已登记的单端直接检查 `mnemosyne daily status`。不要把密钥写进命令、JSON 或工作区。
+3. 旧式普通证须在单端阶段显式执行 `mnemosyne daily reissue --confirm`，重载首端并确认读权限。已有有效受限证可跳过。历史 v13 库的升级是[单独的维护操作](adr/011-readonly-credential-lifecycle.md)，添加第二端不会代做升级。
+
+### 预览、确认与日常使用
+
+以下以首端 Codex 为例。先预览，核对将增加的端和只读期限。首次转换前结束两端调用并退出旧桥。确认会更新首端启动参数，创建另一端的独立只读身份并安装配置。若首端为 Antigravity，把添加目标改为 `codex`。
+
+```text
+mnemosyne daily add --client antigravity
+mnemosyne daily add --client antigravity --confirm
+mnemosyne daily status
+```
+
+首次转换后两端都需重新加载。单端换证后只需重载该端。每端分别检查 `authorization`、`delivery` 和 `remaining_ms`。`active` 配合 `matched` 表示采样时授权有效且交付匹配。仍需另行确认客户端是否信任、加载及允许读取。`mnemosyne --json daily status` 适合自动化检查。退出码 0 表示本次命令成功，2 表示参数错误，3 表示需处理，1 表示失败或结果未知。
+
+| 需要做的事 | 命令与判断 |
+| --- | --- |
+| 给在线的一端换证 | `mnemosyne daily reissue --client codex --confirm`。两端都在时必须点名，期限最多 86400 秒，受原批准期限和授权截止约束。无自动续期。 |
+| 暂停两端 | 先让两端结束调用并退出桥，再执行一次 `mnemosyne daily park --confirm`。用 `mnemosyne daily parked` 核对停机交接。离线结果不证明授权仍有效。 |
+| 恢复整个服务 | `mnemosyne daily resume --confirm`。只要有符合条件的读者即可尝试。若提示 `partial` 且 `activated=true`，服务已启动，先查 `daily status`，不要重复启动。 |
+| 停机时读者均已过期 | 仅在原交接完整且目标仍可换证时，用 `mnemosyne daily resume --reissue --client codex --confirm` 先换指定端再恢复。另一端仍需单独处理。 |
+| 移除一端 | 在线预览 `mnemosyne daily remove --client antigravity`，确认后在原命令末加 `--confirm`。核对 `db_revoked` 和 `files_cleaned` 两项。保留工作区、另一端、历史角色和本地排除。最后一端不能这样移除。 |
+
+### 中断与维护
+
+出现超时或未知结果，先保存脱敏输出，核对 `pending`、`activated` 和服务状态。在线用 `daily status`，停机用 `daily parked`。有待处理意图时只执行 `mnemosyne daily reconcile --confirm`，之后按返回状态再次核查。对账不启动服务，不重新创建身份或授权。出现 `possible_unprivileged_agent` 时可能遗留一个无权主体。出现 `offline_progressed`、对象冲突或无法证明原实例时停止操作并保留现场。不要手删意图、交接、角色、槽或收据，不要用普通启动、强制重启或反复确认替代对账。
+
+若原授权已撤但文件清理未确认，应保护冲突文件并核对所有权，不能按名称删除。保留原文件的安全副本并确认受管位置已空后再对账。不要把 v2 交给旧版安装、移除或登记命令。参见 [ADR-012](adr/012-shared-readers.md)、[兼容性说明](compatibility.md)及[合成复测记录](phase-1de-e3d-synthetic-acceptance.md)。

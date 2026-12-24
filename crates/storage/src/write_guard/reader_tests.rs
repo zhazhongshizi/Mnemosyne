@@ -108,7 +108,11 @@ fn make_delivery_binding(
     sha_hex(&input)
 }
 
-fn count_candidate_query_steps(db_path: &std::path::Path, wall_ms: i64) -> (Vec<String>, u64) {
+fn count_candidate_query_steps(
+    db_path: &std::path::Path,
+    wall_ms: i64,
+    shared: bool,
+) -> (Vec<String>, u64) {
     let mut conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let steps = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&steps);
@@ -121,11 +125,23 @@ fn count_candidate_query_steps(db_path: &std::path::Path, wall_ms: i64) -> (Vec<
     )
     .unwrap();
     let rows = {
-        let mut stmt = conn.prepare(OPEN_CANDIDATES_BY_EXPIRY_SQL).unwrap();
-        stmt.query_map([wall_ms], |row| row.get::<_, String>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
+        let sql = if shared {
+            crate::readers::CANDIDATES
+        } else {
+            OPEN_CANDIDATES_BY_EXPIRY_SQL
+        };
+        let args = if shared {
+            vec![wall_ms, 3]
+        } else {
+            vec![wall_ms]
+        };
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.query_map(rusqlite::params_from_iter(args), |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
     };
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     (rows, steps.load(Ordering::Relaxed))
@@ -251,6 +267,26 @@ async fn group_a_capacity_10k_history_query_plan_step_invariance_and_e2_preserva
         "must not use temp B-tree sort: {plan_joined}"
     );
 
+    let set_plan = s
+        .read(move |conn| {
+            let sql = format!("EXPLAIN QUERY PLAN {}", crate::readers::CANDIDATES);
+            let mut stmt = conn.prepare(&sql).map_err(StorageError::from_rusqlite)?;
+            let lines = stmt
+                .query_map([now_ms, 3], |r| r.get::<_, String>(3))
+                .map_err(StorageError::from_rusqlite)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(StorageError::from_rusqlite)?;
+            Ok(lines.join(" | "))
+        })
+        .await
+        .unwrap();
+    assert!(
+        set_plan.contains("identity_open_by_expiry")
+            && !set_plan.contains("SCAN ")
+            && !set_plan.contains("TEMP B-TREE"),
+        "{set_plan}"
+    );
+    let mut set_steps = Vec::new();
     let mut inserted_history = 0usize;
     let mut step_counts = Vec::new();
     for target_total in [0usize, 1, 31, 32, 33, 128, 10_000] {
@@ -301,7 +337,10 @@ async fn group_a_capacity_10k_history_query_plan_step_invariance_and_e2_preserva
         }
 
         // Measure VM steps on the candidate query directly via read-only connection.
-        let (cands, steps) = count_candidate_query_steps(&db_path, now_ms);
+        let (cands, steps) = count_candidate_query_steps(&db_path, now_ms, false);
+        let (set_cands, v2_steps) = count_candidate_query_steps(&db_path, now_ms, true);
+        assert_eq!(set_cands, cands);
+        set_steps.push(v2_steps);
         assert_eq!(cands, vec![live_cred.0.to_string()]);
         step_counts.push((target_total, steps));
 
@@ -338,6 +377,8 @@ async fn group_a_capacity_10k_history_query_plan_step_invariance_and_e2_preserva
     );
     eprintln!("GROUP_A_QUERY_PLAN: {plan_joined}");
     eprintln!("GROUP_A_STEPS: {step_counts:?}");
+    assert!(set_steps[6] <= set_steps[1] * 2 + 50);
+    eprintln!("E3D_INDEX_PLAN: {set_plan}, steps={set_steps:?}");
 
     // E.2 preservation: `overview_facts` MUST still report Unknown / credential_limit for >32 rows!
     let ov_req = Uuid::new_v4();
@@ -414,6 +455,27 @@ async fn group_a_capacity_10k_history_query_plan_step_invariance_and_e2_preserva
     s.revoke_agent_credential(admin, other_active)
         .await
         .unwrap();
+
+    // Declaring an arbitrary second credential can never upgrade legacy rows to members.
+    let set = mnemosyne_protocol::daily_readers::ReaderSet {
+        project_id: project.0,
+        workspace_id: workspace.0,
+        members: vec![mnemosyne_protocol::daily_readers::ReaderMember {
+            principal_id: principal.0,
+            credential_id: live_cred.0,
+            delivery_binding: binding.clone(),
+        }],
+    };
+    assert!(
+        !s.reader_set_facts(
+            req_id,
+            set,
+            make_proof(req_id, project, workspace, ws_path, ws_key)
+        )
+        .await
+        .unwrap()
+        .admitted
+    );
 
     // 2) Second active credential on SAME principal -> MUST be rejected!
     let same_second = CredentialId(Uuid::new_v4());
@@ -1803,5 +1865,420 @@ async fn e3c_reissue_operation_status_rejects_foreign_issuance_ownership() {
         .unwrap();
     assert_eq!(st_keyring.state, ReissueDbState::Conflict);
 
+    worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn e3d_credential_set_exactness_atomic_add_and_versioned_remove() {
+    use crate::readers::{ChangeCommit, ResumeReaders};
+    use mnemosyne_protocol::{daily_reader::DailyReissuePhase as Phase, daily_readers::*};
+    let dir = IsolatedTempDir::new("e3d-readers").unwrap();
+    let db_path = dir.path().join("mnemosyne.db");
+    let clock = ControlledClock::new();
+    let boot_a = Uuid::new_v4();
+    let mut cfg = StorageConfig::new(&db_path);
+    cfg.instance_id = Some(boot_a);
+    let (worker, _) = StorageWorker::open_with_clock(cfg, (), clock.clone()).unwrap();
+    let s = worker.handle();
+    s.migrate(DAEMON_BOOTSTRAP_MIGRATIONS).await.unwrap();
+    let admin = s.initialize_admin_principal().await.unwrap();
+    s.record_daemon_boot(boot_a.to_string(), CONTROL_PROTOCOL_VERSION, None, 1)
+        .await
+        .unwrap();
+
+    let project = s
+        .create_project(admin, "time-project".into())
+        .await
+        .unwrap()
+        .project_id;
+    let ws_path = "/synthetic/time-ws";
+    let ws_key = "1:300";
+    let workspace = s
+        .register_workspace(
+            admin,
+            project,
+            WorkspaceBinding {
+                canonical_path: ws_path.into(),
+                object_key: ws_key.into(),
+                environment: "native".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .workspace_id;
+    let (principal, _) = s.create_agent(admin).await.unwrap();
+    s.set_project_grant(admin, principal, project, Some(Scope::Read))
+        .await
+        .unwrap();
+
+    // Start with a short-trial 1800s legacy credential — reissue MUST NOT expand this to 86,400s!
+    let current_cred = CredentialId(Uuid::new_v4());
+    let current_verifier = [0x10_u8; 32];
+    s.record_agent_credential(
+        admin,
+        principal,
+        current_cred,
+        current_verifier,
+        CredentialBackendKind::ProtectedSecretFile,
+        1800,
+    )
+    .await
+    .unwrap();
+    let binding = make_delivery_binding(project, workspace, principal, ws_key);
+    let make_target = |cid: CredentialId| ReaderTarget {
+        project_id: project,
+        workspace_id: workspace,
+        principal_id: principal,
+        credential_id: cid,
+        delivery_binding: binding.clone(),
+    };
+
+    let req = Uuid::new_v4();
+    let proof = || make_proof(req, project, workspace, ws_path, ws_key);
+    let dir_id = || "f".repeat(64);
+    let plan = |who, cred, ttl| AgentIssuancePlan {
+        admin,
+        principal: who,
+        credential: CredentialId(cred),
+        data_dir_id: dir_id(),
+        backend: CredentialBackendKind::ProtectedSecretFile,
+        ttl_seconds: ttl,
+    };
+    let a = Uuid::new_v4();
+    s.begin_agent_issuance(plan(principal, a, 1800))
+        .await
+        .unwrap();
+    let auth = s
+        .prepare_reader_reissue(
+            req,
+            make_target(current_cred),
+            proof(),
+            current_verifier,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        auth.is_err(),
+        "an existing incomplete journal blocks prepare"
+    );
+    s.commit_reader_reissue(
+        CommitReaderReissue {
+            admin,
+            operation_id: Uuid::new_v4(),
+            request_id: req,
+            workspace_proof: proof(),
+            target: make_target(current_cred),
+            old_verifier: current_verifier,
+            new_credential_id: CredentialId(a),
+            new_verifier: [11; 32],
+            expected_auth_version: 1,
+            requested_ttl_seconds: None,
+            auth_deadline_ms: None,
+        },
+        || true,
+    )
+    .await
+    .unwrap();
+    let (other, _) = s.create_agent(admin).await.unwrap();
+    let mut set = ReaderSet {
+        project_id: project.0,
+        workspace_id: workspace.0,
+        members: vec![ReaderMember {
+            principal_id: principal.0,
+            credential_id: a,
+            delivery_binding: binding.clone(),
+        }],
+    };
+    let binding_b = make_delivery_binding(project, workspace, other, ws_key);
+    let mut add = ReaderChange {
+        readers: set.clone(),
+        operation_id: Uuid::new_v4(),
+        principal_id: other.0,
+        phase: Phase::Prepare,
+        action: ReaderAction::Add {
+            delivery_binding: binding_b.clone(),
+            requested_ttl_seconds: 300,
+        },
+        old_credential_id: None,
+        new_credential_id: None,
+        confirm: false,
+    };
+    assert_eq!(
+        s.prepare_reader_change(req, proof(), add.clone(), None)
+            .await
+            .unwrap(),
+        Some(300)
+    );
+    let first = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    add.phase = Phase::Commit;
+    add.confirm = true;
+    add.old_credential_id = Some(first);
+    add.new_credential_id = Some(b);
+    let commit = |q: &ReaderChange, old, new, ttl| ChangeCommit {
+        admin,
+        request_id: req,
+        workspace_proof: proof(),
+        change: q.clone(),
+        data_dir_id: dir_id(),
+        old_verifier: old,
+        new_verifier: new,
+        approved_ttl_seconds: ttl,
+    };
+    let status = |q: &ReaderChange| ReaderChange {
+        phase: Phase::Status,
+        confirm: false,
+        ..q.clone()
+    };
+    s.begin_agent_issuance(plan(other, first, 300))
+        .await
+        .unwrap();
+    let partial = s
+        .reader_change_status(req, proof(), status(&add), dir_id(), false)
+        .await
+        .unwrap();
+    assert_eq!(partial.state, ReissueDbState::UncommittedIncomplete);
+    s.begin_agent_issuance(plan(other, b, 300)).await.unwrap();
+    assert!(
+        !s.reader_set_facts(req, set.clone(), proof())
+            .await
+            .unwrap()
+            .admitted
+    );
+    let fail = commit(&add, Some([12; 32]), Some([11; 32]), Some(300));
+    assert!(
+        s.commit_reader_change(fail, || true).await.is_err(),
+        "late verifier collision rolls back the grant and predecessor"
+    );
+    assert_eq!(
+        s.reader_change_status(req, proof(), status(&add), dir_id(), false)
+            .await
+            .unwrap(),
+        partial
+    );
+    let add_tx = || commit(&add, Some([12; 32]), Some([13; 32]), Some(300));
+    let out = s.commit_reader_change(add_tx(), || true).await.unwrap();
+    assert!(out.matches(&add));
+    assert!(s.commit_reader_change(add_tx(), || true).await.is_err());
+    assert_eq!(
+        s.reader_change_status(req, proof(), status(&add), dir_id(), false)
+            .await
+            .unwrap(),
+        out
+    );
+    assert!(
+        s.authenticate_agent(CredentialId(first), [12; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.authenticate_agent(CredentialId(b), [13; 32])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !s.reader_set_facts(req, set.clone(), proof())
+            .await
+            .unwrap()
+            .admitted
+    );
+    let v1 = s
+        .daily_reader_facts(req, make_target(CredentialId(a)), proof())
+        .await
+        .unwrap();
+    assert!(v1.reasons.contains(&"other_active_credential".into()));
+    set.members.push(ReaderMember {
+        principal_id: other.0,
+        credential_id: b,
+        delivery_binding: binding_b,
+    });
+    let f = s.reader_set_facts(req, set.clone(), proof()).await.unwrap();
+    assert!(f.admitted && f.matches(&set));
+    let mut bad = set.clone();
+    bad.members.swap(0, 1);
+    bad.members[0].principal_id = Uuid::new_v4();
+    assert!(
+        !s.reader_set_facts(req, bad, proof())
+            .await
+            .unwrap()
+            .admitted
+    );
+    let third = CredentialId(Uuid::new_v4());
+    s.record_agent_credential(
+        admin,
+        principal,
+        third,
+        [14; 32],
+        CredentialBackendKind::ProtectedSecretFile,
+        1200,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !s.reader_set_facts(req, set.clone(), proof())
+            .await
+            .unwrap()
+            .admitted
+    );
+    s.revoke_agent_credential(admin, third).await.unwrap();
+    let verify = |slots| ResumeReaders {
+        readers: set.clone(),
+        path: ws_path.into(),
+        key: ws_key.into(),
+        verifiers: slots,
+    };
+    let deadline = || std::time::Instant::now() + Duration::from_secs(2);
+    assert!(
+        s.verify_resume_readers(
+            verify(vec![(a, [11; 32]), (b, [13; 32])]),
+            boot_a,
+            None,
+            deadline(),
+            || true
+        )
+        .await
+        .is_ok()
+    );
+    clock.advance(Duration::from_secs(297));
+    let amb = s.reader_set_facts(req, set.clone(), proof()).await.unwrap();
+    assert!(amb.admitted);
+    assert_eq!(amb.members[1].facts.reasons, ["reader_time_ambiguous"]);
+    assert!(!amb.members[1].facts.reissue_eligible);
+    assert!(
+        s.verify_resume_readers(
+            verify(vec![(a, [11; 32]), (b, [13; 32])]),
+            boot_a,
+            None,
+            deadline(),
+            || true
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        s.verify_resume_readers(
+            verify(vec![(a, [11; 32])]),
+            boot_a,
+            None,
+            deadline(),
+            || true
+        )
+        .await
+        .is_ok()
+    );
+    clock.advance(Duration::from_secs(3));
+    let expired = s.reader_set_facts(req, set.clone(), proof()).await.unwrap();
+    assert!(expired.admitted && expired.members[1].facts.reissue_eligible);
+    assert_eq!(expired.members[1].facts.status, DailyReaderStatus::Expired);
+    let version = out.auth_version.unwrap();
+    let next = Uuid::new_v4();
+    let mut renew = ReaderChange {
+        readers: set.clone(),
+        operation_id: Uuid::new_v4(),
+        principal_id: other.0,
+        phase: Phase::Prepare,
+        action: ReaderAction::Reissue {
+            expected_auth_version: version,
+            requested_ttl_seconds: 86400,
+        },
+        old_credential_id: None,
+        new_credential_id: None,
+        confirm: false,
+    };
+    assert_eq!(
+        s.prepare_reader_change(req, proof(), renew.clone(), Some([13; 32]))
+            .await
+            .unwrap(),
+        Some(300)
+    );
+    renew.phase = Phase::Commit;
+    renew.confirm = true;
+    renew.old_credential_id = Some(b);
+    renew.new_credential_id = Some(next);
+    s.begin_agent_issuance(plan(other, next, 300))
+        .await
+        .unwrap();
+    let renewed = s
+        .commit_reader_change(
+            commit(&renew, Some([13; 32]), Some([15; 32]), Some(300)),
+            || true,
+        )
+        .await
+        .unwrap();
+    assert!(renewed.matches(&renew));
+    set.members[1].credential_id = next;
+    let remove = ReaderChange {
+        readers: set.clone(),
+        operation_id: Uuid::new_v4(),
+        principal_id: other.0,
+        phase: Phase::Commit,
+        action: ReaderAction::Remove {
+            expected_auth_version: version,
+        },
+        old_credential_id: Some(next),
+        new_credential_id: None,
+        confirm: true,
+    };
+    s.prepare_reader_change(req, proof(), remove.prepared(), None)
+        .await
+        .unwrap();
+    let wrong = ReaderChange {
+        action: ReaderAction::Remove {
+            expected_auth_version: version + 1,
+        },
+        ..remove.clone()
+    };
+    assert!(
+        s.commit_reader_change(commit(&wrong, None, None, None), || true)
+            .await
+            .is_err()
+    );
+    let removed = s
+        .commit_reader_change(commit(&remove, None, None, None), || true)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.reader_change_status(req, proof(), status(&remove), dir_id(), false)
+            .await
+            .unwrap(),
+        removed
+    );
+    assert!(
+        s.authenticate_agent(CredentialId(next), [15; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.authenticate_agent(CredentialId(a), [11; 32])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    s.set_project_grant(admin, other, project, Some(Scope::Read))
+        .await
+        .unwrap();
+    assert!(
+        s.commit_reader_change(commit(&remove, None, None, None), || true)
+            .await
+            .is_err()
+    );
+    assert!(
+        s.reader_change_status(req, proof(), status(&remove), dir_id(), false)
+            .await
+            .is_err()
+    );
+    clock.advance(Duration::from_secs(1801));
+    let none = s.reader_set_facts(req, set, proof()).await.unwrap();
+    assert!(
+        none.admitted
+            && none
+                .members
+                .iter()
+                .all(|m| m.facts.status != DailyReaderStatus::Active)
+    );
     worker.shutdown().await.unwrap();
 }

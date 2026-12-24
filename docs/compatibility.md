@@ -173,3 +173,14 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 | Windows x86_64 本机隔离合成（`file` 端到端 + `os_keyring` 受控 provider 边界） | `PASS`（仅合成数据与测试凭据）。验证 `mnemosyne [--json] overview --stdin` 参数与 32 KiB/1s stdin 约束、5s 总时限、普通 Agent bearer 认证前 `403`（持久时钟零推进）、`min(max_request_body_bytes, 2048)` 请求体限制、`LIMIT 33` 索引有界凭据统计、单 worker `DEFERRED` 只读事务零持久变更、Codex 单文件与 Antigravity 双文件/仓外导出只读观察及全路径哨兵零回显；E.1 `file`-only 命令限制保持不变 |
 | 本机真实 OS 钥匙串（Windows Credential Manager / macOS Keychain / Linux Secret Service）、真实数据库、官方 Codex / Antigravity 客户端加载与桥存活探测 | `NOT RUN` / 设计性 `unknown`（严禁将受控 provider 或配置布局匹配外推为真实钥匙串可用、客户端已加载、工具已启用或旧桥已退出） |
 | Linux x86_64、macOS ARM64 托管原生 CI 与远端依赖审计（针对 E.2 变更集） | `NOT RUN`（待独立代码审查与负责人授权后按实际运行 SHA 记录） |
+
+## Phase 1D/1E E.3d · 同库双读者候选
+
+| 边界 | 支持范围与限制 |
+| --- | --- |
+| 本机数据和协议 | 原生私有 `file`、SQLite v14、控制 `1.5`、端点 schema `2`，沿用原 MCP 工具。新管理路径须单独探测。旧服务即使同为 `1.5` 也可能缺少该能力。旧 v13 的显式升级仍走单端流程。 |
+| 安装与旧版 | v1 单端继续走原路径。显式添加后，档案和收据为 v2，移除一端后仍为 v2。固定使用配套新版 CLI、桥与服务管理。旧版交叉操作及防误用结果见 A14。 |
+| 客户端 | 仅评估同一普通 Git 根的 Codex 配置和 Antigravity 只读插件。合成 argv 及 stdio 验证不证明官方客户端发现、审批和双端同时加载。旧批次单端或跨厂商记录不覆盖本批。 |
+| 验收边界 | Windows 合成分项见[验收矩阵](phase-1de-e3d-synthetic-acceptance.md)。本批远端 CI、其他平台实机、WSL2 互操作、系统钥匙串、真实数据、实际电脑重启及官方 Desktop 均为 **NOT RUN**。 |
+
+参见 [ADR-012](adr/012-shared-readers.md) 与[维护说明](development.md)。

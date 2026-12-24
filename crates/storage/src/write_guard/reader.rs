@@ -171,6 +171,33 @@ pub(crate) fn evaluate_reader_snapshot(
     sample: Option<DisclosureTime>,
     authoritative_now: Option<i64>,
 ) -> Result<ReaderEvaluation, StorageError> {
+    evaluate_member(
+        conn,
+        clock,
+        instance,
+        target,
+        workspace_check,
+        expected_verifier,
+        allowed_incomplete,
+        sample,
+        authoritative_now,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_member(
+    conn: &Connection,
+    clock: &SecurityClock,
+    instance: Uuid,
+    target: &ReaderTarget,
+    workspace_check: WorkspaceCheck<'_>,
+    expected_verifier: Option<[u8; 32]>,
+    allowed_incomplete: Option<CredentialId>,
+    sample: Option<DisclosureTime>,
+    authoritative_now: Option<i64>,
+    singleton: bool,
+) -> Result<ReaderEvaluation, StorageError> {
     let project_str = target.project_id.0.to_string();
     let workspace_str = target.workspace_id.0.to_string();
     let principal_str = target.principal_id.0.to_string();
@@ -449,7 +476,8 @@ pub(crate) fn evaluate_reader_snapshot(
                                 || b_workspace != workspace_str
                                 || (!target.delivery_binding.is_empty()
                                     && b_delivery != target.delivery_binding)
-                                || grant_auth_version != Some(b_auth_version)
+                                || ((singleton || revoked_at_ms.is_none())
+                                    && grant_auth_version != Some(b_auth_version))
                             {
                                 push_reason("binding_mismatch");
                             }
@@ -492,45 +520,46 @@ pub(crate) fn evaluate_reader_snapshot(
         }
     }
 
-    // Global open candidates via v14 partial index `identity_open_by_expiry`, bound to `sample.wall_ms`.
-    if let Some(time) = sample {
-        let mut stmt = conn.prepare(OPEN_CANDIDATES_BY_EXPIRY_SQL).map_err(db)?;
-        let candidates = stmt
-            .query_map([time.wall_ms], |row| row.get::<_, String>(0))
-            .map_err(db)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db)?;
-        if target_is_active {
-            if candidates.len() != 1 || candidates[0] != cred_str {
-                push_reason("other_active_credential");
-            }
-        } else if target_is_expired {
-            if !candidates.is_empty() {
-                push_reason("other_active_credential");
-            }
-        } else {
-            // Even when blocked for another reason, report if another open candidate exists.
-            if candidates.iter().any(|c| c != &cred_str) {
-                push_reason("other_active_credential");
+    if singleton {
+        // Global open candidates via v14 partial index `identity_open_by_expiry`, bound to `sample.wall_ms`.
+        if let Some(time) = sample {
+            let mut stmt = conn.prepare(OPEN_CANDIDATES_BY_EXPIRY_SQL).map_err(db)?;
+            let candidates = stmt
+                .query_map([time.wall_ms], |row| row.get::<_, String>(0))
+                .map_err(db)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db)?;
+            if target_is_active {
+                if candidates.len() != 1 || candidates[0] != cred_str {
+                    push_reason("other_active_credential");
+                }
+            } else if target_is_expired {
+                if !candidates.is_empty() {
+                    push_reason("other_active_credential");
+                }
+            } else {
+                // Even when blocked for another reason, report if another open candidate exists.
+                if candidates.iter().any(|c| c != &cred_str) {
+                    push_reason("other_active_credential");
+                }
             }
         }
-    }
 
-    // Global issuance journal checks: cleaned rows do NOT block; any pending (other than
-    // the exact allowed_incomplete during final reissue commit) or selector collision blocks.
-    let allowed_str = allowed_incomplete.map(|c| c.0.to_string());
-    let (has_pending, has_collision): (bool, bool) = conn
-        .query_row(ISSUANCE_CHECK_SQL, params![cred_str, allowed_str], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .map_err(db)?;
-    if has_pending {
-        push_reason("pending_issuance");
+        // Global issuance journal checks: cleaned rows do NOT block; any pending (other than
+        // the exact allowed_incomplete during final reissue commit) or selector collision blocks.
+        let allowed_str = allowed_incomplete.map(|c| c.0.to_string());
+        let (has_pending, has_collision): (bool, bool) = conn
+            .query_row(ISSUANCE_CHECK_SQL, params![cred_str, allowed_str], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(db)?;
+        if has_pending {
+            push_reason("pending_issuance");
+        }
+        if has_collision {
+            push_reason("issuance_collision");
+        }
     }
-    if has_collision {
-        push_reason("issuance_collision");
-    }
-
     let (status, reissue_eligible, final_remaining) = if reasons.is_empty() && target_is_active {
         (DailyReaderStatus::Active, true, remaining_ms_at_sample)
     } else if reasons.is_empty() && target_is_expired {
@@ -697,6 +726,17 @@ pub(crate) fn commit_reader_reissue_tx(
         ));
     }
 
+    apply_successor(tx, input, now, sample, &eval, check)
+}
+
+fn apply_successor(
+    tx: &Transaction<'_>,
+    input: &CommitReaderReissue,
+    now: i64,
+    sample: DisclosureTime,
+    eval: &ReaderEvaluation,
+    check: &dyn Fn() -> bool,
+) -> Result<CommittedReissueInfo, StorageError> {
     let new_sel = input.new_credential_id.0.to_string();
     let old_sel = input.target.credential_id.0.to_string();
     let principal_str = input.target.principal_id.0.to_string();
@@ -722,7 +762,7 @@ pub(crate) fn commit_reader_reissue_tx(
 
     let (approved_ttl_seconds, new_expires_at_ms, effective_deadline) =
         compute_reissue_ttl_and_expiry(
-            &eval,
+            eval,
             now,
             sample,
             input.requested_ttl_seconds,
@@ -1264,60 +1304,12 @@ pub(crate) fn precheck_offline_resume_readonly_with_clock(
     allow_v13_for_upgrade: bool,
     clock_source: impl crate::clock::ClockSource,
 ) -> Result<OfflinePrecheckOutcome, StorageError> {
-    use rusqlite::OpenFlags as Flags;
-    let invalid = || StorageError::Conflict("existing database required".into());
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut name = db_path.as_os_str().to_owned();
-        name.push(suffix);
-        if !std::fs::symlink_metadata(name).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Err(invalid());
-        }
-    }
-    // Verify the database path itself is not a symlink before opening with URI `immutable=1`,
-    // which prevents SQLite from creating `-wal`/`-shm` sidecars on a cleanly checkpointed
-    // WAL-mode database while the caller holds the exclusive `ResumeLock`.
-    let db_meta = std::fs::symlink_metadata(db_path).map_err(|_| invalid())?;
-    if db_meta.file_type().is_symlink() || !db_meta.is_file() {
-        return Err(invalid());
-    }
-    let uri = sqlite_immutable_ro_uri(db_path)?;
-    let conn = Connection::open_with_flags(
-        uri,
-        Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_NOFOLLOW | Flags::SQLITE_OPEN_URI,
-    )
-    .map_err(StorageError::from_rusqlite)?;
-    conn.pragma_update(None, "query_only", true)
-        .map_err(StorageError::from_rusqlite)?;
-    if crate::migration::application_id(&conn)? != crate::migration::DAEMON_APPLICATION_ID {
-        return Err(invalid());
-    }
-    let schema_version =
-        crate::migration::validate_migration_ledger(&conn, crate::DAEMON_BOOTSTRAP_MIGRATIONS)?;
-    let expected_schema_ok = schema_version == crate::migration::CURRENT_DAEMON_SCHEMA_VERSION
-        || (allow_v13_for_upgrade
-            && schema_version == crate::migration::PREVIOUS_DAEMON_SCHEMA_VERSION);
-    if !expected_schema_ok {
-        return Err(invalid());
-    }
-    let (admin, boot_control_version) = resume_head(
-        &conn,
+    let (conn, admin, boot_control_version, schema_version) = offline_database(
+        db_path,
         previous,
-        allow_previous_control_head || allow_v13_for_upgrade,
+        allow_previous_control_head,
+        allow_v13_for_upgrade,
     )?;
-    if conn
-        .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-        .map_err(StorageError::from_rusqlite)?
-        != "ok"
-        || conn
-            .prepare("PRAGMA foreign_key_check")
-            .map_err(StorageError::from_rusqlite)?
-            .exists([])
-            .map_err(StorageError::from_rusqlite)?
-    {
-        return Err(invalid());
-    }
-
     let clock = SecurityClock::new(clock_source);
     let (floor, _) = clock.floor(&conn)?;
     let sample = clock.offline_readonly_sample(floor);
@@ -1624,3 +1616,69 @@ fn evaluate_v13_reader_for_upgrade(
 #[cfg(test)]
 #[path = "reader_tests.rs"]
 mod reader_tests;
+
+fn offline_database(
+    db_path: &std::path::Path,
+    previous: Uuid,
+    allow_previous_control_head: bool,
+    allow_v13_for_upgrade: bool,
+) -> Result<(Connection, PrincipalId, String, u32), StorageError> {
+    use rusqlite::OpenFlags as Flags;
+    let invalid = || StorageError::Conflict("existing database required".into());
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = db_path.as_os_str().to_owned();
+        name.push(suffix);
+        if !std::fs::symlink_metadata(name).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(invalid());
+        }
+    }
+    // Verify the database path itself is not a symlink before opening with URI `immutable=1`,
+    // which prevents SQLite from creating `-wal`/`-shm` sidecars on a cleanly checkpointed
+    // WAL-mode database while the caller holds the exclusive `ResumeLock`.
+    let db_meta = std::fs::symlink_metadata(db_path).map_err(|_| invalid())?;
+    if db_meta.file_type().is_symlink() || !db_meta.is_file() {
+        return Err(invalid());
+    }
+    let uri = sqlite_immutable_ro_uri(db_path)?;
+    let conn = Connection::open_with_flags(
+        uri,
+        Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_NOFOLLOW | Flags::SQLITE_OPEN_URI,
+    )
+    .map_err(StorageError::from_rusqlite)?;
+    conn.pragma_update(None, "query_only", true)
+        .map_err(StorageError::from_rusqlite)?;
+    if crate::migration::application_id(&conn)? != crate::migration::DAEMON_APPLICATION_ID {
+        return Err(invalid());
+    }
+    let schema_version =
+        crate::migration::validate_migration_ledger(&conn, crate::DAEMON_BOOTSTRAP_MIGRATIONS)?;
+    let expected_schema_ok = schema_version == crate::migration::CURRENT_DAEMON_SCHEMA_VERSION
+        || (allow_v13_for_upgrade
+            && schema_version == crate::migration::PREVIOUS_DAEMON_SCHEMA_VERSION);
+    if !expected_schema_ok {
+        return Err(invalid());
+    }
+    let (admin, boot_control_version) = resume_head(
+        &conn,
+        previous,
+        allow_previous_control_head || allow_v13_for_upgrade,
+    )?;
+    if conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+        .map_err(StorageError::from_rusqlite)?
+        != "ok"
+        || conn
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(StorageError::from_rusqlite)?
+            .exists([])
+            .map_err(StorageError::from_rusqlite)?
+    {
+        return Err(invalid());
+    }
+
+    Ok((conn, admin, boot_control_version, schema_version))
+}
+
+#[path = "readers.rs"]
+pub mod readers;

@@ -19,6 +19,8 @@ use mnemosyne_protocol::{
 use std::io::{IsTerminal, Read};
 #[path = "reconcile.rs"]
 pub(in crate::daily) mod reconcile;
+#[path = "shared.rs"]
+pub(in crate::daily) mod shared;
 type R<T> = Result<T, &'static str>;
 const BAD: &str = "binding_changed";
 const FAIL: &str = "unavailable";
@@ -157,6 +159,9 @@ pub(super) struct Site {
 impl Site {
     pub(super) fn open(s: &Store) -> R<Self> {
         let t = profile(s)?;
+        Self::with_target(s, t)
+    }
+    fn with_target(s: &Store, t: Profile) -> R<Self> {
         let (data, _) =
             verify_non_git_private_dir(Path::new(&t.target.data_dir)).map_err(|_| BAD)?;
         let (r, _) =
@@ -456,6 +461,27 @@ pub(in crate::daily) async fn pending_status(s: &Store, end: Instant) -> Outcome
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) enum Frame {
+    SharedArm {
+        b: Uuid,
+        challenge: Uuid,
+        millis: u64,
+        attempt: Uuid,
+        key: String,
+        hash: String,
+    },
+    SharedMaintenance {
+        b: Uuid,
+        challenge: Uuid,
+        millis: u64,
+        client: OverviewClientKind,
+        operation_id: Uuid,
+        reconcile: bool,
+    },
+    SharedPrepared {
+        b: Uuid,
+        attempt: Uuid,
+        selectors: Vec<Uuid>,
+    },
     Hello {
         b: Uuid,
         challenge: Uuid,
@@ -698,6 +724,30 @@ async fn child(entry: Instant) -> R<()> {
     let (input, first) = recv_frame(io::stdin(), initial).await?;
 
     match first {
+        Frame::SharedArm {
+            b: candidate,
+            challenge: echo,
+            millis,
+            attempt,
+            key,
+            hash,
+        } => {
+            require(echo == challenge && candidate == b && !attempt.is_nil())?;
+            let end = cutoff(entry, hello, millis, Instant::now())?;
+            shared::child_arm(input, out, b, attempt, key, hash, end).await
+        }
+        Frame::SharedMaintenance {
+            b: candidate,
+            challenge: echo,
+            millis,
+            client,
+            operation_id,
+            reconcile,
+        } => {
+            require(echo == challenge && candidate == b && !operation_id.is_nil())?;
+            let end = maintenance_cutoff(entry, hello, millis, Instant::now())?;
+            shared::maintenance(input, out, b, client, operation_id, reconcile, end).await
+        }
         Frame::UpgradeV13 {
             b: candidate,
             challenge: echo,
@@ -1300,6 +1350,7 @@ async fn child_arm(
     let intent = p.clone();
     let t = &site.t.target;
     let admission = ResumeAdmission {
+        readers: None,
         deadline: end.into_std(),
         previous: p.previous,
         candidate: b,

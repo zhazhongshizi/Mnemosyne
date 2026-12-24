@@ -938,6 +938,10 @@ impl OverviewControl {
 }
 
 impl OverviewTarget {
+    pub(super) fn has_publication_pin(&self) -> bool {
+        self.pin.is_some()
+    }
+
     pub(super) fn publication_current(&self, deadline: Instant) -> bool {
         self.pin
             .as_ref()
@@ -1284,6 +1288,84 @@ mod tests {
                 OverviewPermitState::NotApplicable,
             )),
         }
+    }
+
+    #[tokio::test]
+    async fn reader_set_requires_pin_and_exact_echo_without_singleton_fallback() {
+        use crate::control::BoundReaders;
+        use mnemosyne_protocol::daily_readers::{ReaderMember, ReaderSet};
+        let f = TransportFixture::new(OverviewBackend::File).await;
+        let mut ctrl = OverviewControl::open(
+            &f.data,
+            &f.runtime,
+            &f.workspace,
+            f.instance,
+            OverviewBackend::File,
+        )
+        .unwrap();
+        assert!(matches!(
+            BoundReaders::from_overview(&ctrl),
+            Err(OverviewFatalReason::PublicationUnverified)
+        ));
+        ctrl.bind_publication(PublicationPin::capture(&f.paths, &f.endpoint).unwrap())
+            .unwrap();
+        let bound = BoundReaders::from_overview(&ctrl).unwrap();
+        let readers = ReaderSet {
+            project_id: Uuid::new_v4(),
+            workspace_id: Uuid::new_v4(),
+            members: vec![ReaderMember {
+                principal_id: Uuid::new_v4(),
+                credential_id: Uuid::new_v4(),
+                delivery_binding: "b".repeat(64),
+            }],
+        };
+        for code in [404, 200] {
+            let request_id = Uuid::new_v4();
+            let end = Instant::now() + Duration::from_secs(4);
+            let serve = async {
+                let (mut sock, _) = tokio::time::timeout_at(end, f.listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let raw = read_http_request(&mut sock).await;
+                assert!(raw.starts_with("POST /control/v1/daily-readers "));
+                let mut request: serde_json::Value =
+                    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(request["request_id"], request_id.to_string());
+                request["expected_generation"] = 2.into();
+                let response = serde_json::json!({"request":request,"result":{"admitted":true,"members":[{
+                    "member":readers.members[0],"auth_version":1,
+                    "facts":{"status":"active","credential_kind":"scoped_reader","reissue_eligible":true,"remaining_ms_at_sample":60000,"reasons":[]}
+                }]}});
+                write_http_reply(sock, code, "", &serde_json::to_vec(&response).unwrap()).await;
+            };
+            let (result, ()) = tokio::join!(
+                bound.query(request_id, "a".repeat(64), readers.clone(), end),
+                serve
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                if code == 404 {
+                    OverviewFatalReason::Unsupported
+                } else {
+                    OverviewFatalReason::InvalidResponse
+                }
+            );
+        }
+        let _new = publish_endpoint_atomic(&f.paths, &f.endpoint)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bound
+                .create_agent(Instant::now() + Duration::from_secs(2))
+                .await,
+            Err(OverviewFatalReason::TargetChanged)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), f.listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
