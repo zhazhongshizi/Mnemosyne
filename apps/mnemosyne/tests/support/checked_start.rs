@@ -166,48 +166,239 @@ fn checked_start_fails_closed_without_initializing_or_echoing_input() {
     assert_eq!(fs::read_dir(&r).unwrap().count(), 0);
 }
 
+// This race tests launcher outcomes, not transport EOF. On Darwin anonymous
+// pipe creation and marking both ends close-on-exec are separate operations:
+// a concurrently spawned launcher can inherit another launcher's capture end,
+// which its long-lived child can retain. Command::output would then wait for
+// EOF even after the launcher exited, preventing the test from reaching stop.
+struct RaceCapture {
+    child: Child,
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
+
+impl RaceCapture {
+    fn spawn(mut cmd: Command, root: &Path, name: &str) -> std::io::Result<Self> {
+        let stdout = root.join(format!("{name}.out"));
+        let stderr = root.join(format!("{name}.err"));
+        let create = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(create(&stdout)?)
+            .stderr(create(&stderr)?)
+            .spawn()?;
+        Ok(Self {
+            child,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        const MAX: u64 = 64 * 1024;
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(MAX + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX as usize {
+            return Err(std::io::Error::other("launcher capture exceeded 64 KiB"));
+        }
+        Ok(bytes)
+    }
+
+    fn finish(&mut self, deadline: std::time::Instant) -> std::io::Result<std::process::Output> {
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: Self::read(&self.stdout)?,
+                    stderr: Self::read(&self.stderr)?,
+                });
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "launcher still running at the test collection deadline",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // Only this directly owned child, never an inferred daemon PID. In a
+    // fault path do not replace an EOF hang with an unbounded wait after kill.
+    fn terminate(&mut self) -> bool {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        let _ = self.child.kill();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+}
+
+impl Drop for RaceCapture {
+    fn drop(&mut self) {
+        let _ = self.terminate();
+    }
+}
+
 #[test]
 fn checked_start_race_has_one_announced_winner_and_never_adopts_it() {
+    use mnemosyne_platform::{paths::observation_paths, read_endpoint_checked};
+    use std::time::Instant;
+
     let tmp = TempDirGuard::new("checked-race");
     let root = fs::canonicalize(&tmp.0).unwrap();
     let d = root.join("data");
     let r = root.join("runtime");
     ensure_private_dir(&d).unwrap();
     ensure_private_dir(&r).unwrap();
-    let results = thread::scope(|scope| {
-        let jobs: Vec<_> = (0..4)
-            .map(|_| {
-                scope.spawn(|| {
-                    run_cli_args(&d, Some(&r), None, &["start", "--checked", "--init-empty"])
-                })
-            })
-            .collect();
-        jobs.into_iter()
-            .map(|job| job.join().unwrap())
-            .collect::<Vec<_>>()
+
+    // Spawn all contenders before waiting for any launcher. The default 5s
+    // product deadline is unchanged; a missed collection deadline is a test
+    // failure, not an extension or a reason to accept a discovered instance.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut jobs = Vec::new();
+    let mut failures = Vec::new();
+    for i in 0..4 {
+        let command = cli_command(&d, Some(&r), None, &["start", "--checked", "--init-empty"]);
+        match RaceCapture::spawn(command, &root, &format!("launcher-{i}")) {
+            Ok(job) => jobs.push((i, job)),
+            Err(err) => failures.push(format!("launcher {i}: spawn failed: {err}")),
+        }
+    }
+    let mut results = Vec::new();
+    for (i, job) in &mut jobs {
+        match job.finish(deadline) {
+            Ok(out) => match serde_json::from_slice::<Value>(&out.stdout) {
+                Ok(report) => results.push((out.status.code().unwrap_or(-1), report)),
+                Err(err) => failures.push(format!("launcher {i}: exited with invalid JSON: {err}")),
+            },
+            Err(err) => failures.push(format!("launcher {i}: {err}")),
+        }
+    }
+    let reaped = jobs.iter_mut().fold(true, |all, (_, job)| {
+        let this = job.terminate();
+        all && this
     });
+    drop(jobs);
     let ids: Vec<_> = results
         .iter()
         .filter_map(|(_, v)| v["instance_id"].as_str())
         .collect();
+    let ready = results
+        .iter()
+        .filter(|(code, v)| *code == 0 && v["state"] == "ready")
+        .count();
+    let expected_codes = results.iter().all(|(code, v)| match code {
+        0 => v["state"] == "ready" && v["instance_id"].is_string(),
+        1 => v["state"].is_string() && v["instance_id"].is_null(),
+        _ => false,
+    });
+    let valid = failures.is_empty()
+        && reaped
+        && results.len() == 4
+        && ids.len() == 1
+        && ready == 1
+        && expected_codes;
+
+    // Discovery is strictly a failure-path teardown mechanism for this fresh,
+    // private fixture, never a substitute for a missing launcher announcement.
+    // All outcomes are finalized before teardown. If no trustworthy endpoint
+    // can be found or stop fails, retain the fixture rather than erase it.
+    let stop_id = if valid {
+        Some(ids[0].to_owned())
+    } else {
+        observation_paths(&d, &r)
+            .ok()
+            .and_then(|p| read_endpoint_checked(&p).ok())
+            .map(|ep| ep.instance_id.to_string())
+    };
+    let stopped = stop_id.is_some_and(|id| {
+        let command = cli_command(&d, Some(&r), None, &["stop", "--expect-instance", &id]);
+        RaceCapture::spawn(command, &root, "stop")
+            .and_then(|mut job| job.finish(Instant::now() + Duration::from_secs(5)))
+            .is_ok_and(|out| out.status.success())
+    });
+    if !stopped || !reaped {
+        std::mem::forget(tmp);
+    }
+    assert!(failures.is_empty(), "{failures:?}; {results:?}");
+    assert!(reaped, "a directly owned launcher was not reaped");
+    assert_eq!(results.len(), 4, "{results:?}");
     assert_eq!(ids.len(), 1, "{results:?}");
-    let a = ids[0];
-    assert_eq!(
-        run_cli_args(&d, Some(&r), None, &["stop", "--expect-instance", a]).0,
-        0
-    );
-    assert_eq!(
-        results
-            .iter()
-            .filter(|(code, v)| *code == 0 && v["state"] == "ready")
-            .count(),
-        1
-    );
-    assert!(
-        results
-            .iter()
-            .all(|(code, v)| *code == 0 || (*code == 1 && v["state"].is_string()))
-    );
+    assert_eq!(ready, 1, "{results:?}");
+    assert!(expected_codes, "{results:?}");
+    assert!(stopped, "exact instance stop did not complete");
+}
+
+#[test]
+fn checked_race_capture_is_bounded_with_retained_output_and_stalled_launcher() {
+    use std::{io::Write, time::Instant};
+    const MARKER: &str = "MNEMOSYNE_TEST_CHECKED_STALLED_LAUNCHER";
+    if env::var_os(MARKER).is_some() {
+        println!("CAPTURE_WAIT_READY");
+        std::io::stdout().flush().unwrap();
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let tmp = TempDirGuard::new("checked-capture-boundary");
+    let root = fs::canonicalize(&tmp.0).unwrap();
+    let mut command = Command::new(bin_path());
+    command.arg("--help");
+    let mut exited = RaceCapture::spawn(command, &root, "exited").unwrap();
+    // Model a retained output handle held independently of the launcher.
+    let retained_writer = fs::OpenOptions::new()
+        .append(true)
+        .open(&exited.stdout)
+        .unwrap();
+    let out = exited
+        .finish(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    assert!(out.status.success() && !out.stdout.is_empty());
+    drop(retained_writer);
+
+    let mut command = Command::new(env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "checked_start::checked_race_capture_is_bounded_with_retained_output_and_stalled_launcher",
+            "--nocapture",
+        ])
+        .env(MARKER, "1");
+    let mut stalled = RaceCapture::spawn(command, &root, "stalled").unwrap();
+    let ready_by = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = RaceCapture::read(&stalled.stdout).unwrap();
+        if String::from_utf8_lossy(&out).contains("CAPTURE_WAIT_READY") {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_by,
+            "stall fixture did not become ready"
+        );
+        assert!(stalled.child.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(10));
+    }
+    let timeout = stalled
+        .finish(Instant::now() + Duration::from_millis(100))
+        .unwrap_err();
+    assert_eq!(timeout.kind(), std::io::ErrorKind::TimedOut);
+    assert!(stalled.terminate(), "stalled launcher was not reaped");
+    assert!(stalled.child.try_wait().unwrap().is_some());
 }
 
 #[test]

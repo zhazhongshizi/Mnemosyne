@@ -297,6 +297,29 @@ pub fn inspect_existing_database_key(data_dir: &Path, db_path: &Path) -> Result<
     inspect_sqlite_file_key(db_path, true)
 }
 
+/// Read exactly the SQLite header on a single handle pinned to an existing private database.
+/// No SQLite open or side effects. Callers hold the existing daemon lock independently.
+pub fn read_existing_database_header(
+    data_dir: &Path,
+    path: &Path,
+    expected: &str,
+) -> Result<[u8; 100]> {
+    if inspect_existing_database_key(data_dir, path)? != expected {
+        return Err(Invalid);
+    }
+    let mut file = open_no_follow(path, false, false, false).map_err(|_| Invalid)?;
+    if handle_key(&file)? != expected {
+        return Err(Invalid);
+    }
+    verify_single_link(&file, path).map_err(|_| Invalid)?;
+    let mut header = [0u8; 100];
+    file.read_exact(&mut header).map_err(|_| Invalid)?;
+    if inspect_existing_database_key(data_dir, path)? != expected {
+        return Err(Invalid);
+    }
+    Ok(header)
+}
+
 /// Validates an optional running SQLite sidecar (`-wal` / `-shm`) without reading its contents.
 pub fn verify_existing_sqlite_sidecar(data_dir: &Path, sidecar_path: &Path) -> Result<()> {
     verify_private_dir(data_dir).map_err(|_| Invalid)?;
