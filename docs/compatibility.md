@@ -195,3 +195,6 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 `os-keyring` 受管双读者当前不支持。旧版 Windows 前台单向实测和 E.2 受控提供者均不能替代这一能力。两端 Desktop 的自动交接 Hook 未验，官方接口与降级方式见[架构预研](memory-collaboration-research.md)。
 
 参见 [ADR-012](adr/012-shared-readers.md)、[维护说明](development.md)与[产品路线修订稿](product-roadmap.md)。
+
+### 2026-12-26 · Windows 原生普通读者补充证据
+同一合成库、同一 Windows 账户，普通 os-keyring 读者通过双桥读取、单端撤换及两次启动；两份 v1 工作区配置不能同时受管安装。原生 scoped_reader、多端自然跨日及实际 Desktop 仍 NOT RUN。见 [探针边界](p0-native-readonly-probe.md)。
