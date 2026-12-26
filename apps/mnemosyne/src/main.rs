@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 mod daily;
 mod identity_cli;
+mod legacy_header;
 mod overview;
 mod targeted;
 
@@ -92,6 +93,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Inspect only the SQLite main-image header of an explicitly stopped historical layout (no migration).
+    LegacyHeader {
+        /// Trusted prior instance from the operator's record, not inferred from disk.
+        #[arg(long)]
+        expect_instance: Uuid,
+    },
     /// Preview, install or remove one local project MCP adapter.
     WorkspaceConfig(workspace_config::Options),
     /// Inspect one explicit target instance, project, registered workspace, and Agent subject via stdin JSON.
@@ -343,6 +350,12 @@ async fn run(cli: Cli) -> ExitCode {
     let policy = CredentialPolicy::from(cli.credential_backend);
 
     match cli.command {
+        Commands::LegacyHeader { expect_instance } => legacy_header::run(
+            cli.data_dir.as_deref(),
+            cli.runtime_dir.as_deref(),
+            expect_instance,
+            cli.json,
+        ),
         Commands::Overview { stdin: true } => overview::run(cli.json).await,
         Commands::Overview { stdin: false } => overview::invalid_input(cli.json),
         Commands::WorkspaceConfig(options) => {
