@@ -1,6 +1,6 @@
 # 平台与客户端兼容性
 
-历史探针核对日期 2026-12-06；Phase 1E 固定增量核对见文末。遵循 [ADR-001](adr/001-platform.md) 与 [ADR-005](adr/005-adapters.md)：`PASS` / `supported` 仅覆盖该行已取得真实运行证据的系统、客户端形态与精确版本；未经目标环境实测的能力一律保持 `unknown`（测试记录标 `NOT RUN`），严禁根据厂商文档或相似客户端推断“已通过”。
+历史探针核对日期 2026-12-06；Phase 1E 及 E.1–E.3d 固定增量核对见下文（最新核对 2026-12-26）。遵循 [ADR-001](adr/001-platform.md) 与 [ADR-005](adr/005-adapters.md)：`PASS` / `supported` 仅覆盖该行已取得真实运行证据的系统、客户端形态与精确版本；未经目标环境实测的能力一律保持 `unknown`（测试记录标 `NOT RUN`），严禁根据厂商文档或相似客户端推断“已通过”。
 
 ## 平台矩阵
 
@@ -164,7 +164,14 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 
 两端均以 `project_list` 发现唯一授权项目。同身份独立 stdio 验证对照访问和写权限检查返回 403。此轮未覆盖同目录热切换、其他平台官方客户端、agy CLI/ACP、真实库迁移、开放真实写入、异常断电或实际受管恢复。
 
-## Phase 1D/1E E.2 · 集中只读状态（合成验证）
+## Phase 1D/1E E.1–E.3c · 受控运维、集中只读与只读生命周期（合成验证）
+
+- **非 `main` 历史独立实测（`efea3bf`，2026-12-14）**：经核验，不在 `main` 的本地历史提交 `efea3bf` 记录了 E.1 期间在 `v13/1.4` 受保护新库、独立前台 `os-keyring` 下，经两个独立空白 Git 根完成的单向受控真实交接（已撤权撤凭、无活动配置、非 `daily` 交接），与 2026-12-11 首次有限真实自举库（v12）分开记账，不外推为 `daily` 或同工作区双端实测。
+- **E.1a / E.1b（受控启停与重启复核）**：`status --summary`、`stop --expect-instance`、`start --checked` 与端点发布锁（`file`-only 隔离合成）；[E.1b 合同](phase-1de-e1b-checked-start.md)与[Windows 重启定向验证](phase-1de-e1-restart-validation.md)限定 CONDITIONAL GO，覆盖 Windows 显式句柄清单及 `KILL_ON_JOB_CLOSE` Job 行为边界；跨宿主常驻与非 Windows 真机 `NOT RUN`。
+- **E.3a / E.3b（含未决启动对账）**：`daily remember / status / park / parked / resume / reconcile`（`file` 单端合成）。[Windows E.3b 合成验收](phase-1de-e3b-windows.md)与[未决启动对账验收](phase-1de-pending-validation.md) PASS（覆盖 PREPARED→ACTIVATE、丢回执补完、离线核销与 `offline_progressed` 阻断）；双 Desktop 实操在该批为 `PARTIAL` / `NOT RUN`。
+- **E.3c（只读凭据生命周期与 v14 升级）**：[ADR-011](adr/011-readonly-credential-lifecycle.md)（Proposed），SQLite `v14`、控制 `1.5`、`scoped_reader` 与 `identity_open_by_expiry` 部分索引（10,000 条历史 818 步不变，解耦 E.2 32 行限制）。[Windows 合成验收](phase-1de-e3c-synthetic-acceptance.md) A–G 组与首轮 5 项阻断修复复核 PASS；该批真实 Desktop、真实系统钥匙串与真实库升级为 `NOT RUN`。
+
+### E.2 合成记录原文（远端状态仅指该记录形成时）
 
 [集中只读状态合同记录](phase-1de-e2-overview.md)。基线 `6cd4cb88476602511fc20abf8ee1a597baed6296`，保持控制协议 `1.4`（新增可选能力位 `overview_v1` 与专用管理只读路由 `POST /control/v1/overview`）、端点 `v2`（非撤销 `os-keyring` 发布沿用排他发布锁）及 SQLite `v13`。
 
@@ -174,13 +181,17 @@ Phase 1D 已按上表的 Windows 合成集成范围验收并合并。三平台�
 | 本机真实 OS 钥匙串（Windows Credential Manager / macOS Keychain / Linux Secret Service）、真实数据库、官方 Codex / Antigravity 客户端加载与桥存活探测 | `NOT RUN` / 设计性 `unknown`（严禁将受控 provider 或配置布局匹配外推为真实钥匙串可用、客户端已加载、工具已启用或旧桥已退出） |
 | Linux x86_64、macOS ARM64 托管原生 CI 与远端依赖审计（针对 E.2 变更集） | `NOT RUN`（待独立代码审查与负责人授权后按实际运行 SHA 记录） |
 
-## Phase 1D/1E E.3d · 同库双读者候选
+## Phase 1D/1E E.3d · 同库双读者（截至 2026-12-26）
 
-| 边界 | 支持范围与限制 |
+| 边界 | 支持范围与证据分级 |
 | --- | --- |
-| 本机数据和协议 | 原生私有 `file`、SQLite v14、控制 `1.5`、端点 schema `2`，沿用原 MCP 工具。新管理路径须单独探测。旧服务即使同为 `1.5` 也可能缺少该能力。旧 v13 的显式升级仍走单端流程。 |
-| 安装与旧版 | v1 单端继续走原路径。显式添加后，档案和收据为 v2，移除一端后仍为 v2。固定使用配套新版 CLI、桥与服务管理。旧版交叉操作及防误用结果见 A14。 |
-| 客户端 | 仅评估同一普通 Git 根的 Codex 配置和 Antigravity 只读插件。合成 argv 及 stdio 验证不证明官方客户端发现、审批和双端同时加载。旧批次单端或跨厂商记录不覆盖本批。 |
-| 验收边界 | Windows 合成分项见[验收矩阵](phase-1de-e3d-synthetic-acceptance.md)。本批远端 CI、其他平台实机、WSL2 互操作、系统钥匙串、真实数据、实际电脑重启及官方 Desktop 均为 **NOT RUN**。 |
+| 本机数据和协议 | 原生私有 `file`、SQLite `v14`、控制 `1.5`、端点 schema `2`，沿用既有 14 个 MCP 工具。新增管理路径 `/control/v1/daily-readers` 与 `/control/v1/daily-readers/manage` 须单独探测（旧 `1.5` 服务可能缺少该能力）。旧 `v13` 显式升级仍走单端路径。 |
+| 安装与旧版 | v1 单端继续走原路径。显式添加第二端后档案和收据升为 v2，移除一端后保持 v2。须使用配套新版 CLI、桥与服务；旧版交叉操作及防误用见 A14。 |
+| Windows 合成自动化（PASS，2026-12-24） | [合成验收矩阵](phase-1de-e3d-synthetic-acceptance.md)（冻结基线 `012b6da` + `codex/e3d-app`，288 通过 / 0 失败 / 8 忽略、双端 11/11、单端内容链 2/2）。用 Node 24 双桥驱动验证了部分场景，A1–A14 逐项保留已测和未测组合。已测包括并发双桥请求、单端换证、跨代停启、局部漂移、移除/重入与中断对账，**不代表**官方客户端发现或 UI 审批。 |
+| Windows 双端 Desktop 人工验收（PASS，2026-12-25） | [脱敏人工报告](phase-1de-e3d-desktop-windows.md)（PR #26 合并 `fd18bcf` / 头 `139be00`，调试构建 `fb4c4f68...`）。Codex Desktop `26.1218.6710.0` + Antigravity Desktop `2.43.0.0` 在同一普通 Git 根、隔离合成库与 `file` 后端下完成三项场景（盲读、人工拒绝 `memory_list`、拒绝后批准 `project_context`）均 PASS，停机等摘要副本核账业务表零变动、授权/活证/许可/槽归零。**证据限制**：截图与本地核账不等于厂商内部调度轨迹、逐请求服务端日志或双 Desktop 服务端并发重叠测量；恢复轮未返回 Agent/Session 字段，不据此断言桥或会话标识始终不变。另实测确认关闭工作区后残留 1 个 Codex stdio 桥且空目录被宿主/工具进程持有，勿以关闭会话推断桥退出或目录释放。 |
+| PR #26 远端 CI | 头提交 `139be00`，[Run 51545955447](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/51545955447) 整体 `failure`：Windows (`windows-2022`) `success`、Linux (`ubuntu-24.04`) `success`、依赖审计 `success`；macOS ARM64 (`macos-15`) 因 runner 容量不足 `cancelled`。负责人仅对 #26 给予**单次豁免**，原生 macOS ARM64 实测仍缺（不计为通过）。 |
+| 仍为 `NOT RUN` / `unknown` | Linux/macOS 真机官方客户端、WSL2 E.3d 互操作、真实系统钥匙串（Windows Credential Manager / macOS Keychain / Linux Secret Service）在 E.3d 路径下的实测、真实用户项目双端落地、实际电脑重启/断电及写入能力。 |
 
-参见 [ADR-012](adr/012-shared-readers.md) 与[维护说明](development.md)。
+`os-keyring` 受管双读者当前不支持。旧版 Windows 前台单向实测和 E.2 受控提供者均不能替代这一能力。两端 Desktop 的自动交接 Hook 未验，官方接口与降级方式见[架构预研](memory-collaboration-research.md)。
+
+参见 [ADR-012](adr/012-shared-readers.md)、[维护说明](development.md)与[产品路线修订稿](product-roadmap.md)。

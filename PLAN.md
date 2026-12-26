@@ -1,15 +1,14 @@
 # Mnemosyne — 项目开发计划（PLAN）
 
-> 版本：v0.3 / Phase 1D/1E 双官方 App 交接 D 批 · 2026-12-13
+> 版本：v0.4 / Phase 1D/1E E.3d 收尾归档 · 2026-12-26（保留历史 v0.3 / D 批及更早验收记录）
 >
-> [PR #11](https://github.com/zhazhongshizi/Mnemosyne/pull/11) 合并了限定合成范围的写入许可证（SQLite v13、控制 1.4）。[PR #12](https://github.com/zhazhongshizi/Mnemosyne/pull/12) 仅加固 CLI 测试就绪判定。历史 Windows 失败及后续 CI 见[阶段记录](docs/phase-1e.md#写入许可证与测试就绪判定)。[ADR-010](docs/adr/010-project-discovery.md) 的 `project_list` 已合入（PR #13）。B 批限定合成验收通过。Windows Codex CLI／Desktop 加载生成配置通过，桌面逐次审批及拒绝通过；Antigravity 在 B 批仅验证仓外导出、校验、直连和独立无秘密探针。Antigravity 自动安装关闭；Linux/macOS 官方客户端 NOT RUN。 [脱敏验收记录](docs/phase-1de-b-windows-local-acceptance.md)。
+> **当前基线（PR #26 / `fd18bcf`）**：主线处于 SQLite `v14`、控制协议 `1.5`、端点 schema `2`，已合入 Phase 1C.3 合成核心、Phase 1D 限定主流程及 Phase 1D/1E 的 A/B/B.1/C/D 与 E.1–E.3d 合成交付。基础 [ADR-001～007](docs/adr/README.md) 与 [ADR-010](docs/adr/010-project-discovery.md) 为 `Accepted`，ADR-008/009/011/012 为 `Proposed`。
 >
-> C 批在 Windows 三款官方客户端的限定合成验收通过：Codex CLI 需手动重载 MCP，Codex Desktop 需同工作区新开会话；Antigravity App 在硬截止后可由原会话下一次调用按需拉桥，空闲组的新桥触发动作未确认。三个参数仍默认关闭。 [C 批验收档案](docs/phase-1de-c-windows-local-acceptance.md)。Phase 1D/1E 整体仍为 PARTIAL；其他阶段和正式恢复门禁不变。
+> 2026-12-25 [Windows 双 Desktop 人工验收](docs/phase-1de-e3d-desktop-windows.md)三项通过，使用隔离合成库及 `file` 后端。PR #26 的 Windows、Linux 和依赖审计通过，macOS ARM64 因容量取消，仅获单次豁免。历史真实试用及其限制见[阶段记录](docs/phase-1e.md)。
 >
-> [B.1](docs/phase-1de-b1-windows-local-acceptance.md) 验证 Windows Antigravity 显式安装与只读恢复。工作区插件槽仍须独占，启动时自动安装保持关闭。agy CLI/ACP 会话未验收。
+> **现行门禁与路线入口**：整体 **Phase 1D / 1E 仍为 PARTIAL**，E1 实际受管恢复按[决策 A](docs/phase-1e-recovery-decision.md) 保持关闭，**Phase 2–5 未批准**（无实现授权）。异常断电恢复、Linux/macOS 真实试用、开放真实写入、正式自举、长期无人值守与旧快照/线上恢复维持原有门禁。演进优先级见[产品路线修订稿](docs/product-roadmap.md)，同批配套见[有限只读真实试用方案](docs/limited-readonly-trial.md)、[记忆与协作机制调研](docs/memory-collaboration-research.md)与[下一阶段开发任务](docs/next-developer-tasks.md)；各批详情见 [Phase 1D](docs/phase-1d.md)、[Phase 1E](docs/phase-1e.md) 与 [兼容性矩阵](docs/compatibility.md)。
 >
-> **[D 批 Windows 双 App 交接](docs/phase-1de-d-windows-local-acceptance.md)限定范围 GO**。在人工监督的隔离合成项目中，Codex 写入 → Antigravity 盲读、推导并写回 → Codex 新会话盲读，D1–D4 全部 PASS。D3 补齐显式写方插件，D4 正文摘要 4/4 匹配。整体 Phase 1D/1E 仍为 PARTIAL，未开放真实写入。
-> 状态：七份 [ADR](docs/adr/README.md) 均已批准。Phase 1C.3 合成数据已验收。Phase 1D 已按 Windows 双官方 CLI 与双 App 的双向合成主流程限定验收，完整范围仍为 PARTIAL。Phase 1E 已合并限定合成加固、凭据签发对账及依赖维护。Windows 已取得[无模型 MCP 真实试用](docs/phase-1e-controlled-real-trial.md)、[Antigravity App 原生真实试用](docs/phase-1e-native-real-trial.md)、[Codex App 合成预检](docs/phase-1e-codex-native-precheck.md)、[Codex 写入 → Antigravity 只读恢复](docs/phase-1e-cross-vendor-handoff.md)的单向原生真实交接（`1f023c1` 上限定范围 PASS，反向未执行）、同一私有 NTFS 持久化库的[跨启动与 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)（合成数据、正常停机，限定范围 PASS）、`91acc0d` 上[首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（写入阶段保留 `PASS WITH PROCEDURAL DEVIATION`：数据完整性与停机清场通过，但写入会话因未关闭 Turbo 存在 `Request Review` 流程偏离），以及 `d9c92b5` 上对同一保留真实库的[跨停机只读恢复](docs/phase-1e-real-db-readonly-recovery.md)（正常停机 `29m 27.88s` 后原位盲读、全程 `Request Review` 逐次审批、业务记录零变更，限定范围 PASS，不覆盖首次写入流程偏离）。整体 Phase 1D/1E 仍为 PARTIAL，实际受管恢复按决策 A 保持关闭。异常断电恢复、Linux/macOS 真实试用、开放真实写入、正式自举、长期无人值守、旧快照及线上恢复和 Phase 2 维持原有门禁。见 [Phase 1E 阶段记录](docs/phase-1e.md)。
+> 历史证据索引见 [B 批](docs/phase-1de-b-windows-local-acceptance.md)、[B.1](docs/phase-1de-b1-windows-local-acceptance.md)、[C 批](docs/phase-1de-c-windows-local-acceptance.md)与 [D 批](docs/phase-1de-d-windows-local-acceptance.md)。
 >
 > 项目代号 Mnemosyne 可更改；开发代理执行约束见根目录 `AGENTS.md`。
 
@@ -208,11 +207,11 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 |---|---|---|
 | project_list | 1D/1E A 批 | limit?, after_project_id?；仅枚举当前普通主体有读权的项目 ID 和不可信名称，不推定目录归属 |
 | project_context | 1 | project_id；有效项目摘要、最新检查点引用 |
-| memory_search | 1 | project_id, query, kind?, limit?；返回有出处的命中 |
+| memory_search | 1 | project_id, query, cursor?, limit?；返回有出处的命中。当前无 kind 过滤 |
 | memory_get | 1C.2 | project_id, memory_id, revision?；读取当前或历史快照 |
 | memory_write | 1C.2 | project_id, kind, content, idempotency_key；新增并返回提交回执 |
 | memory_update | 1C.2 | project_id, memory_id, expected_revision, patch, reason, idempotency_key；生成修订 |
-| session_checkpoint | 1 | project_id, session/task_ref, completed, remaining, blockers, evidence, git_sha?；检查点 |
+| session_checkpoint | 1 | project_id, idempotency_key, title, completed, remaining, blockers, evidence_ref?, git_sha?, references?；当前无 task_ref。写入需按授权绑定 write_generation |
 | memory_list / memory_history | 1C.2 | 列出授权项目的记忆或修订摘要，按游标分页 |
 | memory_archive | 1C.3 | 归档；删除由授权入口处理，导出与自动清理策略在 Phase 2 完善 |
 | task_create | 4 | project_id, objective, acceptance, target_capabilities, idempotency_key |
@@ -289,9 +288,9 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 |---|---|---|
 | 0：架构与兼容性验证 | ADR、Rust Workspace、三平台 CI、MCP 最小 server、两客户端探针、平台矩阵、最小安全模型 | 三个 Tier 1 原生 runner 编译并运行 smoke test；记录客户端版本、传输、认证、规则加载、安装及缺失能力；确认一个可用的 App/CLI 接入路径，不以猜测作为架构依据 |
 | 1：共享记忆 MVP | 1A 存储验证；1B Daemon 与通信；1B.1 基础设施加固；1C.1 身份与授权；1C.2 记忆事务；1C.3 检索与生命周期；1D 双客户端接入；1E 最终安全验收与自举（详见下节） | 逐子阶段验收；权限隔离、原子写入、检索与恢复通过后，以合成数据完成 Codex ↔ AGY 跨会话闭环；真实数据接入须另经专项门禁与负责人批准 |
-| 2：自动工作记忆 | 可用 Hooks、显式交接 Skill、去重、过期、检查点策略、导出清理 | 有 Hook 时自动保存；无 Hook 时手动流程完整；不无限注入记忆；旧记录可归档/修订；重启与压缩场景按实测支持能力验收 |
+| 2：自动工作记忆（未批准） | 显式交接 Skill、可用 Hooks、去重、过期、检查点策略、导出清理 | 原目标为有 Hook 时自动保存。修订建议先生成候选，验证触发与授权后再评估受控自动保存。无 Hook 时手动流程完整；不无限注入记忆；旧记录可归档/修订；重启与压缩场景按实测支持能力验收 |
 | 3：语义检索 | provider 接口、CPU/FTS fallback、可选 Intel NPU、索引迁移、融合检索 | 无加速设备正常工作；索引可重建；不同模型索引不混用；固定中英文/代码检索样本有可复现基线与质量报告；加速后端分别标记实测平台 |
-| 4：多 Agent 协作 | task/message API、租约、适配器、官方 Headless/ACP/App Server、隔离 worktree、取消 | 一条可复现跨厂商委派与审查；崩溃、重复投递、租约失效、超时、取消、不支持能力均有测试；无自动未授权合并；核心记忆独立于适配器 |
+| 4：多 Agent 协作（未批准） | 先评估 `progress_sync` 主动增量同步，再衔接 task/message API、租约、适配器、官方 Headless/ACP/App Server、隔离 worktree、取消 | 一条可复现跨厂商委派与审查；崩溃、重复投递、租约失效、超时、取消、不支持能力均有测试；无自动未授权合并；核心记忆独立于适配器 |
 | 5：管理与发行 | 可选 Tauri、诊断、安装/升级/卸载、签名、发布包与文档 | Tier 1 真机安装、升级、保留数据/卸载测试；CLI 与 GUI 权限一致；明确列出 Tier 2 未验证项 |
 
 ### 11.0 Phase 1 子阶段执行路线（2026-12-08 更新）
@@ -306,8 +305,8 @@ CPU 是计划中的通用向量后端，FTS-only 是始终可用的基线。Inte
 | 1C.1 · Identity & Authorization | 已验收 | [身份与授权验证](docs/phase-1c1.md)与[Astra 独立复核原文](docs/phase-1c1-review.md) |
 | 1C.2 · Memory Transactions | 已合并；独立审查原件已归档 | [事务契约](docs/phase-1c2.md)、[Claude 原文](docs/phase-1c2-review.md)与[主线合并 CI](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47766295741)。合成数据限定 |
 | 1C.3 · Retrieval & Memory Lifecycle | 合成数据验收通过；已保留历史合并到 `main` | [开发与主线收尾](docs/phase-1c3.md#主线合并收尾)及[最终独立复核](docs/phase-1c3-final-review.md)。真实数据、旧快照及线上恢复 NO-GO |
-| 1D · Dual-client Integration | Windows 合成主流程已合并，[D 批双向交接](docs/phase-1de-d-windows-local-acceptance.md)限定 PASS，完整范围 PARTIAL | [独立终审](docs/phase-1d-final-review.md)及[阶段记录](docs/phase-1d.md)；主线合并 `bf8d902`，[CI 47828082479](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479) 第 2 次运行 4/4 PASS；其余组合按延期清单保留 NOT RUN / PARTIAL |
-| 1E · Security Acceptance & Self-hosting | 限定合成加固（`308d789`）、凭据签发对账（`0927352`）及依赖维护（`d968b36`）、写入许可证（`5a6cfdb`）和测试就绪加固（`0ec0629`）已合并。Windows [Codex 写 → Antigravity 读](docs/phase-1e-cross-vendor-handoff.md)原生真实交接限定范围 PASS，整体仍 **PARTIAL** | 反向原生真实交接未执行。E1 实际受管恢复按决策 A 保持关闭。Linux/macOS 真实试用、有限自举、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。见[阶段记录](docs/phase-1e.md)及[风险登记](docs/phase-1e-risk-register.md) |
+| 1D · Dual-client Integration | Windows 合成主流程已合并，[D 批双向交接](docs/phase-1de-d-windows-local-acceptance.md)与[E.3d 同工作区双端只读人工验收](docs/phase-1de-e3d-desktop-windows.md)限定 PASS，完整范围 **PARTIAL** | [独立终审](docs/phase-1d-final-review.md)及[阶段记录](docs/phase-1d.md)；原主线合并 `bf8d902`（[CI 47828082479](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/47828082479) 4/4 PASS）；E.3d PR #26（`fd18bcf`）补验同普通 Git 根双 Desktop 独立只读；其余平台与边缘场景按延期清单保留 NOT RUN / PARTIAL |
+| 1E · Security Acceptance & Self-hosting | 已合并限定合成加固、凭据签发对账、写入许可证（v13）、项目发现（A 批）、工作区与桥生命周期（B/B.1/C/D）及 E.1–E.3d（v14 / 控制 `1.5` / 同库双读者，PR #26 `fd18bcf`）；整体仍 **PARTIAL** | Windows 历史单向原生真实交接（`1f023c1`）、有限真实自举（`91acc0d` `PASS WITH PROCEDURAL DEVIATION` + `d9c92b5` 只读恢复）及非 `main` `efea3bf` 单向实测分项保留；PR #26 CI `51545955447` Windows/Linux/审计通过、macOS ARM64 取消仅单次豁免（原生仍缺）。E1 受管恢复按决策 A 保持关闭，Phase 2–5 未批准。见[阶段记录](docs/phase-1e.md)与[路线修订稿](docs/product-roadmap.md) |
 
 #### Phase 1B.1 收尾与未关闭风险
 
@@ -442,7 +441,21 @@ M1b 完整路径 TOCTOU、真实官方客户端取消、断电恢复及其他未
 
 负责人接受 [D 批限定 GO](docs/phase-1de-d-windows-local-acceptance.md)。在 `926ab4a` 上组合验证授权项目发现、显式配置交付、两张独立写入许可证与跨厂商盲读。两次恢复均无需人工提供项目 UUID 或业务内容。四个独立工作区之间切换身份，同一目录热切换未验收。操作成本列入[后续管理设计输入](docs/phase-1e-risk-register.md#d-批交接与管理成本)。
 
-整体仍为 **PARTIAL**。其他平台官方客户端、真实库迁移、开放真实写入、异常断电和实际受管恢复均未验收。恢复决策 A 保持关闭，未进入 E 批或 Phase 2。
+整体仍为 **PARTIAL**（2026-12-13 D 批当时尚未进入 E 批；后续 E.1–E.3d 交付与验收见下节，正式恢复决策 A 与 Phase 2 门禁至今不变）。
+
+##### 1D/1E E.1–E.3d · 受控日常运维与同库双读者（2026-12-14～2026-12-26）
+
+- **已合入的合成交付范围**（均限受信本机管理员、私有隔离合成环境与显式确认，未修改恢复决策 A）：
+  - **E.1a / E.1b**：`status --summary`、`stop --expect-instance`、端点发布锁与 `start --checked`（含配置移除后重启复核及 Windows 显式句柄清单），见[启动合同](docs/phase-1de-e1b-checked-start.md)与[重启定向验证](docs/phase-1de-e1-restart-validation.md)。
+  - **E.2**：`overview --stdin`（`POST /control/v1/overview`、`overview_v1`、单目标只读观测与非撤销 `os_keyring` 发布锁扩展），见[集中只读状态记录](docs/phase-1de-e2-overview.md)。
+  - **E.3a / E.3b（含未决启动对账）**：`daily remember / status / park / parked / resume / reconcile`，落地 PREPARED→ACTIVATE 门禁、`parked-v1.json` / `resume-pending-v1.json` 与 `offline_progressed` 保守阻断，见[E.3a](docs/phase-1de-e3a-daily.md)、[b-1](docs/phase-1de-e3b-b1-park.md)、[b-2](docs/phase-1de-e3b-b2-resume.md)与[未决对账验收](docs/phase-1de-pending-validation.md)。
+  - **E.3c**：[ADR-011](docs/adr/011-readonly-credential-lifecycle.md)（Proposed），升级 SQLite `v14` 与控制协议 `1.5`，新增 `scoped_reader`、`identity_open_by_expiry` 部分索引（解耦历史 32 行计数限制）、在线/停机显式换证与显式 `v13→v14` 升级路径，见[E.3c 合成验收](docs/phase-1de-e3c-synthetic-acceptance.md)。
+  - **E.3d（PR #26，`139be00` → 合并 `fd18bcf`）**：[ADR-012](docs/adr/012-shared-readers.md)（Proposed），沿用 SQLite `v14` / 控制 `1.5` / 端点 `2` 与既有 MCP 工具集，落地同一普通 Git 根双只读成员管理（v2 档案与总收据、`/control/v1/daily-readers`、`/control/v1/daily-readers/manage`、`daily add/remove/reissue --client`、`daily resume --reissue --client` 与 `mcp --managed-client`）。
+- **E.3d 证据分级与 PR #26 CI**：
+  - [合成验收矩阵](docs/phase-1de-e3d-synthetic-acceptance.md)（2026-12-24，Windows 隔离合成 `file`）提供 288 项工作区测试、双端 11/11 及 A1–A14 协议/并发双桥/对账证据；[Windows 双端 Desktop 人工验收](docs/phase-1de-e3d-desktop-windows.md)（2026-12-25，`fd18bcf`，Codex Desktop `26.1218.6710.0` + Antigravity Desktop `2.43.0.0`）三项场景（盲读、人工拒绝 `memory_list`、拒绝后批准 `project_context`）PASS，并实测记录关闭工作区后 Codex stdio 桥残留与空目录句柄占用；两者证据等级严格区分，均不覆盖真实数据、OS 钥匙串、非 Windows 平台或写入能力。
+  - PR #26 远端 CI [Run 51545955447](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/51545955447)（头 `139be00`）整体 `failure`：Windows / Linux / 审计 `success`，macOS ARM64 因 runner 容量不足 `cancelled`；负责人仅给予单次豁免，原生 macOS ARM64 验证仍缺。
+- **非 `main` 历史实测独立记账（`efea3bf`，2026-12-14）**：经核验，不在 `main` 的本地历史提交 `efea3bf` 记录了 E.1 期间在 `v13/1.4` 受保护新库、独立前台 `os-keyring` 下，经两个独立空白 Git 根完成的单向受控真实交接（已撤权撤凭、无活动配置、**非** `daily` 交接），与 2026-12-11 的首次有限真实自举库（v12）分开记账。
+- **后续方向**：整体 Phase 1D/1E 仍为 **PARTIAL**，决策 A 保持关闭，Phase 2–5 未批准。下一阶段以“同一真实项目双 Desktop 独立只读实际使用”为第一优先，详见[产品路线修订稿](docs/product-roadmap.md)、[有限只读真实试用方案](docs/limited-readonly-trial.md)、[记忆与协作机制调研](docs/memory-collaboration-research.md)与[下一阶段开发任务](docs/next-developer-tasks.md)。
 
 ##### 1E 验证、交付与停止条件
 
@@ -514,4 +527,4 @@ Phase 0 必须记录：各官方客户端真实安装与登录、MCP 传输/认�
 
 项目负责人确认此基线后，开发代理只执行 Phase 0：初始化/检查仓库，创建 ADR 草案和兼容性矩阵，确定工具链与平台 runner，搭建能编译测试的最小 Rust Workspace 和 MCP 探针，并提交实测/未测清单。不要先造向量引擎、GUI、Agent 调度器，也不要在还没跑通双方客户端时设计复杂的 Hook 配置。
 
-以上首次开发任务为历史基线。当前 1C.3 已通过合成验收。Phase 1D 已按 Windows 双向合成主流程限定验收，Phase 1E 后续取得 [Windows Codex → Antigravity 单向原生真实交接](docs/phase-1e-cross-vendor-handoff.md)与 [Windows 合成持久化跨启动及 26.46h 隔夜只读验证](docs/phase-1e-persistence-verification.md)限定范围 PASS，并完成 [Windows 首次有限真实自举](docs/phase-1e-limited-bootstrap.md)（`PASS WITH PROCEDURAL DEVIATION`，存在 Turbo 替代 `Request Review` 流程偏离；后续[真实库跨停机只读恢复](docs/phase-1e-real-db-readonly-recovery.md)限定 PASS，保留原写入偏离）。整体 Phase 1D/1E 仍为 PARTIAL。反向原生真实交接、异常断电恢复与跨平台真实验证未执行，实际受管恢复按决策 A 保持关闭，正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。
+以上首次开发任务为历史基线。当前状态见本文开头及第 11 节，后续提案见[产品路线修订稿](docs/product-roadmap.md)。

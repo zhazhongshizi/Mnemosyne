@@ -2,7 +2,7 @@
 
 本阶段只使用独立临时 Git 仓库、受保护的合成数据目录、同一环回 Daemon 和独立普通 Agent。两家 Runtime 各自使用其原生登录和审批。项目授权来自 Daemon 的凭据主体和 grant。MCP 进程的 cwd、厂商会话、项目名或模型输出均不授予访问权。
 
-> 后续证据见 [D 批 Windows 双 App 合成交接](phase-1de-d-windows-local-acceptance.md)。在 `926ab4a` 上，两个全新接收会话均通过 MCP 自行发现项目，D1–D4 限定 PASS。本文保留原 1D 基线和延期项，整体仍为 PARTIAL。
+> 后续证据见 [D 批 Windows 双 App 合成交接](phase-1de-d-windows-local-acceptance.md)（`926ab4a`，D1–D4 限定 PASS）与 [E.3d Windows 双端 Desktop 同工作区只读人工验收](phase-1de-e3d-desktop-windows.md)（PR #26 `fd18bcf`，2026-12-25，Codex Desktop `26.1218.6710.0` + Antigravity Desktop `2.43.0.0`，隔离合成 `file` 三项场景 PASS）。本文保留原 1D 基线和延期项，整体仍为 **PARTIAL**。
 
 ## 基线
 
@@ -108,4 +108,11 @@ Phase 1C.3 独立终审中的备份防回退、旧授权和凭据失效治理、
 
 Linux/macOS 官方 CLI 与 Desktop App、App Stop、同会话重连、厂商真实丢回执与派发后取消、未实测插件包装组合保持 NOT RUN。完整 Desktop 逐调用轨迹保持 PARTIAL。恶意路径、不可信记忆、合成备份及异常终止的核心测试保留，剩余缺口转入 1E。
 
-Phase 1E 后续完成 [Antigravity App 原生真实试用](phase-1e-native-real-trial.md)与 [Codex App 合成预检](phase-1e-codex-native-precheck.md)。在 `1f023c1` 上取得 Windows [Codex 写入 → Antigravity 只读恢复](phase-1e-cross-vendor-handoff.md)的原生真实交接限定范围 PASS。此前 1D 的双向合成交接证据照原范围记录。反向原生真实交接未执行，Phase 1D 整体仍为 PARTIAL。有限自举、正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。
+Phase 1E 后续完成 [Antigravity App 原生真实试用](phase-1e-native-real-trial.md)与 [Codex App 合成预检](phase-1e-codex-native-precheck.md)。在 `1f023c1` 上取得 Windows [Codex 写入 → Antigravity 只读恢复](phase-1e-cross-vendor-handoff.md)的原生真实交接限定范围 PASS。此前 1D 的双向合成交接证据照原范围记录。反向原生真实交接未执行，Phase 1D 整体仍为 PARTIAL。后续[有限自举](phase-1e-limited-bootstrap.md)保留写入流程偏离，正式自举、长期无人值守、恢复及 Phase 2 维持原有门禁。
+
+### 后续演进：D 批交接、非 `main` 实测与 E.3d 同工作区双端只读（截至 2026-12-26）
+
+- **D 批（2026-12-13，`926ab4a`）**：Windows 双官方 App 在隔离合成项目上完成双向交接（Codex 写 → Antigravity 盲读并写回 → Codex 盲读，D1–D4 限定 GO），验证 `project_list` 发现、显式配置安装与短期写许可协同，详见[D 批验收档案](phase-1de-d-windows-local-acceptance.md)。
+- **非 `main` 本地历史提交 `efea3bf`（2026-12-14）**：记录 E.1 期间在 `v13/1.4` 受保护新库、独立前台 `os-keyring` 下，经两个独立空白 Git 根完成的单向受控真实交接（已撤权撤凭、无活动配置、非 `daily` 交接），与 2026-12-11 自举库（v12）分开记账。
+- **E.3d 同工作区双端 Desktop 人工验收（2026-12-25，PR #26 `fd18bcf` / 头 `139be00`）**：Windows x86_64 隔离合成 `file` 环境下，Codex Desktop `26.1218.6710.0` 与 Antigravity Desktop `2.43.0.0` 共用同一普通 Git 根与同一 Daemon、各持独立只读主体，完成盲读、人工拒绝 `memory_list`、拒绝后批准 `project_context` 三项人工场景均 PASS（[脱敏人工报告](phase-1de-e3d-desktop-windows.md)，与[合成验收矩阵](phase-1de-e3d-synthetic-acceptance.md)分列证据等级）。实测再次确认关闭工作区后可能残留 Codex stdio 桥且宿主/工具进程可持有空目录句柄。PR #26 远端 CI [Run 51545955447](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/51545955447) 的 Windows / Linux / 审计通过，macOS ARM64 因 runner 容量取消仅获单次豁免（原生仍缺）。
+- **未关闭的 1D 边界**：Phase 1D 整体维持 **PARTIAL**。Linux/macOS 官方 CLI/App、App Stop、同会话重连、厂商真实丢回执、派发后取消、B.1 插件在 agy CLI/ACP 正式会话的加载、反向原生真实交接以及真实项目双端只读日常落地均待后续推进，见[产品路线修订稿](product-roadmap.md)与[有限只读真实试用方案](limited-readonly-trial.md)。
