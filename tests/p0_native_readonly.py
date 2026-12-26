@@ -80,6 +80,7 @@ class Fixture:
         self.ids = []
         self.issued = {}
         self.daemon = None
+        self.stop_attempted = False
         self.steps = []
         need(not native_present(self.admin_slot), "fresh native administrator namespace")
         need(sp.run(["git", "init", "-q", str(self.w)], env=self.env).returncode == 0, "git")
@@ -102,6 +103,8 @@ class Fixture:
         return self.cli(["identity", *args], body)
 
     def boot(self):
+        need(self.daemon is None or self.daemon.poll() is not None, "previous boot still active")
+        self.stop_attempted = False
         need(not native_present(self.admin_slot), "admin slot already present before boot")
         self.daemon = sp.Popen([self.exe, *self.base, "daemon"], cwd=self.w, env=self.env,
                                stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
@@ -121,14 +124,28 @@ class Fixture:
         raise RuntimeError("synthetic native daemon unavailable")
 
     def stop(self):
+        need(not self.stop_attempted, "stop result unknown; do not replay")
         ep = json.loads((self.rt / "endpoint.json").read_bytes())
         need(ep["instance_id"] == self.ids[-1] and ep["pid"] == self.daemon.pid and
              self.cli(["status"])["status"]["instance_id"] == self.ids[-1], "wrong instance at stop")
+        # From this point the control request may commit even if our acknowledgment is lost.
+        self.stop_attempted = True
         result = self.cli(["token", "revoke"])
         need(result["instance_id"] == self.ids[-1] and self.daemon.wait(8) == 0, "graceful revoke-stop")
         receipt = json.loads((self.rt / "shutdown.json").read_bytes())
         need(not receipt["failures"] and receipt["instance_id"] == self.ids[-1] and
              not native_present(self.admin_slot) and not (self.rt / "endpoint.json").exists(), "clean stop")
+
+    def stop_on_failure(self):
+        if not self.daemon or self.daemon.poll() is not None or not self.ids:
+            return
+        if self.stop_attempted:
+            print("Stop already dispatched; preserve evidence. No retry.", file=sys.stderr)
+            return
+        try:
+            self.stop()
+        except Exception:
+            print("Exact child stop unverified; no fallback.", file=sys.stderr)
 
     def issue(self, principal):
         c = self.identity("issue-credential", principal, "--ttl-seconds", "900")["credential_id"]
@@ -325,11 +342,7 @@ def main():
     except Exception:
         # Stop only the authenticated child we created. Never retry a write/revocation,
         # sweep native slots or remove evidence after a failure.
-        if f.daemon and f.daemon.poll() is None and f.ids:
-            try:
-                f.stop()
-            except Exception:
-                print("Exact child stop unverified; no fallback.",file=sys.stderr)
+        f.stop_on_failure()
         print("FAIL: retained this private synthetic fixture for reconciliation:", f.root, file=sys.stderr)
         raise
     need(f.root.parent == Path(tempfile.gettempdir()).resolve() and

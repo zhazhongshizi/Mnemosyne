@@ -20,7 +20,7 @@ python tests/p0_native_readonly.py --bin target/debug/mnemosyne.exe --confirm-na
 | 项目与写入隔离 | 两端跨项目 project_context、目标 memory_write 都被服务端 FORBIDDEN；读者不能只靠 UI 工具过滤 |
 | 配置与冲突 | 在隔离根先安装 Antigravity，用实际生成参数连接，按收据移除；再安装 Codex，重复 apply 为 unchanged。再次尝试安装 Antigravity 被拒，首端文件及排除项不变。后续 B 桥以捕获的真实生成参数在内存启动，**不代表双插件同时安装** |
 | 停机与复用 | 正常 token revoke 停止自有前台 Daemon、进程退出、干净回执、端点与管理槽消失；同一库文件第二次启动，实例 ID 不同、普通凭据持续可用、Codex 配置与本地排除逐字节不变 |
-| 单端轮换 | 撤 B 旧证/槽，A 仍能读；同一 B 主体补发新普通证，用**更新 selector** 的新 stdio 桥读取；撤 B grant 后该新证被 FORBIDDEN，A 仍正常。不冒称受管热切换 |
+| 单端轮换 | 撤 B 旧证/槽，A 仍能读；同一 B 主体补发新普通证，用**更新 selector** 的新 stdio 桥读取；撤 B grant 后该新证被 FORBIDDEN，A 仍正常。旧证失效的证据为数据库已撤及精确槽不存在；未用保留的旧秘密发迟到 HTTP 请求。不冒称受管热切换 |
 | 完整收尾 | 2 个 boot，4 个本轮 Agent 槽（1 写 + 2 读 + 1 新读），所有普通证已撤、精确槽不存在，grant=0、开放 permit=0、未核销签发=0；两次停止后管理员精确槽不存在。Codex 已移除；用户样例/排除原文保留。真实 SQLite 完整性/外键检查通过 |
 | 业务不变 | 两次停机均确认无 WAL/SHM/journal，按只读 immutable 读取同一合成文件；七表行数 `2/2/1/1/2/2/2`，按表逐行规范排序哈希相同。新签发与撤权是管理元数据，未混入业务表 |
 
@@ -35,3 +35,5 @@ python tests/p0_native_readonly.py --bin target/debug/mnemosyne.exe --confirm-na
 - 现有 `daily/shared*.rs`、`workspace_config/shared.rs`、checked stop/start 的持久化证据依赖 auth.token / agent 文件对象号。WinCred 无文件对象身份；在私有根内持久记录实例、后端、目标与不可复用 selector，需维护信任边界及迁移兼容，不可虚构文件号。普通前台 `token revoke` 的成功不是 checked 已支持 keyring。
 - 先撤数据库中的权利，再按归属、selector 与签发日志核验精确槽，受管客户端的所有自有写/清场串行。Windows 名字覆盖与按名删除不是 CAS；隔离外的替换、无法证明归属、provider 失败都应保留 cleanup_pending，撤权成功与槽删除成功单列，不回退文件。单独设计普通/受管最终退出（v2 不能移除最后一人），试验取消及崩溃后只读对账。
 - 需继续验证 v2 双安装、单端选择器变化后交付、末端撤权+清场及自然跨日；计划的 Desktop 工作区信任、逐次审批与真实只读盲读由负责人另行批准。此轮未读取用户历史库，未做真实迁移、跨自然日/断电、实际 Desktop、Linux/macOS 原生验收。真实使用仍不放行。
+
+独立复审核对异常收尾：每次启动独立记录 stop 是否已派发；回执超时按未知处理，不再派发 token revoke 或删除现场。两项无原生凭据的确定性测试覆盖超时后进程仍活、未派发前异常。测试：`python tests/p0_native_stop_test.py`。未为这一处异常分支重复整轮原生实测。
