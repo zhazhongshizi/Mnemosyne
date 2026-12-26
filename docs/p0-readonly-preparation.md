@@ -29,3 +29,11 @@
 - CLI/stdio 原路径：`cargo test --locked -p mnemosyne-cli --test cli_and_stdio_bridge shared_root_concurrent_blind_read_and_reissue`（1 项，16.81 秒）；同一 target 下 `e3c_v13_upgrade_park_and_resume_upgrade_reissue_codex_and_antigravity`（1 项，31.12 秒，分别起于两个不同单端配置）。均为隔离 file 合成，不是原生双受管试用。
 - `python tests/p0_native_stop_test.py`（2 项未知结果不重放）。Windows 原生双普通身份全程证据复用 B，不在集成后无意义重跑。
 - 新报告的相对链接核对通过。检查 P0 差异未发现本机绝对路径、实际 selector、明文 bearer 或私人日志；无真实数据或凭据归档。本地未验证 macOS/Linux 本批原生运行及两个官方 Desktop 的原生 P0 路径。
+
+
+## PR #27 macOS 首轮 CI 诊断补充
+
+- CI Run [51935897476](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/51935897476) 的 macOS Job [160575234308](https://github.com/zhazhongshizi/Mnemosyne/actions/runs/51935897476/job/160575234308) 已取得 runner，fmt/check/Clippy 通过；workspace test 于 10:49:20 UTC 报既有 `checked_start_race_has_one_announced_winner_and_never_adopts_it` 运行超过 60 秒，其他测试继续通过至 10:49:47，11:04:28 取消。不是纯 runner 容量，亦不能确定原挂起的具体栈、文件描述符或进程状态。
+- 该测试在四个 launcher 的 `Command::output()` 全部等待管道 EOF 后才执行精确停机；固定 Rust 1.96.0（ac68faa20）的 [Unix pipe 实现](https://github.com/rust-lang/rust/blob/ac68faa20/library/std/src/sys/pipe/unix.rs) 中，Darwin 的 pipe 与 CLOEXEC 标记非原子，可能在并发 spawn 时使长期守护进程留存另一 launcher 的捕获端，构成可信的等待环，但旧 CI 无法证明这一机制就是唯一根因。
+- 修复仅改变该竞态测试的捕获和清场：四个 launcher 全部启动后再收集，各自独占普通文件、64 KiB 上限，进程退出后读取，不等待 pipe EOF；测试总收集截止 10 秒，原 5 秒产品期限不变。严格核对唯一公告、唯一成功 ready、其余退出码 1 且不返回实例；失败路径中的新合成夹具 endpoint 只用于一次精确清场，绝不充当公告；未确认清场时保留夹具。未修改生产启动路径、无弱化断言或删除测试。
+- Windows 本机 `cargo test --locked -p mnemosyne-cli --test cli_and_stdio_bridge checked_start:: -- --nocapture` 10/10 PASS（4.61 秒），包含新保留输出句柄/实际停滞子进程定向测试；`cargo fmt --all -- --check` 和 `cargo clippy --locked -p mnemosyne-cli --test cli_and_stdio_bridge -- -D warnings` PASS。实际 macOS 待后续同 PR 正常 CI 验证；Windows 结果不等同 macOS 复现或修复已证实。
