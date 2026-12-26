@@ -42,6 +42,9 @@ fn files(p: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
 fn real_cli_static_hint_requires_clean_existing_lock_and_does_not_touch_layout() {
     let root = std::env::temp_dir().join(format!("mnemosyne-p0-SENTINEL-{}", Uuid::new_v4()));
     ensure_private_dir(&root).unwrap();
+    // On macOS the system temp path may include /var -> /private/var.
+    // This fixture uses the physical root; the CLI must still reject aliases.
+    let root = fs::canonicalize(root).unwrap();
     let r = root.join("run");
     let d = root.join("data");
     let i = Uuid::new_v4();
@@ -75,6 +78,25 @@ fn real_cli_static_hint_requires_clean_existing_lock_and_does_not_touch_layout()
         assert_eq!(j["ledger"], "not_checked");
         assert_eq!(j["daily_handoff"], "not_checked");
         assert_eq!(before, (files(&p.data_dir), files(&p.runtime_dir)));
+    }
+    #[cfg(unix)]
+    {
+        // Exercise the strict linked-ancestor rejection on an otherwise
+        // valid stopped database, with each supplied root aliased separately.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let before = (files(&p.data_dir), files(&p.runtime_dir));
+        for (data, runtime) in [
+            (alias.join("data"), r.clone()),
+            (d.clone(), alias.join("run")),
+        ] {
+            let (code, j) = run(&data, &runtime, i);
+            assert_eq!(code, 1, "{j}");
+            assert_eq!(j["result"], "unsafe_root");
+            assert!(j["header_version"].is_null());
+        }
+        assert_eq!(before, (files(&p.data_dir), files(&p.runtime_dir)));
+        fs::remove_file(alias).unwrap();
     }
     for n in [
         "mnemosyne.db-wal",
